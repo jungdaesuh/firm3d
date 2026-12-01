@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 #include <iostream>
 #include "tracing.h"
+#include "interpolant_core.h"
 #include <math.h>
 #include "xtensor-python/pyarray.hpp"     // Numpy bindings
 typedef xt::pyarray<double> PyArray;
@@ -161,53 +162,122 @@ __device__ int next_particle_d;
 // r_shape, phi_shape, z_shape store shape function elements
 // nphi and nz indicate how many grid pts there are in phi and z directions
 //
+// CUDA has rhypot(double,double) and rhypotf(float,float) but no float
+// overload of rhypot, so calling rhypot(T,T) with T=float silently promotes to
+// double. Dispatch on T explicitly to keep float kernels free of FP64.
+template <typename T>
+__device__ __forceinline__ T rhypot_T(T x, T y){
+    if constexpr (sizeof(T) == sizeof(float))
+        return rhypotf(x, y);
+    else
+        return rhypot(x, y);
+}
+
 template <typename T, int n> __device__ void interpolate(T*  out, const T* __restrict__ data, const int* __restrict__ cell_index_start,
     const T* __restrict__ shape_fun_vals, const bool* __restrict__ is_valid){
 
-    // 8 threads per particles, iterate over particles in the block
+    const int lane = threadIdx.x & 7;
+
+    // 8 threads per particle, iterate over particles in the block
     for(int p=threadIdx.x / 8; p<PARTICLES_PER_BLOCK; p+= THREADS_PER_BLOCK/8){
-        // cell_ids from build_state
-        const int i = cell_index_start[3*p];
-        const int j = cell_index_start[3*p + 1];
-        const int k = cell_index_start[3*p + 2];
-
-        // constant third dimension index for the thread
-        const int kk = threadIdx.x % 4;
-
-        // second dimension index for the thread, 0 -> 2 and 1 -> 3
-        const int jj = (threadIdx.x / 4) % 2;
-
-        // compute the base offset for the interpolant data for this thread
-        const int base_offset = 64*n*(i*n_x2_d * n_x3_d + j*n_x3_d + k) + 4*jj + kk;
-
-        // each thread handles two j,k pairs, compute shape contributions
-        const T shape_jk1 = shape_fun_vals[(8 + kk)*PARTICLES_PER_BLOCK + p] * shape_fun_vals[(4 + jj)*PARTICLES_PER_BLOCK + p];
-        const T shape_jk2 = shape_fun_vals[(8 + kk)*PARTICLES_PER_BLOCK + p] * shape_fun_vals[(4 + jj + 2)*PARTICLES_PER_BLOCK + p];
-
-        // only issue loads if the particle is still alive
+        // only issue loads if the particle is still alive; build_state leaves
+        // the indices/weights of the unused slots in a partial batch unwritten
         const bool p_valid = is_valid[p];
 
-        // iterate over interpolant elements
-        // in gc boozer vacuum, this is modB, dmodBds, dmodBdtheta, dmodBdzeta, G, iota
-        for(int zz=0; zz<n; ++zz){
-            T local_val = 0.0;
-            if(p_valid){ // check particle is still alive
-                for(int ii=0; ii<4; ++ii){
-                    int base = base_offset + 16*ii ;
-                    const T shape_i = shape_fun_vals[ii*PARTICLES_PER_BLOCK + p]; //shape_fun_vals[(8 + kk)*PARTICLES_PER_BLOCK + p];
+        if constexpr (sizeof(T) == 4){
+            // Float: lane l owns the eight contiguous knots 8*l .. 8*l+7 of
+            // a cell row, which is one aligned 32-byte run -> two float4
+            // loads / LDG.E.128 instead of eight scalar loads.
+            int i = 0, j = 0, k = 0;
+            T wx = static_cast<T>(0), wy0 = static_cast<T>(0);
+            T wy1 = static_cast<T>(0);
+            T wz0 = static_cast<T>(0), wz1 = static_cast<T>(0);
+            T wz2 = static_cast<T>(0), wz3 = static_cast<T>(0);
+            const T* __restrict__ lane_ptr = data;
+            if(p_valid){
+                const int ipos = lane >> 1;
+                const int jpair = lane & 1;
+                i = cell_index_start[3*p];
+                j = cell_index_start[3*p + 1];
+                k = cell_index_start[3*p + 2];
+                // Seven 1D weights kept in registers and reused across all n
+                // interpolant columns.
+                wx  = shape_fun_vals[ipos*PARTICLES_PER_BLOCK + p];
+                wy0 = shape_fun_vals[(4 + 2*jpair)*PARTICLES_PER_BLOCK + p];
+                wy1 = shape_fun_vals[(5 + 2*jpair)*PARTICLES_PER_BLOCK + p];
+                wz0 = shape_fun_vals[8*PARTICLES_PER_BLOCK + p];
+                wz1 = shape_fun_vals[9*PARTICLES_PER_BLOCK + p];
+                wz2 = shape_fun_vals[10*PARTICLES_PER_BLOCK + p];
+                wz3 = shape_fun_vals[11*PARTICLES_PER_BLOCK + p];
+                const int cell_base =
+                    64*n*(i*n_x2_d * n_x3_d + j*n_x3_d + k);
+                lane_ptr = data + cell_base + 8*lane;
+            }
 
-                    local_val += shape_i * (shape_jk1 * data[base + 64*zz] +
-                                            shape_jk2 * data[base + 8 + 64*zz]);
+            // in gc boozer vacuum, this is modB, dmodBds, dmodBdtheta,
+            // dmodBdzeta, G, iota
+            for(int zz=0; zz<n; ++zz){
+                T local_val = static_cast<T>(0);
+                if(p_valid){
+                    const float4* __restrict__ cur =
+                        reinterpret_cast<const float4*>(lane_ptr + 64*zz);
+                    const float4 a = __ldg(cur);
+                    const float4 b = __ldg(cur + 1);
+                    const T s0 = wz0*a.x + wz1*a.y + wz2*a.z + wz3*a.w;
+                    const T s1 = wz0*b.x + wz1*b.y + wz2*b.z + wz3*b.w;
+                    local_val = wx * (wy0*s0 + wy1*s1);
+                }
+
+                // Full sub-warp participation: lanes whose particle is
+                // already dead add zero and still execute every shuffle.
+                local_val += __shfl_down_sync(FULL_MASK, local_val, 4);
+                local_val += __shfl_down_sync(FULL_MASK, local_val, 2);
+                local_val += __shfl_down_sync(FULL_MASK, local_val, 1);
+                if(lane == 0 && p_valid){
+                    out[PARTICLES_PER_BLOCK*zz + p] = local_val;
                 }
             }
-
-            // warp reduction down to 4 elements (one per particle)
-            for (int offset = 4; offset > 0; offset /= 2) {
-                local_val += __shfl_down_sync(FULL_MASK, local_val, offset);
+        } else {
+            // Double: keep the original low-register strided schedule and
+            // factored weights; the vector schedule above costs extra DFMA
+            // and registers in fp64 without a load-bandwidth win.
+            const int kk = threadIdx.x % 4;
+            const int jj = (threadIdx.x / 4) % 2;
+            int base_offset = 0;
+            T shape_jk1 = static_cast<T>(0);
+            T shape_jk2 = static_cast<T>(0);
+            if(p_valid){
+                const int i = cell_index_start[3*p];
+                const int j = cell_index_start[3*p + 1];
+                const int k = cell_index_start[3*p + 2];
+                base_offset = 64*n*(i*n_x2_d * n_x3_d + j*n_x3_d + k)
+                              + 4*jj + kk;
+                shape_jk1 = shape_fun_vals[(8 + kk)*PARTICLES_PER_BLOCK + p]
+                          * shape_fun_vals[(4 + jj)*PARTICLES_PER_BLOCK + p];
+                shape_jk2 = shape_fun_vals[(8 + kk)*PARTICLES_PER_BLOCK + p]
+                          * shape_fun_vals[(4 + jj + 2)*PARTICLES_PER_BLOCK + p];
             }
-            // one thread per particle writes the result, used by calc_derivs
-            if(threadIdx.x % 8 == 0 && p_valid){
-                out[PARTICLES_PER_BLOCK*zz + p] = local_val;
+
+            for(int zz=0; zz<n; ++zz){
+                T local_val = static_cast<T>(0);
+                if(p_valid){
+                    for(int ii=0; ii<4; ++ii){
+                        const int base = base_offset + 16*ii;
+                        const T shape_i =
+                            shape_fun_vals[ii*PARTICLES_PER_BLOCK + p];
+                        local_val += shape_i
+                            * (shape_jk1 * data[base + 64*zz]
+                               + shape_jk2 * data[base + 8 + 64*zz]);
+                    }
+                }
+
+                // Every shuffle stays unconditional across all lanes.
+                local_val += __shfl_down_sync(FULL_MASK, local_val, 4);
+                local_val += __shfl_down_sync(FULL_MASK, local_val, 2);
+                local_val += __shfl_down_sync(FULL_MASK, local_val, 1);
+                if(lane == 0 && p_valid){
+                    out[PARTICLES_PER_BLOCK*zz + p] = local_val;
+                }
             }
         }
     }
@@ -238,7 +308,7 @@ __device__ void rhs_GC_CartesianVacuum(T* __restrict__ derivs, const T* __restri
     GradAbsB_phi *= sign;
     GradAbsB_z *= sign;
 
-    T inv_r = rhypot(x, y);
+    T inv_r = rhypot_T(x, y);
     T cos_phi = x*inv_r;
     T sin_phi = y*inv_r;
     T B_x = cos_phi * B_r - sin_phi * B_phi;
@@ -249,7 +319,7 @@ __device__ void rhs_GC_CartesianVacuum(T* __restrict__ derivs, const T* __restri
     T AbsB = sqrt(B_x*B_x + B_y*B_y + B_z*B_z);
     T half_v_perp2 = mu[0]*AbsB;
     T fak1 = (v_par/AbsB);
-    T fak2 = (T(mass_d)/(T(charge_d)*pow(AbsB, 3)))*(half_v_perp2 + v_par*v_par);
+    T fak2 = (T(mass_d)/(T(charge_d)*AbsB*AbsB*AbsB))*(half_v_perp2 + v_par*v_par);
 
     T BcrossGradAbsB_elt = B_y*GradAbsB_z - B_z*GradAbsB_y;
     derivs[(nout*deriv_id + 0)*PARTICLES_PER_BLOCK] = fak1*B_x + fak2*BcrossGradAbsB_elt;
@@ -277,7 +347,7 @@ __device__ void rhs_GC_BoozerVacuum(T* __restrict__ derivs, const T* __restrict_
     T x1 = x_temp[1*PARTICLES_PER_BLOCK];
     T x2 = x_temp[2*PARTICLES_PER_BLOCK];
 
-    T inv_s = rhypot(x1, x2);
+    T inv_s = rhypot_T(x1, x2);
     T v_par = x_temp[4*PARTICLES_PER_BLOCK];
 
     T modB = block_interpolants[0*PARTICLES_PER_BLOCK];
@@ -323,7 +393,7 @@ __device__ void rhs_GC_Boozer(T* __restrict__ derivs, const T* __restrict__ x_te
     T x1 = x_temp[1*PARTICLES_PER_BLOCK];
     T x2 = x_temp[2*PARTICLES_PER_BLOCK];
 
-    T inv_s = rhypot(x1, x2);
+    T inv_s = rhypot_T(x1, x2);
     T zeta = x_temp[3*PARTICLES_PER_BLOCK];
     T v_par = x_temp[4*PARTICLES_PER_BLOCK];
 
@@ -397,7 +467,7 @@ __device__ void rhs_GC_BoozerVacuumSAW(T* __restrict__ derivs, const T* __restri
         T x2 = x_temp[2*PARTICLES_PER_BLOCK + p];
 
         T s = hypot(x1, x2);
-        T inv_s = rhypot(x1, x2);
+        T inv_s = rhypot_T(x1, x2);
         T cos_theta = x1 * inv_s;
         T sin_theta = x2 * inv_s;
         T theta = atan2(x2, x1);
@@ -415,34 +485,62 @@ __device__ void rhs_GC_BoozerVacuumSAW(T* __restrict__ derivs, const T* __restri
         T dIdpsi = block_interpolants[7*PARTICLES_PER_BLOCK+p] * T(inv_psi0_d);
         T iota = block_interpolants[8*PARTICLES_PER_BLOCK+p];
         T diotadpsi = block_interpolants[9*PARTICLES_PER_BLOCK+p] * T(inv_psi0_d);
-        T mu_val = mu[p];
+        T mu_val = is_valid[p] ? mu[p] : static_cast<T>(0);
 
         T sign = symmetry_exploited[p] ? (T)-1.0 : (T)1.0;
         dmodBdtheta *= sign;
         dmodBdzeta *= sign;
 
-        // accumulate over harmonics
-        int s_index = (s - saw_srange_d[0]) / (saw_srange_d[3]);
-        s_index = min(s_index, (int)saw_srange_d[2]-1);
-        T s_diff = s - s_index*saw_srange_d[3];
+        // Interval selection stays in double, as HEAD had it. Compare against
+        // the endpoints directly so exact upper-boundary queries clamp cleanly
+        // to the last row (zero slope) even when (s - s0) / ds rounds just
+        // below saw_ns - 1, and compute slopes in double when spacing narrows.
+        const int saw_ns = (int)saw_srange_d[2];
+        const int saw_max_index = saw_ns > 0 ? saw_ns - 1 : 0;
+        double saw_ds_d = 0.0;
+        int s_index = 0;
+        double s_diff_d = 0.0;
+        if(saw_ns >= 2){
+            saw_ds_d = saw_srange_d[3];
+            const double s_d = (double)s;
+            if(s_d >= saw_srange_d[1]){
+                s_index = saw_max_index;
+                s_diff_d = 0.0;
+            } else if(s_d <= saw_srange_d[0]){
+                s_index = 0;
+                s_diff_d = s_d - saw_srange_d[0];
+            } else if(saw_ds_d != 0.0){
+                double raw_index = (s_d - saw_srange_d[0]) / saw_ds_d;
+                if(!(raw_index > 0.0))
+                    raw_index = 0.0;
+                else if(raw_index > (double)saw_max_index)
+                    raw_index = (double)saw_max_index;
+                s_index = (int)raw_index;
+                s_diff_d = s_d - (saw_srange_d[0] + (double)s_index*saw_ds_d);
+            }
+        }
+        const T s_diff = T(s_diff_d);
+        const int saw_last_index = saw_ns > 0 ? saw_ns - 1 : 0;
 
         // rhs values from SAW
-        T dphidpsi = 0.0;
-        T dphidtheta = 0.0;
-        T dphidzeta = 0.0;
+        T dphidpsi = static_cast<T>(0);
+        T dphidtheta = static_cast<T>(0);
+        T dphidzeta = static_cast<T>(0);
 
-        T dalphadpsi_G = 0.0;
-        T dalphadtheta_G = 0.0;
-        T alphadot_G = 0.0;
+        T dalphadpsi_G = static_cast<T>(0);
+        T dalphadtheta_G = static_cast<T>(0);
+        T alphadot_G = static_cast<T>(0);
 
-        int phihat_offset_next = min(s_index+1, (int)saw_srange_d[2]-1)*saw_nharmonics;
+        int phihat_offset_next = min(s_index+1, saw_last_index)*saw_nharmonics;
         int phihat_offset = s_index*saw_nharmonics;
 
         if (is_valid[p]){
             for(int i=tid; i<saw_nharmonics; i+=4){
                 T left_phihat = saw_phihats[phihat_offset + i];
                 T right_phihat = saw_phihats[phihat_offset_next + i];
-                T s_slope = (right_phihat - left_phihat) / saw_srange_d[3];
+                T s_slope = (phihat_offset_next == phihat_offset || saw_ds_d == 0.0)
+                    ? static_cast<T>(0)
+                    : static_cast<T>(((double)right_phihat - (double)left_phihat) / saw_ds_d);
 
                 int m = saw_m[i];
                 int n = saw_n[i];
@@ -547,29 +645,55 @@ __device__ void rhs_GC_BoozerNoKSAW(T* __restrict__ derivs, const T* __restrict_
         T dIdpsi = block_interpolants[7*PARTICLES_PER_BLOCK+p] * T(inv_psi0_d);
         T iota = block_interpolants[8*PARTICLES_PER_BLOCK+p];
         T diotadpsi = block_interpolants[9*PARTICLES_PER_BLOCK+p] * T(inv_psi0_d);
-        T mu_val = mu[p];
+        T mu_val = is_valid[p] ? mu[p] : static_cast<T>(0);
 
         T sign = symmetry_exploited[p] ? (T)-1.0 : (T)1.0;
         dmodBdtheta *= sign;
         dmodBdzeta *= sign;
 
-        // accumulate over harmonics
-        int s_index = (s - saw_srange_d[0]) / (saw_srange_d[3]);
-        s_index = min(s_index, (int)saw_srange_d[2]-1);
-        T s_diff = s - s_index*saw_srange_d[3];
+        // Interval selection stays in double, as HEAD had it. Compare against
+        // the endpoints directly so exact upper-boundary queries clamp cleanly
+        // to the last row (zero slope) even when (s - s0) / ds rounds just
+        // below saw_ns - 1, and compute slopes in double when spacing narrows.
+        const int saw_ns = (int)saw_srange_d[2];
+        const int saw_max_index = saw_ns > 0 ? saw_ns - 1 : 0;
+        double saw_ds_d = 0.0;
+        int s_index = 0;
+        double s_diff_d = 0.0;
+        if(saw_ns >= 2){
+            saw_ds_d = saw_srange_d[3];
+            const double s_d = (double)s;
+            if(s_d >= saw_srange_d[1]){
+                s_index = saw_max_index;
+                s_diff_d = 0.0;
+            } else if(s_d <= saw_srange_d[0]){
+                s_index = 0;
+                s_diff_d = s_d - saw_srange_d[0];
+            } else if(saw_ds_d != 0.0){
+                double raw_index = (s_d - saw_srange_d[0]) / saw_ds_d;
+                if(!(raw_index > 0.0))
+                    raw_index = 0.0;
+                else if(raw_index > (double)saw_max_index)
+                    raw_index = (double)saw_max_index;
+                s_index = (int)raw_index;
+                s_diff_d = s_d - (saw_srange_d[0] + (double)s_index*saw_ds_d);
+            }
+        }
+        const T s_diff = T(s_diff_d);
+        const int saw_last_index = saw_ns > 0 ? saw_ns - 1 : 0;
 
         // rhs values from SAW
-        T dphidpsi = 0.0;
-        T dphidtheta = 0.0;
-        T dphidzeta = 0.0;
+        T dphidpsi = static_cast<T>(0);
+        T dphidtheta = static_cast<T>(0);
+        T dphidzeta = static_cast<T>(0);
 
-        T alpha = 0.0;
-        T dalphadpsi = 0.0;
-        T dalphadtheta = 0.0;
-        T dalphadzeta = 0.0;
-        T alphadot = 0.0;
+        T alpha = static_cast<T>(0);
+        T dalphadpsi = static_cast<T>(0);
+        T dalphadtheta = static_cast<T>(0);
+        T dalphadzeta = static_cast<T>(0);
+        T alphadot = static_cast<T>(0);
 
-        int phihat_offset_next = min(s_index+1, (int)saw_srange_d[2]-1)*saw_nharmonics;
+        int phihat_offset_next = min(s_index+1, saw_last_index)*saw_nharmonics;
         int phihat_offset = s_index*saw_nharmonics;
 
         T G_iotaI = G + iota*I;
@@ -583,7 +707,9 @@ __device__ void rhs_GC_BoozerNoKSAW(T* __restrict__ derivs, const T* __restrict_
             for(int i=tid; i<saw_nharmonics; i+=4){
                 T left_phihat = saw_phihats[phihat_offset + i];
                 T right_phihat = saw_phihats[phihat_offset_next + i];
-                T s_slope = (right_phihat - left_phihat) / saw_srange_d[3];
+                T s_slope = (phihat_offset_next == phihat_offset || saw_ds_d == 0.0)
+                    ? static_cast<T>(0)
+                    : static_cast<T>(((double)right_phihat - (double)left_phihat) / saw_ds_d);
 
                 int m = saw_m[i];
                 int n = saw_n[i];
@@ -744,7 +870,7 @@ __device__ void map_to_grid_cartesian(T* interp_pt, T* x_temp, bool* symmetry_ex
     T phi = atan2(y, x);
 
     // restrict phi to [0, 2pi / nfp]
-    T period = grid_ranges_d[5];
+    T period = T(grid_ranges_d[5]);
     phi = fmod(phi, period);
     phi += period*(phi < 0);
 
@@ -752,7 +878,7 @@ __device__ void map_to_grid_cartesian(T* interp_pt, T* x_temp, bool* symmetry_ex
     symmetry_exploited[threadIdx.x] = z < 0;
     if(symmetry_exploited[threadIdx.x]){
         z = -z;
-        phi = 2*M_PI - phi;
+        phi = T(2*M_PI) - phi;
         phi = fmod(phi, period);
         phi += period*(phi < 0);
     }
@@ -782,7 +908,7 @@ __device__ void map_to_grid_boozer(T* interp_pt, T* x_temp, bool* symmetry_explo
 
     T z = x_temp[3*PARTICLES_PER_BLOCK + threadIdx.x]; // zeta
     // we can modify z because it's only used to access the B-field location
-    T period = grid_ranges_d[9];
+    T period = T(grid_ranges_d[9]);
     z = fmod(z, period);
     z += period*(z < 0);
 
@@ -848,35 +974,58 @@ __device__ void build_state(T* x_temp, bool* symmetry_exploited, int* cell_index
         int coord_id = threadIdx.x / PARTICLES_PER_BLOCK;
 
         T value = interp_pt[threadIdx.x];
-        T inv_grid_size = grid_ranges_d[coord_id*4 + 3];
-        T min_bound = grid_ranges_d[coord_id*4 + 0];
-
-        T raw_offset = (value - min_bound) * inv_grid_size;
-        int index = 3*((int) raw_offset / 3);
-        index = min(index, (int)grid_ranges_d[coord_id*4 + 2]-4);
-        index = max(index, 0);
-
-        T value_rel = raw_offset - (T) index;
-
-        // compute 4 shape values for this coordinate and particle
-        T x_minus_1 = value_rel - (T)1.0;
-        T x_minus_2 = value_rel - (T)2.0;
-        T x_minus_3 = value_rel - (T)3.0;
-
-        constexpr T one_sixth = (T) (1.0/6.0);
-        constexpr T one_half = (T) 0.5;
-
-        // compute shared terms for shape functions
-        T prod23 = x_minus_2 * x_minus_3;
-        T prodx1 = value_rel * x_minus_1;
         int base_idx = (coord_id*4)*PARTICLES_PER_BLOCK + particle_id;
 
-        shape_fun_vals[base_idx + 0] = - one_sixth * x_minus_1 * prod23;
-        shape_fun_vals[base_idx + 1*PARTICLES_PER_BLOCK] = one_half * value_rel * prod23;
-        shape_fun_vals[base_idx + 2*PARTICLES_PER_BLOCK] = -one_half * prodx1 * x_minus_3;
-        shape_fun_vals[base_idx + 3*PARTICLES_PER_BLOCK] = one_sixth * prodx1 * x_minus_2;
+        if constexpr (sizeof(T) == sizeof(double)){
+            // Original knot-unit offset and factored weight products. Keeping
+            // this exact form avoids the extra DFMA/DMUL and registers that a
+            // cell-unit cubic4() rewrite adds to the fp64 kernel.
+            T inv_grid_size = grid_ranges_d[coord_id*4 + 3];
+            T min_bound = grid_ranges_d[coord_id*4 + 0];
 
-        cell_index_start[3*particle_id + coord_id] = index/3;
+            T raw_offset = (value - min_bound) * inv_grid_size;
+            int index = 3*((int) raw_offset / 3);
+            index = min(index, (int)grid_ranges_d[coord_id*4 + 2]-4);
+            index = max(index, 0);
+
+            T value_rel = raw_offset - (T) index;
+
+            T x_minus_1 = value_rel - (T)1.0;
+            T x_minus_2 = value_rel - (T)2.0;
+            T x_minus_3 = value_rel - (T)3.0;
+
+            constexpr T one_sixth = (T) (1.0/6.0);
+            constexpr T one_half = (T) 0.5;
+
+            T prod23 = x_minus_2 * x_minus_3;
+            T prodx1 = value_rel * x_minus_1;
+
+            shape_fun_vals[base_idx + 0] = - one_sixth * x_minus_1 * prod23;
+            shape_fun_vals[base_idx + 1*PARTICLES_PER_BLOCK] = one_half * value_rel * prod23;
+            shape_fun_vals[base_idx + 2*PARTICLES_PER_BLOCK] = -one_half * prodx1 * x_minus_3;
+            shape_fun_vals[base_idx + 3*PARTICLES_PER_BLOCK] = one_sixth * prodx1 * x_minus_2;
+
+            cell_index_start[3*particle_id + coord_id] = index/3;
+        } else {
+            // Grid1D carries the inverse cell size uploaded to constant
+            // memory, so axis_sample reproduces the kernel's own cell
+            // rounding. grid_ranges_d stores 1 / knot spacing; Grid1D works
+            // in cell units.
+            firm3d::Grid1D<T> grid(
+                T(grid_ranges_d[coord_id*4 + 0]),
+                T(grid_ranges_d[coord_id*4 + 1]),
+                ((int)grid_ranges_d[coord_id*4 + 2] - 1) / 3,
+                T(grid_ranges_d[coord_id*4 + 3]) / T(3));
+            firm3d::AxisSample<T> sample = firm3d::axis_sample(grid, value);
+            firm3d::Cubic4<T> shape = firm3d::cubic4(sample.u);
+
+            shape_fun_vals[base_idx + 0] = shape.w[0];
+            shape_fun_vals[base_idx + 1*PARTICLES_PER_BLOCK] = shape.w[1];
+            shape_fun_vals[base_idx + 2*PARTICLES_PER_BLOCK] = shape.w[2];
+            shape_fun_vals[base_idx + 3*PARTICLES_PER_BLOCK] = shape.w[3];
+
+            cell_index_start[3*particle_id + coord_id] = sample.cell;
+        }
     }
     __syncthreads();
 
@@ -891,7 +1040,7 @@ __device__ void max_stepsize_cartesian(T* dtmax, T* loc){
     T v_par = loc[4*PARTICLES_PER_BLOCK + threadIdx.x];
 
     T r = sqrt(x*x + y*y);
-    dtmax[threadIdx.x] = r*0.5*T(M_PI) / T(v_total_d);
+    dtmax[threadIdx.x] = r*T(0.5)*T(M_PI) / T(v_total_d);
 }
 
 
@@ -902,7 +1051,7 @@ __device__ void max_stepsize_boozer(T* dtmax, T* interpolants){
     // |G|: its sign is an equilibrium convention, but this bound is a time.
     // A negative dtmax seeds a negative dt in setup_particle, and the step
     // loop then runs backwards and never reaches tmax.
-    dtmax[threadIdx.x] = (fabs(G) / modB)*0.5*T(M_PI) / T(v_total_d);
+    dtmax[threadIdx.x] = (fabs(G) / modB)*T(0.5)*T(M_PI) / T(v_total_d);
 }
 
 // calculate maximum allowable timestep to allow at most a quarter of a revolution per step
@@ -963,14 +1112,14 @@ __device__ void setup_particle(T* mu, T* t, T* dt, T* dtmax, T* x_temp, bool* sy
             modB = sqrt(B_x*B_x + B_y*B_y + B_z*B_z);
 
         }
-        if(mu[threadIdx.x] == -1.0){ // dummy value from python when mu needs to be computed
-            mu[threadIdx.x] = v_perp2 / (2*modB);
+        if(mu[threadIdx.x] == T(-1)){ // dummy value from python when mu needs to be computed
+            mu[threadIdx.x] = v_perp2 / (T(2)*modB);
         }
 
         calc_max_timestep_size<T, coord>(dtmax, x_temp, block_interpolants);
 
-        if(dt[threadIdx.x] == -1.0){ // dummy value from python when dt needs to be computed
-            dt[threadIdx.x] = 1e-3*dtmax[threadIdx.x];
+        if(dt[threadIdx.x] == T(-1)){ // dummy value from python when dt needs to be computed
+            dt[threadIdx.x] = T(1e-3)*dtmax[threadIdx.x];
         }
     }
 }
@@ -1108,20 +1257,22 @@ __device__ void collision_kick(T* state, T* mu, const T* __restrict__ derivs,
 // this function estimates error, accepts/rejects the proposed step
 // and adjust the step size
 template<typename T, RHS id, bool coll>
-__device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, double* __restrict__ tmax, T* __restrict__ state, T* __restrict__ derivs, const T* __restrict__ x_temp,
+__device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, const double* __restrict__ tmax, T* __restrict__ state, T* __restrict__ derivs, const T* __restrict__ x_temp,
                             bool* __restrict__ has_left, const T* __restrict__ dtmax, const bool* __restrict__ is_valid,
                             T* mu = nullptr, curandStatePhilox4_32_10_t* rng = nullptr, T* v_out = nullptr){
     // identify a particle and state index
     const int p = threadIdx.x % PARTICLES_PER_BLOCK;   // particle
     const int state_id = threadIdx.x / PARTICLES_PER_BLOCK; // state variable
 
-    const bool active = is_valid[p] && !(has_left[p] || t[p] >= tmax[p]);
+    // Compare in double: casting tmax=0.01 to float rounds it down and can
+    // stop a float kernel one accepted step early.
+    const bool active = is_valid[p] && !(has_left[p] || (double)t[p] >= tmax[p]);
     const T dt_p = dt[p];
 
     // Compute  error
     // https://live.boost.org/doc/libs/1_82_0/libs/numeric/odeint/doc/html/boost_numeric_odeint/odeint_in_detail/steppers.html
     // resolve typo in boost docs: https://numerical.recipes/book.html
-    T error_elt = 0.0;
+    T error_elt = static_cast<T>(0);
     if(active){
         const T state_i = state[state_id*PARTICLES_PER_BLOCK + p];
         constexpr int n_deriv_entries = map_rhs_to_n_deriv_outputs<id, coll>();
@@ -1131,8 +1282,12 @@ __device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, double* __res
             error_elt += T(bhat_wgts[j])*derivs[(n_deriv_entries*j + state_id)*PARTICLES_PER_BLOCK + p];
         }
         error_elt *= dt_p;
-        const T atol_i = (rescale_abstol_var_d) && (state_id == 3) ?  atol_d * T(v_total_d) : atol_d;
-        error_elt = fabs(error_elt) / (atol_i + rtol_d*(fabs(state_i) + dt_p*fabs(deriv_i)));
+        // Scale the absolute tolerance in double before narrowing: a tiny
+        // atol such as 1e-46 must not flush to zero on its way to T.
+        const double atol_scaled = (rescale_abstol_var_d) && (state_id == 3)
+            ? atol_d * v_total_d : atol_d;
+        const T atol_i = T(atol_scaled);
+        error_elt = fabs(error_elt) / (atol_i + T(rtol_d)*(fabs(state_i) + dt_p*fabs(deriv_i)));
     }
 
     // reduction to find the maximum error across all state variables for this particle
@@ -1141,7 +1296,7 @@ __device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, double* __res
 
     // thread i holds max value for particle i
     const T max_err = __shfl_sync(FULL_MASK, error_elt, p); // each thread reads from thread p
-    const bool accept = active && (max_err <= 1.0);
+    const bool accept = active && (max_err <= T(1));
     if(accept){
         state[state_id*PARTICLES_PER_BLOCK + p] = x_temp[(state_id+1)*PARTICLES_PER_BLOCK + p];
 
@@ -1159,20 +1314,20 @@ __device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, double* __res
         derivs[(n_deriv_outputs*0 + state_id)*PARTICLES_PER_BLOCK + p] = derivs[(n_deriv_outputs*6 + state_id)*PARTICLES_PER_BLOCK + p];
     }
     if(active && state_id == 0){ // now one thread per particle
-        T dt_new = dt_p*0.9;
-        T exponent = 0.0;
-        if(max_err > 1.0){
-            exponent = -1.0/3.0;
+        T dt_new = dt_p*T(0.9);
+        T exponent = static_cast<T>(0);
+        if(max_err > T(1)){
+            exponent = T(-1)/T(3);
         }
-        if(max_err < 0.5) {
-            exponent = -1.0/5.0;
+        if(max_err < T(0.5)) {
+            exponent = T(-1)/T(5);
         }
         dt_new *= pow(max_err, exponent);
         dt_new = max(dt_new, T(0.2) * dt_p);
-        dt_new = min(dt_new, T(5.0) * dt_p);
+        dt_new = min(dt_new, T(5) * dt_p);
 
         if(accept){
-            if(0.5 < max_err){
+            if(T(0.5) < max_err){
                 dt_new = dt_p;
             }
             t[p] += dt_p;
@@ -1238,6 +1393,9 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
 
     __shared__ T x_temp[5 * PARTICLES_PER_BLOCK];
     T* block_derivs = derivs + blockIdx.x*PARTICLES_PER_BLOCK*7*map_rhs_to_n_deriv_outputs<id, coll>();
+    // Keep the deadline in double. The extra comparisons are cheap compared
+    // with a stage evaluation, and tmax=0.01 must not round down on the way
+    // into a float kernel and stop an accepted step early.
     __shared__ double block_tmax[PARTICLES_PER_BLOCK];
     __shared__ T block_dt[PARTICLES_PER_BLOCK];
     __shared__ bool symmetry_exploited[PARTICLES_PER_BLOCK];
@@ -1318,7 +1476,7 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
         __shared__ bool needs_stage0[PARTICLES_PER_BLOCK];
         if(threadIdx.x < PARTICLES_PER_BLOCK){
             needs_stage0[threadIdx.x] = is_valid_arr[threadIdx.x]
-                && (coll || block_t[threadIdx.x] == 0.0);
+                && (coll || block_t[threadIdx.x] == T(0));
         }
         __syncthreads();
 
@@ -1940,17 +2098,17 @@ __global__ void test_gpu_interpolation_kernel(T* quad_pts, T* loc, T* out, T* de
         is_valid_arr[threadIdx.x] = is_valid;
     }
     if(is_valid){
-        block_dt[threadIdx.x] = 1e-3; // needed for build_state
+        block_dt[threadIdx.x] = T(1e-3); // needed for build_state
         symmetry_exploited[threadIdx.x] = false;
         for(int i=0; i<3; ++i){
             state[i*PARTICLES_PER_BLOCK + threadIdx.x] = loc_arr[i];
         }
-        state[3*PARTICLES_PER_BLOCK + threadIdx.x] = 0.0; // dummy vpar value
-        block_t[threadIdx.x] = 0.0; // dummy time value
+        state[3*PARTICLES_PER_BLOCK + threadIdx.x] = T(0); // dummy vpar value
+        block_t[threadIdx.x] = T(0); // dummy time value
 
 
         for(int i=0; i<n; ++i){
-            block_interpolants[i*PARTICLES_PER_BLOCK + threadIdx.x] = 0.0;
+            block_interpolants[i*PARTICLES_PER_BLOCK + threadIdx.x] = T(0);
         }
     }
 
