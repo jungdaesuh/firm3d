@@ -5,9 +5,29 @@ import numpy as np
 
 import firm3dpp as sopp
 
+from .._core.device import (
+    device_config,
+    get_catapult_boozer_field,
+    get_gpu_backend,
+    is_gpu,
+    require_cuda_available,
+)
 from .._core.types import RealArray
 from .._core.util import parallel_loop_bounds
 from ..field.boozermagneticfield import BoozerMagneticField
+from ..field.tracing import (
+    _mpi_checked,
+    _mpi_gpu_dispatch,
+    _resolve_gpu_mode,
+    _run_active_gpu_slice,
+    _validate_gpu_axis,
+    _validate_gpu_ode_solver,
+    _validate_gpu_particle_arrays,
+    _validate_gpu_scalar_ekin,
+    _validate_gpu_stopping_criteria,
+    _validate_gpu_tmax,
+    _validate_gpu_tol,
+)
 from ..field.tracing_helpers import _validate_parallel_speeds
 from ..util.constants import (
     ALPHA_PARTICLE_CHARGE,
@@ -313,6 +333,172 @@ def trace_particles_boozer_with_collisions(
         :math:`E = \tfrac{1}{2} m v^2` and magnetic moment
         :math:`\mu = (v^2 - v_\parallel^2) / (2B)` to be reconstructed.
     """
+    backend = get_gpu_backend()
+    is_catapult_boozer = backend.is_catapult_boozer_field(field)
+    if is_catapult_boozer or is_gpu():
+
+        def _validate_collision():
+            require_cuda_available()
+            _validate_gpu_stopping_criteria(stopping_criteria)
+            _validate_gpu_ode_solver(ode_solver, allowed=("boost", "dormand_prince"))
+            _validate_gpu_axis(axis)
+            if DP_hmin != 0.0:
+                raise NotImplementedError(
+                    "GPU collisional tracing does not support non-zero DP_hmin; "
+                    "pass DP_hmin=0.0 (the GPU kernel has no minimum step)."
+                )
+            gtol = _validate_gpu_tol(tol, abstol, reltol)
+            precision_message = (
+                "GPU collisional tracing runs in double precision; call "
+                "firm3d.set_device('gpu', precision='double') or build the field "
+                "with precision='double'."
+            )
+            if is_catapult_boozer:
+                if field.dtype != np.float64:
+                    raise ValueError(precision_message)
+            elif device_config()["precision"] != "double":
+                raise ValueError(precision_message)
+
+            stz_a, vpar_a, npart = _validate_gpu_particle_arrays(
+                stz_inits, parallel_speeds
+            )
+            tmax_a = _validate_gpu_tmax(tmax, npart)
+            ekin_s = _validate_gpu_scalar_ekin(Ekin, npart)
+            resolved_mode = _resolve_gpu_mode(
+                field, mode, is_catapult=is_catapult_boozer, warn_fn=warnings.warn
+            )
+            bgs = (
+                [backgrounds]
+                if isinstance(backgrounds, ThermalBackground)
+                else backgrounds
+            )
+            _validate_species_count(bgs)
+            cpp_bgs = [b._to_cpp() for b in bgs]
+            _validate_coulomb_log(cpp_bgs, float(mass), float(charge))
+            v0_val = 0.0
+            if npart > 0:
+                if len(bgs) == 0:
+                    raise ValueError(
+                        "backgrounds is empty; use trace_particles_boozer for a "
+                        "collisionless trace"
+                    )
+                v0_val = float(np.sqrt(2.0 * ekin_s / mass))
+                _validate_parallel_speeds(vpar_a, v0_val)
+            return (
+                stz_a,
+                vpar_a,
+                npart,
+                tmax_a,
+                ekin_s,
+                v0_val,
+                resolved_mode,
+                bgs,
+                gtol,
+            )
+
+        (
+            stz_arr,
+            vpar_arr,
+            nparticles,
+            tmax_arr,
+            ekin_scalar,
+            v0,
+            resolved_mode,
+            backgrounds,
+            gpu_tol,
+        ) = _mpi_checked(
+            comm,
+            _validate_collision,
+            label="GPU collision validation",
+            check_equal=lambda r: r[2],
+        )
+        cfield = _mpi_checked(
+            comm,
+            lambda: get_catapult_boozer_field(
+                field, mode=resolved_mode, precision="double"
+            ),
+            label="GPU collision field setup",
+        )
+        if nparticles == 0:
+            return [], []
+
+        def _launch_collision_slice(first, last):
+            stz_s = stz_arr[first:last]
+            vpar_s = vpar_arr[first:last]
+            tmax_s = tmax_arr[first:last]
+
+            def _launch_active(mask):
+                sub_stz = stz_s[mask]
+                sub_vpar = vpar_s[mask]
+                sub_tmax = tmax_s[mask]
+                out = backend.trace_particles_boozer_with_collisions_gpu(
+                    cfield,
+                    sub_stz,
+                    sub_vpar,
+                    backgrounds,
+                    tmax=sub_tmax,
+                    mass=mass,
+                    charge=charge,
+                    Ekin=ekin_scalar,
+                    tol=gpu_tol,
+                    rng_seed=int(rng_seed) + first,
+                )
+                act_tys = []
+                act_hits = []
+                for j in range(len(sub_tmax)):
+                    init_row = np.array(
+                        [
+                            [
+                                0.0,
+                                sub_stz[j, 0],
+                                sub_stz[j, 1],
+                                sub_stz[j, 2],
+                                sub_vpar[j],
+                                v0,
+                            ]
+                        ],
+                        dtype=np.float64,
+                    )
+                    final_row = np.asarray(out[j, :6], dtype=np.float64).reshape(1, 6)
+                    act_tys.append(np.vstack((init_row, final_row)))
+                    lost = out[j, 0] < sub_tmax[j] * (1.0 - 1e-6) or out[j, 1] >= 1.0
+                    if lost:
+                        act_hits.append(
+                            np.array(
+                                [
+                                    [
+                                        out[j, 0],
+                                        -1.0,
+                                        out[j, 1],
+                                        out[j, 2],
+                                        out[j, 3],
+                                        out[j, 4],
+                                        out[j, 5],
+                                    ]
+                                ],
+                                dtype=np.float64,
+                            )
+                        )
+                    else:
+                        act_hits.append(np.asarray([]))
+                return act_tys, act_hits
+
+            return _run_active_gpu_slice(
+                tmax_s,
+                _launch_active,
+                lambda j: np.array(
+                    [[0.0, stz_s[j, 0], stz_s[j, 1], stz_s[j, 2], vpar_s[j], v0]] * 2,
+                    dtype=np.float64,
+                ),
+            )
+
+        return _mpi_gpu_dispatch(
+            comm,
+            nparticles,
+            _launch_collision_slice,
+            label="GPU collision tracing",
+        )
+
     if stopping_criteria is None:
         stopping_criteria = []
     if abstol is None:
@@ -464,6 +650,12 @@ def trace_particles_boozer_perturbed_with_collisions(
         Tuple ``(res_tys, res_hits)`` with the same layout as
         :func:`trace_particles_boozer_with_collisions`.
     """
+    if is_gpu():
+        raise NotImplementedError(
+            "GPU tracing is not implemented for "
+            "trace_particles_boozer_perturbed_with_collisions; use "
+            "firm3d.set_device('cpu')."
+        )
     if stopping_criteria is None:
         stopping_criteria = []
     if abstol is None:
