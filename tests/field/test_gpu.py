@@ -1910,9 +1910,9 @@ class TestDeviceInterpolantTable(unittest.TestCase):
         cases = [
             (aten, True, True),
             (tests + "n3are_R7.75B5.7.nc", False, True),
-            # 1m/1T LSP is smaller than a 3.5 MeV alpha gyroradius, so trace
-            # orbits reach the outer perturbed cell; check mask + RHS derivs.
-            (tests + "LandremanSenguptaPlunk_section5p3.nc", False, False),
+            # 1m/1T LP2021 QA is smaller than a 3.5 MeV alpha gyroradius, so
+            # trace orbits reach outer cells; check mask + RHS derivs.
+            (tests + "LandremanPaul2021_QA_lowres.nc", False, False),
         ]
         for fname, vacuum, check_trace in cases:
             bri, field, _ = get_field(fname, 15, vacuum)
@@ -1922,6 +1922,13 @@ class TestDeviceInterpolantTable(unittest.TestCase):
                     flux = self.flux_masks(cf)[0]
                     self.assertEqual(cf.gpu_table().flux_1d_mask() & flux, flux)
                     self.assert_1d_matches_3d(cf, check_trace=check_trace)
+
+        # Asymmetric equilibria must still fail closed on CatapultBoozerField.
+        _bri_asym, field_asym, _ = get_field(
+            tests + "LandremanSenguptaPlunk_section5p3.nc", 4, False
+        )
+        with self.assertRaises(NotImplementedError):
+            CatapultBoozerField(field_asym, 4, 4, 4, precision="double")
 
         # every SAW column 4..9 is 1D; strong (> 10 kV) waves trace cleanly
         stz, vpar = self.STZ_INNER, self.VPAR_INNER
