@@ -24,6 +24,8 @@ from firm3d.catapult.tracing import (
     trace_particles_boozer_perturbed_gpu,
     trace_particles_boozer_perturbed_with_collisions_gpu,
     trace_particles_boozer_with_collisions_gpu,
+    trace_poincare_boozer_gpu,
+    trace_poincare_boozer_perturbed_gpu,
 )
 from firm3d.field.boozermagneticfield import (
     BoozerMagneticField,
@@ -88,6 +90,10 @@ class _CatapultBackend:
     )
     trace_particles_boozer_with_collisions_gpu = staticmethod(
         trace_particles_boozer_with_collisions_gpu
+    )
+    trace_poincare_boozer_gpu = staticmethod(trace_poincare_boozer_gpu)
+    trace_poincare_boozer_perturbed_gpu = staticmethod(
+        trace_poincare_boozer_perturbed_gpu
     )
 
     @staticmethod

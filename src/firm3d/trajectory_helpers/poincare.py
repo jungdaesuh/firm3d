@@ -2,14 +2,34 @@ from warnings import warn
 
 import numpy as np
 
+import firm3dpp
+from .._core.device import (
+    device_config,
+    get_catapult_boozer_field,
+    get_catapult_perturbed_field,
+    get_gpu_backend,
+    is_gpu,
+    require_cuda_available,
+)
 from .._core.util import parallel_loop_bounds
 from ..field.boozermagneticfield import (
     ShearAlfvenHarmonic,
     ShearAlfvenWavesSuperposition,
 )
+from ..field.collisions import (
+    ThermalBackground,
+    _validate_coulomb_log,
+    _validate_species_count,
+    trace_particles_boozer_perturbed_with_collisions,
+    trace_particles_boozer_with_collisions,
+)
 from ..field.tracing import (
     MaxToroidalFluxStoppingCriterion,
     MinToroidalFluxStoppingCriterion,
+    _mpi_checked,
+    _validate_gpu_axis,
+    _validate_gpu_ode_solver,
+    _validate_gpu_tol,
     trace_particles_boozer,
     trace_particles_boozer_perturbed,
 )
@@ -24,6 +44,324 @@ from ._utils import (
     return_DA,
     _solve_vpar_perturbed,
 )
+
+
+_GPU_POINCARE_BASE_KEYS = frozenset(
+    ("tol", "abstol", "reltol", "mode", "ODE_solver", "DP_hmin")
+)
+_CPU_COLLISION_SOLVER_KEYS = frozenset(
+    ("tol", "abstol", "reltol", "mode", "ODE_solver", "ode_solver", "DP_hmin")
+)
+_SAW_HARMONIC_TYPES = (ShearAlfvenHarmonic, firm3dpp.ShearAlfvenHarmonic)
+
+
+class _SegmentStoppedError(RuntimeError):
+    """Internal marker for normal particle stopping inside passing_map."""
+
+
+def _gpu_theta_shift(s0, theta0):
+    """Offset between requested theta0 and the kernel's atan2(x2, x1) start."""
+    s = max(float(s0), 0.0)
+    return float(theta0) - float(
+        np.arctan2(s * np.sin(theta0), s * np.cos(theta0))
+    )
+
+
+def _wrap_theta(theta):
+    """Wrap an angle to [-pi, pi], matching CPU axis=2 output."""
+    return float(np.arctan2(np.sin(theta), np.cos(theta)))
+
+
+def _saw_waves(saw):
+    """Return the underlying C++ harmonic objects for a harmonic or superposition."""
+    if isinstance(saw, _SAW_HARMONIC_TYPES):
+        return [saw]
+    return [saw.get_wave(k) for k in range(len(saw))]
+
+
+def _set_saw_time_phase(saw, t, orig_phases=None):
+    """Advance every harmonic's phase by omega * t from its saved initial offset."""
+    waves = _saw_waves(saw)
+    if orig_phases is None:
+        orig_phases = [0.0] * len(waves)
+    for wave, orig_phase in zip(waves, orig_phases):
+        wave.phase = float(orig_phase) + float(wave.omega) * float(t)
+
+
+def _validate_axis_option(axis):
+    """Validate optional axis (None or integer 0, 1, 2)."""
+    if axis is None:
+        return None
+    if isinstance(axis, bool) or not isinstance(axis, (int, np.integer)):
+        raise ValueError(f"axis must be an integer 0, 1, or 2, got {axis!r}")
+    axis_int = int(axis)
+    if axis_int not in (0, 1, 2):
+        raise ValueError(f"axis must be 0, 1, or 2, got {axis!r}")
+    return axis_int
+
+
+def _effective_axis(solver_options):
+    """Return the effective axis actually integrated (symplectic uses 0)."""
+    solver = solver_options.get("ODE_solver", solver_options.get("ode_solver"))
+    if solver == "symplectic":
+        return 0
+    axis = _validate_axis_option(solver_options.get("axis"))
+    return 2 if axis is None else axis
+
+
+def _validate_positive_tol(name, value):
+    """Require a finite positive tolerance scalar."""
+    val = float(value)
+    if not np.isfinite(val) or val <= 0.0:
+        raise ValueError(f"{name} must be finite and positive, got {value!r}")
+
+
+def _validate_perturbed_collisional_mode(mode, field_type):
+    """Enforce the same gc_vac/gc_nok mode contract on CPU and GPU."""
+    if mode is None:
+        effective = "gc_" + field_type if field_type else "gc"
+    else:
+        if not isinstance(mode, str):
+            raise ValueError(f"mode must be 'gc_vac' or 'gc_nok', got {mode!r}")
+        effective = mode.lower()
+    if effective not in ("gc_vac", "gc_nok"):
+        raise ValueError(
+            "perturbed collision tracing supports 'gc_vac' and 'gc_nok' only, "
+            f"got mode={effective!r}."
+        )
+    return effective
+
+
+def _validate_poincare_backgrounds(backgrounds, mass, charge):
+    """Validate collisional backgrounds up front on both CPU and GPU."""
+    if isinstance(backgrounds, ThermalBackground):
+        bgs = [backgrounds]
+    else:
+        bgs = list(backgrounds)
+    if len(bgs) == 0:
+        raise ValueError(
+            "backgrounds is empty; pass backgrounds=None for a collisionless map."
+        )
+    for bg in bgs:
+        if not isinstance(bg, ThermalBackground):
+            raise TypeError(
+                "backgrounds must be a ThermalBackground or sequence of "
+                f"ThermalBackground instances, got {type(bg).__name__}."
+            )
+    _validate_species_count(bgs)
+    cpp_bgs = [bg._to_cpp() for bg in bgs]
+    _validate_coulomb_log(cpp_bgs, float(mass), float(charge))
+    return bgs
+
+
+def _resolve_solver_name(solver_options, default=None):
+    """Extract ODE solver name, rejecting conflicting ODE_solver/ode_solver."""
+    has_upper = "ODE_solver" in solver_options
+    has_lower = "ode_solver" in solver_options
+    if has_upper and has_lower:
+        if solver_options["ODE_solver"] != solver_options["ode_solver"]:
+            raise ValueError(
+                "Conflicting ODE_solver and ode_solver entries in solver_options: "
+                f"{solver_options['ODE_solver']!r} vs {solver_options['ode_solver']!r}."
+            )
+        return solver_options["ODE_solver"]
+    if has_upper:
+        return solver_options["ODE_solver"]
+    if has_lower:
+        return solver_options["ode_solver"]
+    return default
+
+
+def _prepare_gpu_poincare_options(
+    solver_options,
+    *,
+    chaos_detection,
+    comm,
+    allow_axis=True,
+    allow_lowercase_ode_solver=False,
+    backgrounds=None,
+    mass=None,
+    charge=None,
+    perturbed_field_type=None,
+):
+    """
+    Validate the solver options a batched GPU Poincare run can honor.
+
+    Returns (gpu_tol, mode). The GPU kernels take one tolerance, one ODE
+    solver, and no dense output, so option combinations without a GPU
+    counterpart fail closed before any launch. Validation is gathered across
+    MPI ranks so a bad option raises on every rank instead of hanging.
+    """
+
+    def _check():
+        allowed = set(_GPU_POINCARE_BASE_KEYS)
+        if allow_axis:
+            allowed.add("axis")
+        if allow_lowercase_ode_solver:
+            allowed.add("ode_solver")
+        unsupported = set(solver_options) - allowed
+        if unsupported:
+            raise NotImplementedError(
+                "GPU Poincare tracing does not support solver_options "
+                f"{sorted(unsupported)}; supported options are "
+                f"{sorted(allowed)}."
+            )
+        require_cuda_available()
+        if device_config()["precision"] != "double":
+            raise ValueError(
+                "GPU Poincare tracing runs in double precision; call "
+                "firm3d.set_device('gpu', precision='double')."
+            )
+        if chaos_detection:
+            raise NotImplementedError(
+                "GPU Poincare tracing does not record the full trajectory "
+                "histories needed for chaos detection (WBA)."
+            )
+        gpu_tol = _validate_gpu_tol(
+            solver_options.get("tol", 1e-9),
+            solver_options.get("abstol"),
+            solver_options.get("reltol"),
+        )
+        solver = _resolve_solver_name(solver_options, default="boost")
+        _validate_gpu_ode_solver(solver, allowed=("boost", "dormand_prince"))
+        if allow_axis:
+            axis = _validate_axis_option(solver_options.get("axis"))
+            if axis not in (None, 0):
+                _validate_gpu_axis(axis)
+        if solver_options.get("DP_hmin", 0.0) != 0.0:
+            raise NotImplementedError(
+                "GPU Poincare tracing does not support non-zero DP_hmin."
+            )
+        mode = solver_options.get("mode")
+        if backgrounds is not None and perturbed_field_type is not None:
+            mode = _validate_perturbed_collisional_mode(mode, perturbed_field_type)
+        elif mode is not None:
+            if not isinstance(mode, str) or mode.lower() not in (
+                "gc",
+                "gc_vac",
+                "gc_nok",
+            ):
+                raise ValueError(
+                    f"mode must be 'gc', 'gc_vac' or 'gc_nok', got {mode!r}"
+                )
+            mode = mode.lower()
+        if backgrounds is not None:
+            _validate_poincare_backgrounds(backgrounds, mass, charge)
+        return gpu_tol, mode
+
+    return _mpi_checked(comm, _check, label="GPU Poincare option validation")
+
+
+def _cpu_collision_options(
+    solver_options, *, allow_axis=False, perturbed_field_type=None
+):
+    """Translate Poincare solver options to CPU collisional tracer keys."""
+    allowed = (
+        _CPU_COLLISION_SOLVER_KEYS | {"axis"}
+        if allow_axis
+        else _CPU_COLLISION_SOLVER_KEYS
+    )
+    unsupported = set(solver_options) - allowed
+    if unsupported:
+        raise TypeError(
+            "Unsupported solver_options for collisional Poincare tracing: "
+            f"{sorted(unsupported)}."
+        )
+    if allow_axis and "axis" in solver_options:
+        _validate_axis_option(solver_options["axis"])
+    options = {
+        key: solver_options[key]
+        for key in ("tol", "abstol", "reltol", "mode", "DP_hmin")
+        if key in solver_options
+    }
+    for key in ("tol", "abstol", "reltol"):
+        if key in options and options[key] is not None:
+            _validate_positive_tol(key, options[key])
+    solver = _resolve_solver_name(solver_options)
+    if solver is not None:
+        if solver not in ("boost", "dormand_prince"):
+            raise ValueError(
+                "collision tracing supports ode_solver 'boost' or "
+                f"'dormand_prince', got {solver!r}"
+            )
+        options["ode_solver"] = solver
+    if perturbed_field_type is not None:
+        _validate_perturbed_collisional_mode(
+            options.get("mode"), perturbed_field_type
+        )
+    elif "mode" in options and options["mode"] is not None:
+        mode = options["mode"]
+        if not isinstance(mode, str) or mode.lower() not in ("gc", "gc_vac", "gc_nok"):
+            raise ValueError(f"mode must be 'gc', 'gc_vac' or 'gc_nok', got {mode!r}")
+    if "DP_hmin" in options:
+        hmin = float(options["DP_hmin"])
+        if not np.isfinite(hmin) or hmin < 0.0:
+            raise ValueError(f"DP_hmin must be finite and non-negative, got {hmin}")
+    return options
+
+
+def _validate_cpu_solver_options(solver_options, *, allow_axis):
+    """Validate common CPU solver_options before loops, even when Nmaps=0."""
+    if not allow_axis and "axis" in solver_options:
+        raise TypeError(
+            "PassingPerturbedPoincare fixes axis=0; do not pass 'axis' in "
+            "solver_options."
+        )
+    if allow_axis and "axis" in solver_options:
+        _validate_axis_option(solver_options["axis"])
+    for key in ("tol", "abstol", "reltol"):
+        if key in solver_options and solver_options[key] is not None:
+            _validate_positive_tol(key, solver_options[key])
+    if "DP_hmin" in solver_options:
+        hmin = float(solver_options["DP_hmin"])
+        if not np.isfinite(hmin) or hmin < 0.0:
+            raise ValueError(f"DP_hmin must be finite and non-negative, got {hmin}")
+    mode = solver_options.get("mode")
+    if mode is not None and (
+        not isinstance(mode, str) or mode.lower() not in ("gc", "gc_vac", "gc_nok")
+    ):
+        raise ValueError(f"mode must be 'gc', 'gc_vac' or 'gc_nok', got {mode!r}")
+
+
+def _validate_cpu_collisional_setup(
+    backgrounds,
+    solver_options,
+    *,
+    mass,
+    charge,
+    chaos_detection,
+    allow_axis,
+    comm,
+    label,
+    perturbed_field_type=None,
+):
+    """Validate CPU collisional options and backgrounds collectively on all ranks."""
+
+    def _check():
+        if chaos_detection:
+            raise NotImplementedError(
+                "collisional Poincare maps cannot compute WBA chaos detection "
+                "from the (2, 6) endpoint trajectories."
+            )
+        _cpu_collision_options(
+            solver_options,
+            allow_axis=allow_axis,
+            perturbed_field_type=perturbed_field_type,
+        )
+        _validate_poincare_backgrounds(backgrounds, mass, charge)
+
+    _mpi_checked(comm, _check, label=label)
+
+
+def _gather_rank_lists(comm, *lists):
+    """Concatenate each per-rank list across MPI ranks, preserving rank order."""
+    if comm is None:
+        return lists
+    gathered = [comm.allgather(values) for values in lists]
+    return tuple(
+        [item for rank_values in values for item in rank_values]
+        for values in gathered
+    )
 
 
 class PassingPoincare:
@@ -49,6 +387,8 @@ class PassingPoincare:
         helicity_Mp=None,
         chaos_detection=False,
         nconvergence_points=None,
+        backgrounds=None,
+        rng_seed=0,
     ):
         r"""
         Initialize and compute the passing Poincare map, evaluated by
@@ -97,7 +437,22 @@ class PassingPoincare:
                                   detection metric. If None and
                                   chaos_detection=True, a single evaluation
                                   at the end of the trajectory is used.
+            backgrounds : Optional thermal background or list of them for
+                          Monte Carlo Coulomb collisions (default: None).
+            rng_seed : Base collision RNG seed (default: 0).
+
+        Notes:
+            When GPU tracing is active via
+            ``firm3d.set_device("gpu", precision="double")``, ``peta_all`` is
+            evaluated directly on the exact ``zeta = 0`` crossing points rather
+            than the last saved trajectory step used on CPU.
         """
+        if get_gpu_backend().is_catapult_boozer_field(field):
+            raise TypeError(
+                "PassingPoincare expects a BoozerMagneticField, not "
+                f"{type(field).__name__}; call "
+                "firm3d.set_device('gpu', precision='double') to run on the GPU."
+            )
         if solver_options is None:
             solver_options = {}
         if sign_vpar not in [-1, 1]:
@@ -153,6 +508,8 @@ class PassingPoincare:
         self.DA_poinc = chaos_detection
         self.nconvergence_points = nconvergence_points
         self.solver_options = solver_options
+        self.backgrounds = backgrounds
+        self.rng_seed = rng_seed
         if self.DA_poinc:
             if nconvergence_points is None:
                 self.nconvergence_points = 1
@@ -229,7 +586,7 @@ class PassingPoincare:
 
         return vpars_init, s_init, thetas_init
 
-    def passing_map(self, point):
+    def passing_map(self, point, Ekin=None, rng_seed=None):
         r"""
         Given the coordinates (s,theta,vpar) at zeta = 0, integrates the guiding
         center equations until the trajectory returns to the zeta = 0 plane.
@@ -241,6 +598,9 @@ class PassingPoincare:
         Args:
             point : A numpy array of shape (3,) containing the initial coordinates
                 (s,theta,vpar).
+            Ekin : Optional kinetic energy for this segment; used only with
+                collisions, where the energy changes between segments.
+            rng_seed : Optional collision RNG seed for this segment.
 
         Returns:
             point : A numpy array of shape (3,) containing the coordinates
@@ -256,31 +616,58 @@ class PassingPoincare:
         points[:, 1] = point[1]
         points[:, 2] = 0
         # Set solver options needed for passing map
-        res_tys, res_hits = trace_particles_boozer(
-            self.field,
-            points,
-            [point[2]],
-            tmax=self.tmax,
-            mass=self.mass,
-            charge=self.charge,
-            Ekin=self.Ekin,
-            vpars=[0.0],
-            phases=[0.0],
-            n_zetas=[1.0],
-            m_thetas=[0.0],
-            omegas=[0.0],
-            stopping_criteria=[
-                MaxToroidalFluxStoppingCriterion(0.99),
-            ],
-            forget_exact_path=False,
-            vpars_stop=True,
-            phases_stop=True,
-            **self.solver_options,
-        )
+        if self.backgrounds is None:
+            res_tys, res_hits = trace_particles_boozer(
+                self.field,
+                points,
+                [point[2]],
+                tmax=self.tmax,
+                mass=self.mass,
+                charge=self.charge,
+                Ekin=self.Ekin,
+                vpars=[0.0],
+                phases=[0.0],
+                n_zetas=[1.0],
+                m_thetas=[0.0],
+                omegas=[0.0],
+                stopping_criteria=[
+                    MaxToroidalFluxStoppingCriterion(0.99),
+                ],
+                forget_exact_path=False,
+                vpars_stop=True,
+                phases_stop=True,
+                **self.solver_options,
+            )
+        else:
+            res_tys, res_hits = trace_particles_boozer_with_collisions(
+                self.field,
+                points,
+                [point[2]],
+                self.backgrounds,
+                tmax=self.tmax,
+                mass=self.mass,
+                charge=self.charge,
+                Ekin=self.Ekin if Ekin is None else Ekin,
+                vpars=[0.0],
+                phases=[0.0],
+                n_zetas=[1.0],
+                m_thetas=[0.0],
+                omegas=[0.0],
+                stopping_criteria=[
+                    MaxToroidalFluxStoppingCriterion(0.99),
+                ],
+                vpars_stop=True,
+                phases_stop=True,
+                axis=_effective_axis(self.solver_options),
+                rng_seed=0 if rng_seed is None else int(rng_seed),
+                **_cpu_collision_options(self.solver_options, allow_axis=True),
+            )
         if len(res_hits[0]) == 0:
-            raise RuntimeError("No stopping criterion reached in passing_map.")
+            raise _SegmentStoppedError("No stopping criterion reached in passing_map.")
 
         res_hit = res_hits[0][0, :]  # Only check the first hit or stopping criterion
+        if self.backgrounds is not None:
+            self._last_collision_hit = res_hit.copy()
         time_momentum = res_tys[0][:, 0]
 
         points_traj = np.zeros((res_tys[0].shape[0], 3))
@@ -303,6 +690,10 @@ class PassingPoincare:
             peta = np.column_stack((time_momentum, peta))
 
         if res_hit[1] == 0:  # Check that the zetas=[0] plane was hit
+            if float(res_hit[0]) > self.tmax:
+                raise _SegmentStoppedError(
+                    "Poincare crossing exceeded tmax in passing_map."
+                )
             point[0] = res_hit[2]
             point[1] = res_hit[3]
             point[2] = res_hit[5]
@@ -312,7 +703,139 @@ class PassingPoincare:
             else:
                 return point, time, []
         else:
-            raise RuntimeError("Alternative stopping criterion reached in passing_map.")
+            raise _SegmentStoppedError(
+                "Alternative stopping criterion reached in passing_map."
+            )
+
+    def _compute_passing_map_gpu(self, Ntrj):
+        """Evaluate all return maps in one batched GPU Poincare launch."""
+        backend = get_gpu_backend()
+        gpu_tol, mode = _prepare_gpu_poincare_options(
+            self.solver_options,
+            chaos_detection=self.DA_poinc,
+            comm=self.comm,
+            allow_axis=True,
+            allow_lowercase_ode_solver=self.backgrounds is not None,
+            backgrounds=self.backgrounds,
+            mass=self.mass,
+            charge=self.charge,
+        )
+        cfield = _mpi_checked(
+            self.comm,
+            lambda: get_catapult_boozer_field(
+                self.field, mode=mode, precision="double"
+            ),
+            label="GPU Poincare field setup",
+        )
+        first, last = parallel_loop_bounds(self.comm, Ntrj)
+        n_local = last - first
+        s_local = np.asarray(self.s_init[first:last], dtype=np.float64)
+        th_local = np.asarray(self.thetas_init[first:last], dtype=np.float64)
+        vp_local = np.asarray(self.vpars_init[first:last], dtype=np.float64)
+        stz_inits = np.column_stack(
+            (s_local, th_local, np.zeros(n_local, dtype=np.float64))
+        )
+
+        def _run_launch():
+            if self.Nmaps > 0 and n_local > 0:
+                _, h, c = backend.trace_poincare_boozer_gpu(
+                    cfield,
+                    stz_inits,
+                    vp_local,
+                    tmax=float(self.Nmaps) * float(self.tmax),
+                    mass=self.mass,
+                    charge=self.charge,
+                    Ekin=self.Ekin,
+                    tol=gpu_tol,
+                    phases=[0.0],
+                    n_zetas=[1.0],
+                    m_thetas=[0.0],
+                    omegas=[0.0],
+                    vpars=[0.0],
+                    max_hits=int(self.Nmaps),
+                    s_min=0.0,
+                    s_max=0.99,
+                    phases_stop=False,
+                    vpars_stop=True,
+                    backgrounds=self.backgrounds,
+                    rng_seed=int(self.rng_seed) + first,
+                )
+                return h, c
+            return None, None
+
+        hits, counts = _mpi_checked(
+            self.comm, _run_launch, label="GPU passing Poincare launch"
+        )
+
+        wrap_theta = _effective_axis(self.solver_options) != 0
+
+        def _build_local():
+            s_all = []
+            thetas_all = []
+            vpars_all = []
+            t_all = []
+            peta_all = []
+            DA_all = []
+            DA_times = []
+            for i in range(n_local):
+                s0 = float(s_local[i])
+                th0 = float(th_local[i])
+                vp0 = float(vp_local[i])
+                s_traj = [s0]
+                thetas_traj = [th0]
+                vpars_traj = [vp0]
+                t_traj = [0]
+                if hits is not None:
+                    theta_shift = _gpu_theta_shift(s0, th0)
+                    prev_t = 0.0
+                    for row in hits[i, : int(counts[i])]:
+                        if row[1] != 0.0:
+                            break
+                        dt_seg = float(row[0] - prev_t)
+                        if dt_seg > self.tmax:
+                            break
+                        s_traj.append(float(row[2]))
+                        th_hit = (
+                            _wrap_theta(row[3])
+                            if wrap_theta
+                            else float(row[3] + theta_shift)
+                        )
+                        thetas_traj.append(th_hit)
+                        vpars_traj.append(float(row[5]))
+                        t_traj.append(dt_seg)
+                        prev_t = float(row[0])
+                if self.peta_profile:
+                    points = np.column_stack(
+                        (
+                            s_traj,
+                            thetas_traj,
+                            np.zeros(len(s_traj), dtype=np.float64),
+                        )
+                    )
+                    peta = compute_peta(
+                        self.field,
+                        points,
+                        np.asarray(vpars_traj, dtype=np.float64),
+                        self.mass,
+                        self.charge,
+                        self.helicity_M,
+                        self.helicity_N,
+                        helicity_Mp=self.helicity_Mp,
+                        helicity_Np=self.helicity_Np,
+                    )
+                    peta_all.append(peta.tolist())
+                s_all.append(s_traj)
+                thetas_all.append(thetas_traj)
+                vpars_all.append(vpars_traj)
+                t_all.append(t_traj)
+                DA_all.append([])
+                DA_times.append([])
+            return s_all, thetas_all, vpars_all, t_all, peta_all, DA_all, DA_times
+
+        local_lists = _mpi_checked(
+            self.comm, _build_local, label="GPU passing Poincare post-processing"
+        )
+        return _gather_rank_lists(self.comm, *local_lists)
 
     def compute_passing_map(self):
         r"""
@@ -330,87 +853,119 @@ class PassingPoincare:
             DA_times : List of transit indices at which DA was evaluated.
         """
         Ntrj = len(self.s_init)
+        if is_gpu():
+            return self._compute_passing_map_gpu(Ntrj)
+        if self.backgrounds is not None:
+            _validate_cpu_collisional_setup(
+                self.backgrounds,
+                self.solver_options,
+                mass=self.mass,
+                charge=self.charge,
+                chaos_detection=self.DA_poinc,
+                allow_axis=True,
+                comm=self.comm,
+                label="CPU collisional passing Poincare validation",
+            )
+        else:
+            _mpi_checked(
+                self.comm,
+                lambda: _validate_cpu_solver_options(
+                    self.solver_options, allow_axis=True
+                ),
+                label="CPU passing Poincare option validation",
+            )
 
-        s_all = []
-        peta_all = []
-        thetas_all = []
-        vpars_all = []
-        DA_all = []
-        DA_times = []
-        t_all = []
         first, last = parallel_loop_bounds(self.comm, Ntrj)
-        for itrj in range(first, last):
-            tr = [self.s_init[itrj], self.thetas_init[itrj], self.vpars_init[itrj]]
-            s_traj = [tr[0]]
-            points_traj = np.zeros((1, 3))
-            points_traj[:, 0] = self.s_init[itrj]
-            points_traj[:, 1] = self.thetas_init[itrj]
-            points_traj[:, 2] = 0
 
-            if self.peta_profile:
-                peta = compute_peta(
-                    self.field,
-                    points_traj,
+        def _run_local():
+            s_all = []
+            peta_all = []
+            thetas_all = []
+            vpars_all = []
+            DA_all = []
+            DA_times = []
+            t_all = []
+            for itrj in range(first, last):
+                tr = [
+                    self.s_init[itrj],
+                    self.thetas_init[itrj],
                     self.vpars_init[itrj],
-                    self.mass,
-                    self.charge,
-                    self.helicity_M,
-                    self.helicity_N,
-                    helicity_Mp=self.helicity_Mp,
-                    helicity_Np=self.helicity_Np,
-                )
-                peta_traj = [peta[0]]
-                Peta = np.array([[0, peta[0]]])
-            else:
-                peta_traj = []
+                ]
+                s_traj = [tr[0]]
+                points_traj = np.zeros((1, 3))
+                points_traj[:, 0] = self.s_init[itrj]
+                points_traj[:, 1] = self.thetas_init[itrj]
+                points_traj[:, 2] = 0
 
-            thetas_traj = [tr[1]]
-            vpars_traj = [tr[2]]
-            particle_DAs = []
-            particle_DA_times = []
-            t_traj = [0]
-            for _jj in range(self.Nmaps):
-                try:
-                    tr, time, Peta_iter = self.passing_map(tr)
+                if self.peta_profile:
+                    peta = compute_peta(
+                        self.field,
+                        points_traj,
+                        self.vpars_init[itrj],
+                        self.mass,
+                        self.charge,
+                        self.helicity_M,
+                        self.helicity_N,
+                        helicity_Mp=self.helicity_Mp,
+                        helicity_Np=self.helicity_Np,
+                    )
+                    peta_traj = [peta[0]]
+                    Peta = np.array([[0, peta[0]]])
+                else:
+                    peta_traj = []
 
-                    if self.peta_profile:
-                        peta_traj.append(Peta_iter[-1, 1])
-                        # shift time column by orbit time
-                        Peta_iter[:, 0] += Peta[-1, 0]
-                        Peta = np.vstack((Peta, Peta_iter[1:, :]))
-                    else:
-                        peta_traj.append(np.nan)
+                thetas_traj = [tr[1]]
+                vpars_traj = [tr[2]]
+                particle_DAs = []
+                particle_DA_times = []
+                t_traj = [0]
+                Ekin_cur = self.Ekin
+                seed = int(self.rng_seed) + itrj * max(int(self.Nmaps), 1)
+                for _jj in range(self.Nmaps):
+                    try:
+                        if self.backgrounds is None:
+                            tr, time, Peta_iter = self.passing_map(tr)
+                        else:
+                            tr, time, Peta_iter = self.passing_map(
+                                tr, Ekin=Ekin_cur, rng_seed=seed + _jj
+                            )
+                            Ekin_cur = (
+                                0.5 * self.mass * self._last_collision_hit[6] ** 2
+                            )
 
-                    t_traj.append(time)
-                    s_traj.append(tr[0])
+                        if self.peta_profile:
+                            peta_traj.append(Peta_iter[-1, 1])
+                            # shift time column by orbit time
+                            Peta_iter[:, 0] += Peta[-1, 0]
+                            Peta = np.vstack((Peta, Peta_iter[1:, :]))
+                        else:
+                            peta_traj.append(np.nan)
 
-                    thetas_traj.append(tr[1])
-                    vpars_traj.append(tr[2])
-                    if self.DA_poinc and _jj in self.WBA_transit_steps:
-                        time_at_evaluation, DA_at_evaluation = return_DA(Peta)
-                        particle_DAs.append(DA_at_evaluation)
-                        particle_DA_times.append(_jj)
-                except RuntimeError:
-                    break
-            if self.peta_profile:
-                peta_all.append(peta_traj)
-            s_all.append(s_traj)
-            thetas_all.append(thetas_traj)
-            vpars_all.append(vpars_traj)
-            t_all.append(t_traj)
-            DA_all.append(particle_DAs)
-            DA_times.append(particle_DA_times)
+                        t_traj.append(time)
+                        s_traj.append(tr[0])
 
-        if self.comm is not None:
-            peta_all = [i for o in self.comm.allgather(peta_all) for i in o]
-            s_all = [i for o in self.comm.allgather(s_all) for i in o]
-            thetas_all = [i for o in self.comm.allgather(thetas_all) for i in o]
-            vpars_all = [i for o in self.comm.allgather(vpars_all) for i in o]
-            t_all = [i for o in self.comm.allgather(t_all) for i in o]
-            DA_all = [i for o in self.comm.allgather(DA_all) for i in o]
-            DA_times = [i for o in self.comm.allgather(DA_times) for i in o]
+                        thetas_traj.append(tr[1])
+                        vpars_traj.append(tr[2])
+                        if self.DA_poinc and _jj in self.WBA_transit_steps:
+                            time_at_evaluation, DA_at_evaluation = return_DA(Peta)
+                            particle_DAs.append(DA_at_evaluation)
+                            particle_DA_times.append(_jj)
+                    except _SegmentStoppedError:
+                        break
+                if self.peta_profile:
+                    peta_all.append(peta_traj)
+                s_all.append(s_traj)
+                thetas_all.append(thetas_traj)
+                vpars_all.append(vpars_traj)
+                t_all.append(t_traj)
+                DA_all.append(particle_DAs)
+                DA_times.append(particle_DA_times)
+            return s_all, thetas_all, vpars_all, t_all, peta_all, DA_all, DA_times
 
-        return s_all, thetas_all, vpars_all, t_all, peta_all, DA_all, DA_times
+        local_lists = _mpi_checked(
+            self.comm, _run_local, label="CPU passing Poincare tracing"
+        )
+        return _gather_rank_lists(self.comm, *local_lists)
 
     def compute_frequencies(self, s_profile=True):
         """
@@ -446,7 +1001,7 @@ class PassingPoincare:
                 peta_prof : Array of unique canonical-momentum values.
                 s_prof : Array of mean s values corresponding to each p_eta.
         """
-        if "axis" in self.solver_options and self.solver_options["axis"] != 0:
+        if _effective_axis(self.solver_options) != 0:
             raise ValueError(
                 'ODE solver must integrate with solver_options["axis"]=0 to '
                 "compute passing frequencies."
@@ -805,6 +1360,12 @@ class TrappedPoincare:
                                   single evaluation at the end of the trajectory
                                   is used.
         """
+        if get_gpu_backend().is_catapult_boozer_field(field):
+            raise TypeError(
+                "TrappedPoincare expects a BoozerMagneticField, not "
+                f"{type(field).__name__}; call "
+                "firm3d.set_device('gpu', precision='double') to run on the GPU."
+            )
         if solver_options is None:
             solver_options = {}
         self.field = field
@@ -951,17 +1512,23 @@ class TrappedPoincare:
         )
 
         if len(res_hits[0]) == 0:
-            raise RuntimeError("No stopping criterion reached in trapped_map.")
+            raise _SegmentStoppedError("No stopping criterion reached in trapped_map.")
 
         res_hit = res_hits[0][0, :]  # Only check the first hit or stopping criterion
 
         if res_hit[1] == 0:  # Check that the vpars=[0] plane was hit
+            if float(res_hit[0]) > self.tmax:
+                raise _SegmentStoppedError(
+                    "Bounce crossing exceeded tmax in trapped_map."
+                )
             point[0] = res_hit[2]
             point[1] = chi(res_hit[3], res_hit[4], self.helicity_M, self.helicity_N)
             point[2] = eta(res_hit[3], res_hit[4], self.helicity_Mp, self.helicity_Np)
             time = res_hit[0]
         else:
-            raise RuntimeError("Alternative stopping criterion reached in passing_map.")
+            raise _SegmentStoppedError(
+                "Alternative stopping criterion reached in passing_map."
+            )
 
         if not self.DA_poinc:
             return point, time
@@ -1106,6 +1673,147 @@ class TrappedPoincare:
 
         return s_init, chis_init, etas_init
 
+    def _compute_trapped_map_gpu(self):
+        """Evaluate all bounce maps in one batched GPU Poincare launch."""
+        Ntrj = len(self.s_init)
+        backend = get_gpu_backend()
+        gpu_tol, mode = _prepare_gpu_poincare_options(
+            self.solver_options,
+            chaos_detection=self.DA_poinc,
+            comm=self.comm,
+            allow_axis=True,
+            allow_lowercase_ode_solver=False,
+        )
+        cfield = _mpi_checked(
+            self.comm,
+            lambda: get_catapult_boozer_field(
+                self.field, mode=mode, precision="double"
+            ),
+            label="GPU trapped Poincare field setup",
+        )
+        first, last = parallel_loop_bounds(self.comm, Ntrj)
+        n_local = last - first
+        s_local = np.asarray(self.s_init[first:last], dtype=np.float64)
+        chi_local = np.asarray(self.chis_init[first:last], dtype=np.float64)
+        eta_local = np.asarray(self.etas_init[first:last], dtype=np.float64)
+        theta0, zeta0 = chi_eta_to_theta_zeta(
+            chi_local,
+            eta_local,
+            self.helicity_M,
+            self.helicity_N,
+            self.helicity_Mp,
+            self.helicity_Np,
+        )
+        stz_inits = np.column_stack((s_local, theta0, zeta0))
+
+        def _run_launch():
+            if self.Nmaps > 0 and n_local > 0:
+                _, h, c = backend.trace_poincare_boozer_gpu(
+                    cfield,
+                    stz_inits,
+                    np.zeros(n_local, dtype=np.float64),
+                    tmax=float(2 * self.Nmaps) * float(self.tmax),
+                    mass=self.mass,
+                    charge=self.charge,
+                    Ekin=self.Ekin,
+                    tol=gpu_tol,
+                    phases=[],
+                    n_zetas=[],
+                    m_thetas=[],
+                    omegas=[],
+                    vpars=[0.0],
+                    max_hits=int(2 * self.Nmaps),
+                    s_min=0.01,
+                    s_max=0.99,
+                    phases_stop=False,
+                    vpars_stop=False,
+                )
+                return h, c
+            return None, None
+
+        hits, counts = _mpi_checked(
+            self.comm, _run_launch, label="GPU trapped Poincare launch"
+        )
+
+        wrap_theta = _effective_axis(self.solver_options) != 0
+
+        def _build_local():
+            s_all = []
+            chis_all = []
+            etas_all = []
+            t_all = []
+            DA_all = []
+            DA_times = []
+            for i in range(n_local):
+                s0 = float(s_local[i])
+                chi0 = float(chi_local[i])
+                eta0 = float(eta_local[i])
+                s_traj = [s0]
+                chis_traj = [chi0]
+                etas_traj = [eta0]
+                t_traj = [0]
+                broken = False
+                if hits is not None:
+                    n_hits = int(counts[i])
+                    theta_shift = _gpu_theta_shift(s0, theta0[i])
+                    prev_t = 0.0
+                    for jj in range(self.Nmaps):
+                        if 2 * jj + 1 >= n_hits:
+                            broken = True
+                            break
+                        r1 = hits[i, 2 * jj]
+                        r2 = hits[i, 2 * jj + 1]
+                        if r1[1] != 0.0 or r2[1] != 0.0:
+                            broken = True
+                            break
+                        if (r1[0] - prev_t) > self.tmax or (
+                            r2[0] - r1[0]
+                        ) > self.tmax:
+                            broken = True
+                            break
+                        th_hit = (
+                            _wrap_theta(r2[3])
+                            if wrap_theta
+                            else float(r2[3] + theta_shift)
+                        )
+                        chi_new = chi(
+                            th_hit,
+                            r2[4],
+                            self.helicity_M,
+                            self.helicity_N,
+                        )
+                        eta_new = eta(
+                            th_hit,
+                            r2[4],
+                            self.helicity_Mp,
+                            self.helicity_Np,
+                        )
+                        if np.abs(chi_new - chis_traj[-1]) > 2 * np.pi:
+                            warn(
+                                "Barely trapped particle detected in trapped_map.",
+                                stacklevel=2,
+                            )
+                            broken = True
+                            break
+                        s_traj.append(float(r2[2]))
+                        chis_traj.append(chi_new)
+                        etas_traj.append(eta_new)
+                        t_traj.append(float(r2[0] - prev_t))
+                        prev_t = float(r2[0])
+                if not broken:
+                    s_all.append(s_traj)
+                    chis_all.append(chis_traj)
+                    etas_all.append(etas_traj)
+                    t_all.append(t_traj)
+                    DA_all.append([])
+                    DA_times.append([])
+            return s_all, chis_all, etas_all, t_all, DA_all, DA_times
+
+        local_lists = _mpi_checked(
+            self.comm, _build_local, label="GPU trapped Poincare post-processing"
+        )
+        return _gather_rank_lists(self.comm, *local_lists)
+
     def compute_trapped_map(self):
         r"""
         Evaluates the trapped Poincare return map for the initialized particle
@@ -1121,76 +1829,85 @@ class TrappedPoincare:
         """
         self.s_init, self.chis_init, self.etas_init = self.initialize_trapped_map()
         Ntrj = len(self.s_init)
+        if is_gpu():
+            return self._compute_trapped_map_gpu()
+        _mpi_checked(
+            self.comm,
+            lambda: _validate_cpu_solver_options(self.solver_options, allow_axis=True),
+            label="CPU trapped Poincare option validation",
+        )
 
-        s_all = []
-        chis_all = []
-        etas_all = []
-        DA_all = []
-        DA_times = []
-        t_all = []
         first, last = parallel_loop_bounds(self.comm, Ntrj)
-        for itrj in range(first, last):
-            tr = [self.s_init[itrj], self.chis_init[itrj], self.etas_init[itrj]]
-            s_traj = [tr[0]]
-            chis_traj = [tr[1]]
-            etas_traj = [tr[2]]
-            t_traj = [0]
-            broken = False
-            particle_DAs = []
-            particle_DA_times = []
-            for jj in range(self.Nmaps):
-                try:
-                    if self.DA_poinc:
-                        if jj == 0:
-                            tr, time1, Peta = self.trapped_map(tr)
-                        else:
-                            tr, time1, Peta_iter = self.trapped_map(tr)
+
+        def _run_local():
+            s_all = []
+            chis_all = []
+            etas_all = []
+            DA_all = []
+            DA_times = []
+            t_all = []
+            for itrj in range(first, last):
+                tr = [
+                    self.s_init[itrj],
+                    self.chis_init[itrj],
+                    self.etas_init[itrj],
+                ]
+                s_traj = [tr[0]]
+                chis_traj = [tr[1]]
+                etas_traj = [tr[2]]
+                t_traj = [0]
+                broken = False
+                particle_DAs = []
+                particle_DA_times = []
+                for jj in range(self.Nmaps):
+                    try:
+                        if self.DA_poinc:
+                            if jj == 0:
+                                tr, time1, Peta = self.trapped_map(tr)
+                            else:
+                                tr, time1, Peta_iter = self.trapped_map(tr)
+                                Peta_iter[:, 0] += Peta[-1, 0]
+                                Peta = np.vstack((Peta, Peta_iter[1:, :]))
+
+                            tr, time2, Peta_iter = self.trapped_map(tr)
                             Peta_iter[:, 0] += Peta[-1, 0]
                             Peta = np.vstack((Peta, Peta_iter[1:, :]))
-
-                        tr, time2, Peta_iter = self.trapped_map(tr)
-                        Peta_iter[:, 0] += Peta[-1, 0]
-                        Peta = np.vstack((Peta, Peta_iter[1:, :]))
-                    else:
-                        # Apply trapped map twice to return to same vpar = 0 plane
-                        tr, time1 = self.trapped_map(tr)
-                        tr, time2 = self.trapped_map(tr)
-                    if np.abs(tr[1] - chis_traj[-1]) > 2 * np.pi:
-                        warn(
-                            "Barely trapped particle detected in trapped_map.",
-                            stacklevel=2,
-                        )
+                        else:
+                            # Apply trapped map twice to return to same vpar = 0 plane
+                            tr, time1 = self.trapped_map(tr)
+                            tr, time2 = self.trapped_map(tr)
+                        if np.abs(tr[1] - chis_traj[-1]) > 2 * np.pi:
+                            warn(
+                                "Barely trapped particle detected in trapped_map.",
+                                stacklevel=2,
+                            )
+                            broken = True
+                            break
+                        s_traj.append(tr[0])
+                        chis_traj.append(tr[1])
+                        etas_traj.append(tr[2])
+                        t_traj.append(time1 + time2)
+                        if self.DA_poinc and jj in self.WBA_transit_steps:
+                            time_at_evaluation, DA_at_evaluation = return_DA(Peta)
+                            particle_DAs.append(DA_at_evaluation)
+                            particle_DA_times.append(jj)
+                    except _SegmentStoppedError:
                         broken = True
+                        # @NOTE: not returning DA
                         break
-                    s_traj.append(tr[0])
-                    chis_traj.append(tr[1])
-                    etas_traj.append(tr[2])
-                    t_traj.append(time1 + time2)
-                    if self.DA_poinc and jj in self.WBA_transit_steps:
-                        time_at_evaluation, DA_at_evaluation = return_DA(Peta)
-                        particle_DAs.append(DA_at_evaluation)
-                        particle_DA_times.append(jj)
-                except RuntimeError:
-                    broken = True
-                    # @NOTE: not returning DA
-                    break
-            if not broken:
-                s_all.append(s_traj)
-                chis_all.append(chis_traj)
-                etas_all.append(etas_traj)
-                t_all.append(t_traj)
-                DA_all.append(particle_DAs)
-                DA_times.append(particle_DA_times)
+                if not broken:
+                    s_all.append(s_traj)
+                    chis_all.append(chis_traj)
+                    etas_all.append(etas_traj)
+                    t_all.append(t_traj)
+                    DA_all.append(particle_DAs)
+                    DA_times.append(particle_DA_times)
+            return s_all, chis_all, etas_all, t_all, DA_all, DA_times
 
-        if self.comm is not None:
-            s_all = [i for o in self.comm.allgather(s_all) for i in o]
-            chis_all = [i for o in self.comm.allgather(chis_all) for i in o]
-            etas_all = [i for o in self.comm.allgather(etas_all) for i in o]
-            t_all = [i for o in self.comm.allgather(t_all) for i in o]
-            DA_all = [i for o in self.comm.allgather(DA_all) for i in o]
-            DA_times = [i for o in self.comm.allgather(DA_times) for i in o]
-
-        return s_all, chis_all, etas_all, t_all, DA_all, DA_times
+        local_lists = _mpi_checked(
+            self.comm, _run_local, label="CPU trapped Poincare tracing"
+        )
+        return _gather_rank_lists(self.comm, *local_lists)
 
     def plot_poincare(
         self,
@@ -1397,6 +2114,8 @@ class PassingPerturbedPoincare:
         tmax=1e-2,
         dt_save=1e-6,
         solver_options=None,
+        backgrounds=None,
+        rng_seed=0,
     ):
         """
         Initialize the PassingPerturbedPoincare class, which computes the
@@ -1474,10 +2193,25 @@ class PassingPerturbedPoincare:
                 (default: 1e-6 s).
             solver_options : Dictionary of options to pass to the ODE solver
                 (default: {}).
+            backgrounds : Optional thermal background or list of them for
+                Monte Carlo Coulomb collisions (default: None).
+            rng_seed : Base collision RNG seed (default: 0).
+
+        Notes:
+            When GPU tracing is active via
+            ``firm3d.set_device("gpu", precision="double")``, all harmonics
+            must have initial ``phase == 0.0`` and share a single ``omega``;
+            non-zero initial harmonic phase raises ``NotImplementedError``.
         """
+        if get_gpu_backend().is_catapult_perturbed_field(saw):
+            raise TypeError(
+                "PassingPerturbedPoincare expects a ShearAlfvenHarmonic or "
+                f"ShearAlfvenWavesSuperposition, not {type(saw).__name__}; call "
+                "firm3d.set_device('gpu', precision='double') to run on the GPU."
+            )
         if solver_options is None:
             solver_options = {}
-        if not isinstance(saw, ShearAlfvenHarmonic) and not isinstance(
+        if not isinstance(saw, _SAW_HARMONIC_TYPES) and not isinstance(
             saw, ShearAlfvenWavesSuperposition
         ):
             raise TypeError(
@@ -1485,7 +2219,7 @@ class PassingPerturbedPoincare:
                 "or ShearAlfvenWavesSuperposition"
             )
 
-        if not isinstance(saw, ShearAlfvenHarmonic):
+        if not isinstance(saw, _SAW_HARMONIC_TYPES):
             dominant_saw = saw[0]
             warn(
                 "Expected saw to be an instance of ShearAlfvenHarmonic - "
@@ -1499,6 +2233,7 @@ class PassingPerturbedPoincare:
 
         self.saw = saw
         self.B0 = saw.B0
+        self._orig_saw_phases = [float(wave.phase) for wave in _saw_waves(saw)]
         self.helicity_M = helicity_M
         self.helicity_N = helicity_N
         self._set_helicity_Np_Mp(helicity_Np, helicity_Mp)
@@ -1537,6 +2272,8 @@ class PassingPerturbedPoincare:
         self.tmax = tmax
         self.dt_save = dt_save
         self.solver_options = solver_options
+        self.backgrounds = backgrounds
+        self.rng_seed = rng_seed
 
         # if using a ShearAlfvenWavesSuperposition, use the test_saw for
         # computing Eprime, Phin, Phim, and omega as the largest mode
@@ -1559,6 +2296,7 @@ class PassingPerturbedPoincare:
             self.Eprime = Eprime
             self.mu = mu
             self.Ekin = None
+            self._ekin_provided = False
         elif Ekin is not None and lam is not None and p0 is not None:
             """
             Compute unperturbed values of mu, p_eta, and Eprime from the given
@@ -1567,6 +2305,7 @@ class PassingPerturbedPoincare:
             self.v0 = np.sqrt(2 * Ekin / mass)  # Total velocity from kinetic energy
             self.mu = 0.5 * lam * self.v0**2  # mu = vperp^2/(2 B)
             self.Ekin = Ekin  # Total kinetic energy
+            self._ekin_provided = True
             saw.B0.set_points(p0)
             modB = saw.B0.modB()[0, 0]
             if 1 - lam * modB < 0:
@@ -1600,7 +2339,7 @@ class PassingPerturbedPoincare:
         self.s_init, self.chis_init, self.vpars_init = self.initialize_passing_map()
         # If Ekin is not provided, compute it from the initial parallel velocity
         # this is only used for computing maximum time step in the ODE solver
-        if self.Ekin is None:
+        if self.Ekin is None and len(self.vpars_init) > 0:
             self.Ekin = 0.5 * self.mass * self.vpars_init[0] ** 2
 
         (
@@ -1707,7 +2446,7 @@ class PassingPerturbedPoincare:
 
         return s_init, chis_init, vpars_init
 
-    def passing_map(self, point, t, eta0):
+    def passing_map(self, point, t, eta0, mu=None, rng_seed=None):
         r"""
         Integrates the GC equations from the provided point on the eta -
         omega/n' * t plane to the next intersection with this plane. An
@@ -1722,6 +2461,9 @@ class PassingPerturbedPoincare:
                 coordinates (s,chi,vpar).
             t : Initial time at which the map is evaluated
             eta0 : Initial eta coordinate at which the map is evaluated
+            mu : Optional magnetic moment for this segment; used only with
+                collisions, where mu changes between segments.
+            rng_seed : Optional collision RNG seed for this segment.
         Returns:
             point : A numpy array of shape (3,) containing the coordinates
                 (s,chi,vpar).
@@ -1732,8 +2474,7 @@ class PassingPerturbedPoincare:
                 of shape (N, 2) containing trajectory time and the canonical
                 momentum p_eta along the trajectory.
         """
-        phase = self.omega * t
-        self.saw.phase = phase
+        _set_saw_time_phase(self.saw, t, self._orig_saw_phases)
         theta, zeta = chi_eta_to_theta_zeta(
             point[1],
             eta0,
@@ -1757,43 +2498,81 @@ class PassingPerturbedPoincare:
             n_zetas = [0]
             m_thetas = [self.nprime]
             omegas = [self.omega]
-        res_tys, res_hits = trace_particles_boozer_perturbed(
-            perturbed_field=self.saw,
-            stz_inits=points,
-            parallel_speeds=[point[2]],
-            mus=[self.mu],
-            tmax=self.tmax,
-            mass=self.mass,
-            charge=self.charge,
-            Ekin=self.Ekin,
-            dt_save=self.dt_save,
-            phases=phases,
-            n_zetas=n_zetas,
-            m_thetas=m_thetas,
-            omegas=omegas,
-            vpars=[0],
-            axis=0,
-            stopping_criteria=[
-                MinToroidalFluxStoppingCriterion(0.01),
-                MaxToroidalFluxStoppingCriterion(0.99),
-            ],
-            forget_exact_path=not self.chaos_detection,
-            vpars_stop=True,
-            phases_stop=True,
-            **self.solver_options,
-        )
+        if self.backgrounds is None:
+            res_tys, res_hits = trace_particles_boozer_perturbed(
+                perturbed_field=self.saw,
+                stz_inits=points,
+                parallel_speeds=[point[2]],
+                mus=[self.mu if mu is None else mu],
+                tmax=self.tmax,
+                mass=self.mass,
+                charge=self.charge,
+                Ekin=self.Ekin if self._ekin_provided else None,
+                dt_save=self.dt_save,
+                phases=phases,
+                n_zetas=n_zetas,
+                m_thetas=m_thetas,
+                omegas=omegas,
+                vpars=[0],
+                axis=0,
+                stopping_criteria=[
+                    MinToroidalFluxStoppingCriterion(0.01),
+                    MaxToroidalFluxStoppingCriterion(0.99),
+                ],
+                forget_exact_path=not self.chaos_detection,
+                vpars_stop=True,
+                phases_stop=True,
+                **self.solver_options,
+            )
+        else:
+            res_tys, res_hits = trace_particles_boozer_perturbed_with_collisions(
+                self.saw,
+                points,
+                [point[2]],
+                [self.mu if mu is None else mu],
+                self.backgrounds,
+                tmax=self.tmax,
+                mass=self.mass,
+                charge=self.charge,
+                phases=phases,
+                n_zetas=n_zetas,
+                m_thetas=m_thetas,
+                omegas=omegas,
+                vpars=[0],
+                axis=0,
+                stopping_criteria=[
+                    MinToroidalFluxStoppingCriterion(0.01),
+                    MaxToroidalFluxStoppingCriterion(0.99),
+                ],
+                vpars_stop=True,
+                phases_stop=True,
+                rng_seed=0 if rng_seed is None else int(rng_seed),
+                **_cpu_collision_options(
+                    self.solver_options,
+                    allow_axis=False,
+                    perturbed_field_type=self.B0.field_type,
+                ),
+            )
         if len(res_hits[0]) == 0:
-            raise RuntimeError("No stopping criterion reached in passing_map.")
+            raise _SegmentStoppedError("No stopping criterion reached in passing_map.")
 
         res_hit = res_hits[0][0, :]  # Only check the first hit or stopping criterion
+        if self.backgrounds is not None:
+            self._last_collision_hit = res_hit.copy()
 
         # Check that the phases plane was hit (index 0 for first phase)
         if res_hit[1] == 0:
+            if float(res_hit[0]) > self.tmax:
+                raise _SegmentStoppedError(
+                    "Poincare crossing exceeded tmax in passing_map."
+                )
             point[0] = res_hit[2]
             point[1] = chi(res_hit[3], res_hit[4], self.helicity_M, self.helicity_N)
             point[2] = res_hit[5]
         else:
-            raise RuntimeError("Alternative stopping criterion reached in passing_map.")
+            raise _SegmentStoppedError(
+                "Alternative stopping criterion reached in passing_map."
+            )
 
         if not self.chaos_detection:
             return (
@@ -1835,6 +2614,160 @@ class PassingPerturbedPoincare:
                 Peta,
             )
 
+    def _compute_passing_map_gpu(self):
+        """Evaluate all perturbed return maps in one batched GPU launch."""
+        Ntrj = len(self.s_init)
+        backend = get_gpu_backend()
+        gpu_tol, mode = _prepare_gpu_poincare_options(
+            self.solver_options,
+            chaos_detection=self.chaos_detection,
+            comm=self.comm,
+            allow_axis=False,
+            allow_lowercase_ode_solver=self.backgrounds is not None,
+            backgrounds=self.backgrounds,
+            mass=self.mass,
+            charge=self.charge,
+            perturbed_field_type=self.B0.field_type,
+        )
+        cfield = _mpi_checked(
+            self.comm,
+            lambda: get_catapult_perturbed_field(
+                self.saw, mode=mode, precision="double"
+            ),
+            label="GPU perturbed Poincare field setup",
+        )
+        s_all_arr = np.asarray(self.s_init, dtype=np.float64)
+        theta_all, zeta_all = chi_eta_to_theta_zeta(
+            np.asarray(self.chis_init, dtype=np.float64),
+            np.zeros(Ntrj, dtype=np.float64),
+            self.helicity_M,
+            self.helicity_N,
+            self.helicity_Mp,
+            self.helicity_Np,
+        )
+
+        def _phase_plane():
+            if self.helicity_M != 0:
+                ref = float(zeta_all[0]) if Ntrj > 0 else 0.0
+                if Ntrj > 0 and not np.all(zeta_all == ref):
+                    raise NotImplementedError(
+                        "GPU perturbed Poincare tracing needs every "
+                        "particle to start on the exact same zeta phase plane."
+                    )
+                return [ref * self.nprime], [float(self.nprime)], [0.0]
+            if Ntrj > 0:
+                s_pos = np.maximum(s_all_arr, 0.0)
+                theta_kernel = np.arctan2(
+                    s_pos * np.sin(theta_all), s_pos * np.cos(theta_all)
+                )
+                ref_kernel = float(theta_kernel[0])
+                if not np.all(theta_kernel == ref_kernel):
+                    raise NotImplementedError(
+                        "GPU perturbed Poincare tracing needs every particle "
+                        "to start on the exact same theta phase plane."
+                    )
+            else:
+                ref_kernel = 0.0
+            return [ref_kernel * self.nprime], [0.0], [float(self.nprime)]
+
+        phases, n_zetas, m_thetas = _mpi_checked(
+            self.comm, _phase_plane, label="GPU perturbed Poincare phase plane"
+        )
+        omegas = [float(self.omega)]
+        first, last = parallel_loop_bounds(self.comm, Ntrj)
+        n_local = last - first
+        s_local = np.asarray(self.s_init[first:last], dtype=np.float64)
+        chi_local = np.asarray(self.chis_init[first:last], dtype=np.float64)
+        vp_local = np.asarray(self.vpars_init[first:last], dtype=np.float64)
+        theta0 = np.asarray(theta_all[first:last], dtype=np.float64)
+        zeta0 = np.asarray(zeta_all[first:last], dtype=np.float64)
+        stz_inits = np.column_stack((s_local, theta0, zeta0))
+
+        def _run_launch():
+            if self.Nmaps > 0 and n_local > 0:
+                _, h, c = backend.trace_poincare_boozer_perturbed_gpu(
+                    cfield,
+                    stz_inits,
+                    vp_local,
+                    np.full(n_local, self.mu, dtype=np.float64),
+                    tmax=float(self.Nmaps) * float(self.tmax),
+                    mass=self.mass,
+                    charge=self.charge,
+                    Ekin=self.Ekin if self._ekin_provided else None,
+                    tol=gpu_tol,
+                    phases=phases,
+                    n_zetas=n_zetas,
+                    m_thetas=m_thetas,
+                    omegas=omegas,
+                    vpars=[0.0],
+                    max_hits=int(self.Nmaps),
+                    s_min=0.01,
+                    s_max=0.99,
+                    phases_stop=False,
+                    vpars_stop=True,
+                    backgrounds=self.backgrounds,
+                    rng_seed=int(self.rng_seed) + first,
+                )
+                return h, c
+            return None, None
+
+        hits, counts = _mpi_checked(
+            self.comm, _run_launch, label="GPU perturbed Poincare launch"
+        )
+
+        def _build_local():
+            s_all = []
+            chis_all = []
+            etas_all = []
+            vpars_all = []
+            t_all = []
+            DA_all = []
+            DA_times = []
+            for i in range(n_local):
+                s0 = float(s_local[i])
+                chi0 = float(chi_local[i])
+                vp0 = float(vp_local[i])
+                s_traj = [s0]
+                chis_traj = [chi0]
+                eta_traj = [0]
+                vpars_traj = [vp0]
+                t_traj = [0]
+                if hits is not None:
+                    theta_shift = _gpu_theta_shift(s0, theta0[i])
+                    prev_t = 0.0
+                    for row in hits[i, : int(counts[i])]:
+                        if row[1] != 0.0:
+                            break
+                        if float(row[0] - prev_t) > self.tmax:
+                            break
+                        th_hit = float(row[3] + theta_shift)
+                        ze_hit = float(row[4])
+                        s_traj.append(float(row[2]))
+                        chis_traj.append(
+                            chi(th_hit, ze_hit, self.helicity_M, self.helicity_N)
+                        )
+                        eta_traj.append(
+                            eta(th_hit, ze_hit, self.helicity_Mp, self.helicity_Np)
+                        )
+                        vpars_traj.append(float(row[5]))
+                        t_traj.append(float(row[0]))
+                        prev_t = float(row[0])
+                s_all.append(s_traj)
+                chis_all.append(chis_traj)
+                etas_all.append(eta_traj)
+                vpars_all.append(vpars_traj)
+                t_all.append(t_traj)
+                DA_all.append([])
+                DA_times.append([])
+            return s_all, chis_all, etas_all, vpars_all, t_all, DA_all, DA_times
+
+        local_lists = _mpi_checked(
+            self.comm,
+            _build_local,
+            label="GPU perturbed Poincare post-processing",
+        )
+        return _gather_rank_lists(self.comm, *local_lists)
+
     def compute_passing_map(self):
         r"""
         Evaluates the passing Poincare return map for the initialized particle
@@ -1850,71 +2783,123 @@ class PassingPerturbedPoincare:
             DA_times : List of transit indices at which DA was evaluated.
         """
         Ntrj = len(self.s_init)
+        if is_gpu():
+            return self._compute_passing_map_gpu()
+        if self.backgrounds is not None:
+            _validate_cpu_collisional_setup(
+                self.backgrounds,
+                self.solver_options,
+                mass=self.mass,
+                charge=self.charge,
+                chaos_detection=self.chaos_detection,
+                allow_axis=False,
+                comm=self.comm,
+                label="CPU collisional perturbed passing Poincare validation",
+                perturbed_field_type=self.B0.field_type,
+            )
+        else:
+            _mpi_checked(
+                self.comm,
+                lambda: _validate_cpu_solver_options(
+                    self.solver_options, allow_axis=False
+                ),
+                label="CPU perturbed passing Poincare option validation",
+            )
 
-        s_all = []
-        chis_all = []
-        etas_all = []
-        vpars_all = []
-        t_all = []
-        DA_all = []
-        DA_times = []
         first, last = parallel_loop_bounds(self.comm, Ntrj)
-        for itrj in range(first, last):
-            tr = [self.s_init[itrj], self.chis_init[itrj], self.vpars_init[itrj]]
-            s_traj = [tr[0]]
-            chis_traj = [tr[1]]
-            eta_traj = [0]
-            vpars_traj = [tr[2]]
-            t_traj = [0]
-            particle_DAs = []
-            particle_DA_times = []
-            for jj in range(self.Nmaps):
-                try:
-                    if self.chaos_detection:
-                        if jj == 0:
-                            tr, time, eta, Peta = self.passing_map(
-                                tr, t_traj[-1], eta_traj[-1]
-                            )
-                        else:
-                            tr, time, eta, Peta_iter = self.passing_map(
-                                tr, t_traj[-1], eta_traj[-1]
-                            )
-                            Peta_iter[:, 0] += Peta[-1, 0]
-                            Peta = np.vstack((Peta, Peta_iter[1:, :]))
-                    else:
-                        tr, time, eta = self.passing_map(tr, t_traj[-1], eta_traj[-1])
-                    s_traj.append(tr[0])
-                    chis_traj.append(tr[1])
-                    vpars_traj.append(tr[2])
-                    t_traj.append(time)
-                    eta_traj.append(eta)
-                    if self.chaos_detection and jj in self.WBA_transit_steps:
-                        time_at_evaluation, DA_at_evaluation = return_DA(Peta)
-                        particle_DAs.append(DA_at_evaluation)
-                        particle_DA_times.append(jj)
-                except RuntimeError:
-                    if self.chaos_detection:
-                        particle_DAs.append(np.nan)
-                        particle_DA_times.append(np.nan)
-                    break
-            DA_all.append(particle_DAs)
-            DA_times.append(particle_DA_times)
-            s_all.append(s_traj)
-            chis_all.append(chis_traj)
-            etas_all.append(eta_traj)
-            vpars_all.append(vpars_traj)
-            t_all.append(t_traj)
+        waves = _saw_waves(self.saw)
+        orig_phases = list(self._orig_saw_phases)
 
-        if self.comm is not None:
-            s_all = [i for o in self.comm.allgather(s_all) for i in o]
-            chis_all = [i for o in self.comm.allgather(chis_all) for i in o]
-            etas_all = [i for o in self.comm.allgather(etas_all) for i in o]
-            vpars_all = [i for o in self.comm.allgather(vpars_all) for i in o]
-            t_all = [i for o in self.comm.allgather(t_all) for i in o]
-            DA_all = [i for o in self.comm.allgather(DA_all) for i in o]
-            DA_times = [i for o in self.comm.allgather(DA_times) for i in o]
+        def _run_local():
+            s_all = []
+            chis_all = []
+            etas_all = []
+            vpars_all = []
+            t_all = []
+            DA_all = []
+            DA_times = []
+            try:
+                for itrj in range(first, last):
+                    tr = [
+                        self.s_init[itrj],
+                        self.chis_init[itrj],
+                        self.vpars_init[itrj],
+                    ]
+                    s_traj = [tr[0]]
+                    chis_traj = [tr[1]]
+                    eta_traj = [0]
+                    vpars_traj = [tr[2]]
+                    t_traj = [0]
+                    particle_DAs = []
+                    particle_DA_times = []
+                    mu_cur = self.mu
+                    seed = int(self.rng_seed) + itrj * max(int(self.Nmaps), 1)
+                    for jj in range(self.Nmaps):
+                        try:
+                            if self.backgrounds is None:
+                                if self.chaos_detection:
+                                    if jj == 0:
+                                        tr, time, eta, Peta = self.passing_map(
+                                            tr, t_traj[-1], eta_traj[-1]
+                                        )
+                                    else:
+                                        tr, time, eta, Peta_iter = self.passing_map(
+                                            tr, t_traj[-1], eta_traj[-1]
+                                        )
+                                        Peta_iter[:, 0] += Peta[-1, 0]
+                                        Peta = np.vstack((Peta, Peta_iter[1:, :]))
+                                else:
+                                    tr, time, eta = self.passing_map(
+                                        tr, t_traj[-1], eta_traj[-1]
+                                    )
+                            else:
+                                tr, time, eta = self.passing_map(
+                                    tr,
+                                    t_traj[-1],
+                                    eta_traj[-1],
+                                    mu=mu_cur,
+                                    rng_seed=seed + jj,
+                                )
+                                hit = self._last_collision_hit
+                                self.B0.set_points(
+                                    np.array(
+                                        [[hit[2], hit[3], hit[4]]], dtype=np.float64
+                                    )
+                                )
+                                modB = abs(self.B0.modB()[0, 0])
+                                mu_cur = max(hit[6] ** 2 - hit[5] ** 2, 0.0) / (
+                                    2.0 * modB
+                                )
+                            s_traj.append(tr[0])
+                            chis_traj.append(tr[1])
+                            vpars_traj.append(tr[2])
+                            t_traj.append(time)
+                            eta_traj.append(eta)
+                            if self.chaos_detection and jj in self.WBA_transit_steps:
+                                time_at_evaluation, DA_at_evaluation = return_DA(Peta)
+                                particle_DAs.append(DA_at_evaluation)
+                                particle_DA_times.append(jj)
+                        except _SegmentStoppedError:
+                            if self.chaos_detection:
+                                particle_DAs.append(np.nan)
+                                particle_DA_times.append(np.nan)
+                            break
+                    DA_all.append(particle_DAs)
+                    DA_times.append(particle_DA_times)
+                    s_all.append(s_traj)
+                    chis_all.append(chis_traj)
+                    etas_all.append(eta_traj)
+                    vpars_all.append(vpars_traj)
+                    t_all.append(t_traj)
+            finally:
+                for wave, orig_phase in zip(waves, orig_phases):
+                    wave.phase = orig_phase
+            return s_all, chis_all, etas_all, vpars_all, t_all, DA_all, DA_times
 
-        return s_all, chis_all, etas_all, vpars_all, t_all, DA_all, DA_times
+        local_lists = _mpi_checked(
+            self.comm, _run_local, label="CPU perturbed passing Poincare tracing"
+        )
+        return _gather_rank_lists(self.comm, *local_lists)
 
     def convergence_plot(
         self,
