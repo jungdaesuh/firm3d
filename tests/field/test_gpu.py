@@ -1683,6 +1683,135 @@ class TestDeviceInterpolantTable(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "x1_range must end after it starts"):
             firm3dpp.DeviceInterpolantTable(quad, (1.0, 0.0, 13), cf.trange, cf.zrange)
 
+    @staticmethod
+    def cell_table(ncols, cols, dtype=np.float64):
+        """A table whose column c is constant within each cell: {c: per-cell}."""
+        table = np.zeros((max(np.size(v) for v in cols.values()), ncols, 64), dtype)
+        for col, values in cols.items():
+            table[:, col, :] = np.reshape(values, (-1, 1))
+        return table
+
+    def launch_one(self, cf, table, xyz, **kw):
+        """Traces one particle from pseudo-Cartesian xyz through a cell table."""
+        dtype = table.dtype
+        kw = {
+            "quad_pts": table,
+            "srange": np.array([0.0, 1.0, 4.0]),
+            "trange": np.array([0.0, np.pi, 4.0]),
+            "zrange": np.array([0.0, 2 * np.pi, 4.0]),
+            "stz_init": np.array(xyz, dtype),
+            "vtang": np.zeros(1, dtype),
+            "tmax": np.zeros(1),
+            "dt_in": np.full(1, 1e-8, dtype),
+            "mu_in": -np.ones(1, dtype),
+            **kw,
+        }
+        return np.asarray(self.launch(cf, n=1, **kw))
+
+    def test_unaligned_nonfinite_f32_wrap_and_single_sample_saw(self):
+        vtotal = np.sqrt(2 * ENERGY / MASS)
+        # a 1-byte-offset C-contiguous host table uploads and traces unchanged
+        cf = self.fields["vacuum"]
+        raw = np.zeros(cf.quad_info.nbytes + 1, np.uint8)
+        unaligned = raw[1:].view(np.float64).reshape(cf.quad_info.shape)
+        unaligned[...] = cf.quad_info
+        expected = np.asarray(self.launch(cf))
+        for quad_pts in (unaligned, self.upload(cf, unaligned)):
+            np.testing.assert_array_equal(self.launch(cf, quad_pts=quad_pts), expected)
+
+        # Boozer grid mapping uses hypotf in float32: |x| = 0.5f exactly lands
+        # in the second radial cell (|B| = 4), not at 0.49999997f in the first
+        f32 = self.fields["vacuum f32"]
+        table = self.cell_table(6, {0: [1.0, 4.0], 4: 1.0, 5: 0.5}, np.float32)
+        srange = np.array([0.0, 1.0, 7.0])
+        out = self.launch_one(f32, table, [0.20705836, 0.45511189, 0], srange=srange)
+        np.testing.assert_allclose(out[6], vtotal**2 / 8, rtol=1e-5)
+
+        # a subnormal float32 zeta period overflows the float inverse cell
+        # size to inf; the mapping falls back to the exact ratio -> cell 0
+        zrange = np.array([0.0, 3.219859401041283e-39, 7.0])
+        xyz = [0.25, 0.0, 2.620655628057251e-32]
+        out = self.launch_one(f32, table, xyz, zrange=zrange)
+        np.testing.assert_allclose(out[6], vtotal**2 / 2, rtol=1e-5)
+
+        # a single-sample SAW profile is a radially constant harmonic
+        saw = self.fields["saw vacuum"]
+        table = self.cell_table(10, {0: 1.0, 4: 1.0, 8: 0.5})
+        out = self.launch_one(
+            saw,
+            table,
+            [0.25, 0.0, 0.0],
+            saw_omega=1e5,
+            saw_srange=np.array([0.0, 1.0, 1.0]),
+            saw_m=np.ones(1, np.int32),
+            saw_n=np.ones(1, np.int32),
+            saw_phihats=np.array([1e3]),
+            saw_nharmonics=1,
+            vtang=np.array([0.2 * vtotal]),
+            tmax=np.array([1e-7]),
+        )
+        self.assertTrue(np.all(np.isfinite(out)))
+        self.assertGreater(out[0], 0.0)
+        self.assertNotEqual(out[1], 0.25)
+
+    def test_legacy_validation_and_constant_state_isolation(self):
+        cf = self.fields["vacuum"]
+        # short per-particle buffers are rejected on the legacy path
+        with self.assertRaisesRegex(ValueError, "dt_in"):
+            self.launch(cf, n=2, dt_in=-np.ones(1))
+
+        # SAW: too few, broadcast, fractional or zero radial samples
+        saw = self.fields["saw vacuum"]
+        bad = [
+            ((0.0, 1.0, 4.0), np.ones(2)),
+            ((0.0, 1.0, 4.0), np.broadcast_to(np.ones(1), (1, 4))),
+            ((0.0, 1.0, 2.5), np.ones(3)),
+            ((0.0, 1.0, 0.0), np.ones(1)),
+        ]
+        for saw_srange, phihats in bad:
+            with self.subTest(saw_srange=saw_srange), self.assertRaises(ValueError):
+                self.launch(
+                    saw,
+                    saw_srange=np.array(saw_srange),
+                    saw_m=np.ones(1, np.int32),
+                    saw_n=np.ones(1, np.int32),
+                    saw_phihats=phihats,
+                    saw_nharmonics=1,
+                )
+
+        # test_timestep_cartesian must not leak rescale_abstol_var_d = false
+        before = np.asarray(self.launch(cf))
+        firm3dpp.test_timestep_cartesian(
+            self.cell_table(7, {2: 1.0, 3: 1.0}),
+            np.array([0.5, 1.5, 4.0]),
+            np.array([0.0, 2.0 * np.pi, 4.0]),
+            np.array([-1.0, 1.0, 4.0]),
+            np.array([1.0, 0.0, 0.0]),
+            MASS,
+            CHARGE,
+            np.sqrt(2 * ENERGY / MASS),
+            np.array([0.1 * np.sqrt(2 * ENERGY / MASS)]),
+            1e-8,
+            1,
+        )
+        np.testing.assert_array_equal(self.launch(cf), before)
+
+    def test_large_batch_tmax_zero_drain_exceeds_persistent_wave(self):
+        # far more particles than one persistent wave of warps holds: every
+        # row must still be drained, each holding its unchanged initial state
+        n = 50000
+        cf = self.fields["vacuum"]
+        rng = np.random.default_rng(1)
+        stz = np.column_stack((rng.uniform(0.1, 0.5, n), np.zeros((n, 2))))
+        vtang = rng.uniform(-1e5, 1e5, n)
+        out = np.asarray(
+            self.launch(cf, n=n, stz_init=stz, vtang=vtang, tmax=np.zeros(n))
+        ).reshape(n, 7)
+        np.testing.assert_array_equal(out[:, 0], 0.0)
+        np.testing.assert_array_equal(out[:, 1:4], stz)
+        np.testing.assert_array_equal(out[:, 4], vtang)
+        self.assertTrue(np.all(np.isfinite(out)))
+
 
 if __name__ == "__main__":
     print("Running GPU tracing tests...")
