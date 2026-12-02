@@ -1327,6 +1327,157 @@ class TestGPUTracingCartesian(unittest.TestCase):
         check_single_precision(self, run, 1e-6, [1, 2, 3, 4])
 
 
+@unittest.skipUnless(HAS_CUDA, "CUDA support not available")
+class TestDeviceInterpolantTable(unittest.TestCase):
+    """A persistent device table traces exactly like a per-call upload."""
+
+    @classmethod
+    def setUpClass(cls):
+        aten = "examples/inputs/boozmn_aten_rescaled_low_res.nc"
+        ae = AE3DEigenvector.load_from_numpy(
+            filename="./examples/tracing_with_AE/ae.npy"
+        )
+        vac_bri, vac, _ = get_field(aten, 15, True)
+        beta_bri, beta, _ = get_field(aten, 15, False)
+        nok_bri = BoozerRadialInterpolant(
+            "examples/inputs/boozmn_ariescs_low_res.nc", 3, no_K=True
+        )
+        nok = InterpolatedBoozerField(
+            nok_bri, 3, ns_interp=15, ntheta_interp=15, nzeta_interp=15
+        )
+        # the interpolated fields need their radial interpolants alive
+        cls.keep = (vac_bri, beta_bri, nok_bri)
+
+        def saw(B0):
+            waves = ShearAlfvenWavesSuperposition.from_ae3d(
+                eigenvector=ae, B0=B0, max_dB_normal_by_B0=5e-3, minor_radius_meters=1.7
+            )
+            return CatapultPerturbedBoozerField(waves, 4, 4, 4)
+
+        cls.fields = {
+            "vacuum": CatapultBoozerField(vac, 4, 4, 4),
+            "vacuum f32": CatapultBoozerField(vac, 4, 4, 4, precision="single"),
+            "finite beta": CatapultBoozerField(beta, 4, 4, 4),
+            "finite beta f32": CatapultBoozerField(beta, 4, 4, 4, precision="single"),
+            "saw vacuum": saw(vac),
+            "saw nok": saw(nok),
+        }
+
+    @staticmethod
+    def upload(cf, quad_pts=None):
+        cls = firm3dpp.DeviceInterpolantTable
+        if cf.dtype == np.float32:
+            cls = firm3dpp.DeviceInterpolantTableF32
+        quad_pts = cf.quad_info if quad_pts is None else quad_pts
+        return cls(quad_pts, cf.srange, cf.trange, cf.zrange)
+
+    @staticmethod
+    def launch(cf, n=32, **overrides):
+        """Traces n particles through cf's table with the firm3dpp entry point."""
+        rng = np.random.default_rng(0)
+        stz = np.column_stack(
+            (rng.uniform(0.2, 0.8, n), rng.uniform(0, 2 * np.pi, (2, n)).T)
+        )
+        vtotal = np.sqrt(2 * ENERGY / MASS)
+        kw = {
+            "quad_pts": cf.quad_info,
+            "srange": cf.srange,
+            "trange": cf.trange,
+            "zrange": cf.zrange,
+            "stz_init": pseudo_cartesian(stz).astype(cf.dtype),
+            "m": MASS,
+            "q": CHARGE,
+            "vtotal": vtotal,
+            "vtang": rng.uniform(-vtotal, vtotal, n).astype(cf.dtype),
+            "tmax": np.full(n, 1e-7),
+            "tol": 1e-8,
+            "dt_in": -np.ones(n, cf.dtype),
+            "mu_in": -np.ones(n, cf.dtype),
+            "psi0": cf.psi0,
+            "nparticles": n,
+        }
+        if isinstance(cf, CatapultPerturbedBoozerField):
+            for name in ("omega", "srange", "m", "n", "phihats", "nharmonics"):
+                kw["saw_" + name] = getattr(cf, "saw_" + name)
+            fn = firm3dpp.boozer_saw_gpu_tracing
+            if not cf.vacuum:
+                fn = firm3dpp.boozer_saw_nok_gpu_tracing
+        else:
+            kw["vacuum"] = cf.vacuum
+            fn = firm3dpp.boozer_gpu_tracing
+        kw.update(overrides)
+        return fn(**kw)
+
+    def test_table_launches_match_legacy_bit_for_bit(self):
+        for name, cf in self.fields.items():
+            with self.subTest(name):
+                legacy = np.asarray(self.launch(cf))
+                self.assertEqual(legacy.shape, (32 * 7,))
+                self.assertTrue(np.all(np.isfinite(legacy)))
+                table = self.upload(cf)
+                self.assertEqual(table.ncols(), cf.quad_info.shape[1])
+                self.assertEqual(table.count(), 64 * 4**3)
+                self.assertEqual(table.nbytes(), cf.quad_info.nbytes)
+                self.assertEqual(table.dtype(), np.dtype(cf.dtype).name)
+                self.assertTrue(table.is_valid())
+                # one upload serves every launch
+                for _ in range(3):
+                    out = self.launch(cf, quad_pts=table)
+                    np.testing.assert_array_equal(np.asarray(out), legacy)
+                table.release()
+
+    def test_empty_batch_needs_no_particles(self):
+        cf = self.fields["vacuum"]
+        table = self.upload(cf)
+        self.assertEqual(self.launch(cf, n=0, quad_pts=table), [])
+        self.assertEqual(self.launch(cf, n=0), [])
+        with self.assertRaisesRegex(ValueError, "non-negative"):
+            self.launch(cf, n=0, quad_pts=table, nparticles=-1)
+
+    def test_release_is_idempotent_and_fails_closed(self):
+        cf = self.fields["saw vacuum"]
+        table = self.upload(cf)
+        table.release()
+        table.release()
+        self.assertTrue(table.empty())
+        self.assertFalse(table.is_valid())
+        self.assertEqual((table.count(), table.ncols(), table.nbytes()), (0, 0, 0))
+        with self.assertRaisesRegex(ValueError, "released"):
+            self.launch(cf, quad_pts=table)
+
+    def test_launch_rejects_a_table_it_cannot_read(self):
+        cf = self.fields["vacuum"]
+        table = self.upload(cf)
+        # the finite-beta kernel reads 12 columns, the vacuum table holds 6
+        with self.assertRaisesRegex(ValueError, "6 columns, but this launch reads 12"):
+            self.launch(cf, quad_pts=table, vacuum=False)
+        start, end, npoints = cf.srange
+        for srange in [(start, 0.5 * end, npoints), (start, end, npoints + 3)]:
+            with self.assertRaisesRegex(ValueError, "different x1_range"):
+                self.launch(cf, quad_pts=table, srange=srange)
+        with self.assertRaisesRegex(ValueError, "3\\*n \\+ 1 points"):
+            self.launch(cf, quad_pts=table, trange=(0.0, 1.0, 5))
+        # a double table cannot serve a single precision launch
+        with self.assertRaises(TypeError):
+            self.launch(self.fields["vacuum f32"], quad_pts=table)
+
+    def test_constructor_validates_the_table(self):
+        cf = self.fields["vacuum"]
+        quad = cf.quad_info
+        bad_tables = {
+            "C-contiguous": np.asfortranarray(quad),
+            "non-empty": np.empty((0, 6, 64)),
+            "whole number": quad[:-1],
+        }
+        for message, bad in bad_tables.items():
+            with self.subTest(message), self.assertRaisesRegex(ValueError, message):
+                self.upload(cf, bad)
+        with self.assertRaises(TypeError):
+            self.upload(cf, quad.astype(np.float32))
+        with self.assertRaisesRegex(ValueError, "x1_range must end after it starts"):
+            firm3dpp.DeviceInterpolantTable(quad, (1.0, 0.0, 13), cf.trange, cf.zrange)
+
+
 if __name__ == "__main__":
     print("Running GPU tracing tests...")
     unittest.main()

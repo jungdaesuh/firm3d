@@ -1,5 +1,8 @@
 #pragma once
+#include <cstddef>
 #include <memory>
+#include <type_traits>
+#include <utility>
 #include <vector>
 #include <cstdint>
 #include <stdexcept>
@@ -165,6 +168,80 @@ vector<double> simsopt_derivs_boozer(shared_ptr<BoozerMagneticField> field, vect
 vector<double> simsopt_derivs_saw(shared_ptr<ShearAlfvenWave> perturbed_field, vector<double> loc, double m, double q, double vtotal, double vtang, double time, std::string rhs);
 
 #ifdef USE_CUDA
+// Owns the device copy of a cell-major CATAPULT interpolant table,
+// (n_x1*n_x2*n_x3 cells, ncols, 64 spline nodes), so that repeated tracing
+// calls reuse one upload. Construction validates the size against the grid
+// ranges; an empty (default or released) table is rejected by every launch.
+template <typename T>
+class DeviceInterpolantTable {
+public:
+    DeviceInterpolantTable() = default;
+    DeviceInterpolantTable(py::array_t<T> quad_pts, py::array_t<double> x1_range,
+                           py::array_t<double> x2_range, py::array_t<double> x3_range);
+    DeviceInterpolantTable(const DeviceInterpolantTable&) = delete;
+    DeviceInterpolantTable& operator=(const DeviceInterpolantTable&) = delete;
+    DeviceInterpolantTable(DeviceInterpolantTable&& other) noexcept;
+    DeviceInterpolantTable& operator=(DeviceInterpolantTable&& other) noexcept;
+    ~DeviceInterpolantTable() { release(); }
+
+    // Frees the device buffer. Idempotent; the handle is empty afterwards.
+    void release() noexcept;
+    // Like release(), but throws if a live allocation cannot be freed. A
+    // pointer whose context is gone (e.g. after cudaDeviceReset) is just cleared.
+    void release_checked();
+
+    const T* data() const { return s_.d_quad_pts; }
+    size_t count() const { return s_.count; }
+    size_t nbytes() const { return s_.count * s_.ncols * sizeof(T); }
+    int ncols() const { return s_.ncols; }
+    int n_x1() const { return s_.n_x1; }
+    int n_x2() const { return s_.n_x2; }
+    int n_x3() const { return s_.n_x3; }
+    int device_id() const { return s_.device_id; }
+    const double* x1_range() const { return s_.x1_range; }
+    const double* x2_range() const { return s_.x2_range; }
+    const double* x3_range() const { return s_.x3_range; }
+    bool empty() const { return s_.d_quad_pts == nullptr; }
+    const char* dtype() const { return std::is_same_v<T, float> ? "float32" : "float64"; }
+
+    // True while the cached pointer is still the same device allocation, on
+    // the CUDA device and context that uploaded it; false after
+    // cudaDeviceReset or a device switch.
+    bool is_valid() const;
+
+    // Throws std::invalid_argument unless this table was uploaded for these
+    // grid ranges with exactly ncols columns, and std::runtime_error if the
+    // device allocation is no longer valid.
+    void check_compatible(py::array_t<double> x1_range, py::array_t<double> x2_range,
+                          py::array_t<double> x3_range, int ncols) const;
+
+private:
+    bool is_valid_on_owning_device() const noexcept;
+
+    struct State {
+        T* d_quad_pts = nullptr;
+        size_t count = 0;  // table rows, i.e. 64 per interpolation cell
+        int ncols = 0, n_x1 = 0, n_x2 = 0, n_x3 = 0;
+        int device_id = -1;
+        unsigned long long buffer_id = 0;  // CU_POINTER_ATTRIBUTE_BUFFER_ID
+        bool has_buffer_id = false;
+        double x1_range[3] = {0.0, 0.0, 0.0};
+        double x2_range[3] = {0.0, 0.0, 0.0};
+        double x3_range[3] = {0.0, 0.0, 0.0};
+    };
+    State s_;
+};
+
+template<typename T>
+vector<T> cartesian_gpu_tracing_with_table(DeviceInterpolantTable<T> const& table, py::array_t<double> rrange,
+        py::array_t<double> phirange, py::array_t<double> zrange, py::array_t<T> xyz_init, double m, double q, double vtotal, py::array_t<T> vtang,
+        py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, int nparticles);
+
+template<typename T>
+vector<T> boozer_gpu_tracing_with_table(DeviceInterpolantTable<T> const& table, py::array_t<double> srange,
+        py::array_t<double> trange, py::array_t<double> zrange, py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang,
+        py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles, bool vacuum=false);
+
 template<typename T>
 vector<T> cartesian_gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> rrange,
         py::array_t<double> phirange, py::array_t<double> zrange, py::array_t<T> xyz_init, double m, double q, double vtotal, py::array_t<T> vtang,
@@ -174,6 +251,26 @@ template<typename T>
 vector<T> boozer_gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> srange,
         py::array_t<double> trange, py::array_t<double> zrange, py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang,
         py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles, bool vacuum);
+
+vector<double> cartesian_collision_gpu_tracing_with_table(DeviceInterpolantTable<double> const& table,
+        py::array_t<double> rrange, py::array_t<double> phirange, py::array_t<double> zrange, py::array_t<double> xyz_init,
+        double m, double q, double vtotal, py::array_t<double> vtang, py::array_t<double> tmax, double tol, py::array_t<double> dt_in,
+        int nparticles, const vector<ThermalBackground>& backgrounds, unsigned long long rng_seed=0);
+
+vector<double> boozer_collision_gpu_tracing_with_table(DeviceInterpolantTable<double> const& table,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange, py::array_t<double> stz_init,
+        double m, double q, double vtotal, py::array_t<double> vtang, py::array_t<double> tmax, double tol, py::array_t<double> dt_in,
+        double psi0, int nparticles, const vector<ThermalBackground>& backgrounds, bool vacuum=false, unsigned long long rng_seed=0);
+
+template<typename T>
+vector<T> boozer_saw_gpu_tracing_with_table(DeviceInterpolantTable<T> const& table, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
+        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles);
+
+template<typename T>
+vector<T> boozer_saw_nok_gpu_tracing_with_table(DeviceInterpolantTable<T> const& table, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
+        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles);
 
 // Collisional tracing runs in double precision only: the collision
 // coefficients and the Milstein step are evaluated in double on the CPU too,

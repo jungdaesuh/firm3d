@@ -11,6 +11,67 @@ using std::vector;
 #endif
 
 
+#ifdef USE_CUDA
+using namespace pybind11::literals;
+
+template <typename T>
+static void bind_device_table(py::module_ &m, const char* name, const char* doc){
+    using Table = DeviceInterpolantTable<T>;
+    py::class_<Table>(m, name, doc)
+        .def(py::init<py::array_t<T>, py::array_t<double>, py::array_t<double>, py::array_t<double>>(),
+             py::arg("quad_pts").noconvert(), "x1_range"_a, "x2_range"_a, "x3_range"_a)
+        .def("release", &Table::release_checked,
+             "Free the device buffer; the table is empty afterwards. Throws if a "
+             "live allocation cannot be freed.")
+        .def("count", &Table::count)
+        .def("nbytes", &Table::nbytes)
+        .def("ncols", &Table::ncols)
+        .def("n_x1", &Table::n_x1)
+        .def("n_x2", &Table::n_x2)
+        .def("n_x3", &Table::n_x3)
+        .def("device_id", &Table::device_id)
+        .def("empty", &Table::empty)
+        .def("is_valid", &Table::is_valid,
+             "Whether the cached pointer is still a device allocation on its "
+             "uploading CUDA device.")
+        .def("dtype", &Table::dtype);
+}
+
+// Overloads of the tracing entry points that read a DeviceInterpolantTable in
+// place of quad_pts. They are registered after the array overloads, so an
+// array keeps resolving to the upload-per-call entry point.
+template <typename T>
+static void bind_table_tracing(py::module_ &m){
+    m.def("cartesian_gpu_tracing", &cartesian_gpu_tracing_with_table<T>,
+        "quad_pts"_a, "rrange"_a, "phirange"_a, "zrange"_a, "xyz_init"_a.noconvert(), "m"_a, "q"_a,
+        "vtotal"_a, "vtang"_a.noconvert(), "tmax"_a, "tol"_a, "dt_in"_a.noconvert(), "mu_in"_a.noconvert(),
+        "nparticles"_a);
+    m.def("boozer_gpu_tracing", &boozer_gpu_tracing_with_table<T>,
+        "quad_pts"_a, "srange"_a, "trange"_a, "zrange"_a, "stz_init"_a.noconvert(), "m"_a, "q"_a,
+        "vtotal"_a, "vtang"_a.noconvert(), "tmax"_a, "tol"_a, "dt_in"_a.noconvert(), "mu_in"_a.noconvert(),
+        "psi0"_a, "nparticles"_a, "vacuum"_a = false);
+    if constexpr (std::is_same_v<T, double>) {
+        m.def("boozer_collision_gpu_tracing", &boozer_collision_gpu_tracing_with_table,
+            "quad_pts"_a, "srange"_a, "trange"_a, "zrange"_a, "stz_init"_a.noconvert(), "m"_a, "q"_a,
+            "vtotal"_a, "vtang"_a.noconvert(), "tmax"_a, "tol"_a, "dt_in"_a.noconvert(), "psi0"_a,
+            "nparticles"_a, "backgrounds"_a, "vacuum"_a = false, "rng_seed"_a = (unsigned long long)0);
+        m.def("cartesian_collision_gpu_tracing", &cartesian_collision_gpu_tracing_with_table,
+            "quad_pts"_a, "rrange"_a, "phirange"_a, "zrange"_a, "xyz_init"_a.noconvert(), "m"_a, "q"_a,
+            "vtotal"_a, "vtang"_a.noconvert(), "tmax"_a, "tol"_a, "dt_in"_a.noconvert(), "nparticles"_a,
+            "backgrounds"_a, "rng_seed"_a = (unsigned long long)0);
+    }
+    using SawFn = decltype(&boozer_saw_gpu_tracing_with_table<T>);
+    const std::pair<const char*, SawFn> saw_entry_points[] = {
+        {"boozer_saw_gpu_tracing", &boozer_saw_gpu_tracing_with_table<T>},
+        {"boozer_saw_nok_gpu_tracing", &boozer_saw_nok_gpu_tracing_with_table<T>}};
+    for (const auto& [name, fn] : saw_entry_points) {
+        m.def(name, fn, "quad_pts"_a, "srange"_a, "trange"_a, "zrange"_a, "saw_omega"_a, "saw_srange"_a,
+            "saw_m"_a, "saw_n"_a, "saw_phihats"_a.noconvert(), "saw_nharmonics"_a, "stz_init"_a.noconvert(),
+            "m"_a, "q"_a, "vtotal"_a, "vtang"_a.noconvert(), "tmax"_a, "tol"_a, "dt_in"_a.noconvert(),
+            "mu_in"_a.noconvert(), "psi0"_a, "nparticles"_a);
+    }
+}
+#endif
 
 void init_tracing(py::module_ &m){
     py::class_<StoppingCriterion, shared_ptr<StoppingCriterion>>(m, "StoppingCriterion", py::module_local());
@@ -388,6 +449,13 @@ void init_tracing(py::module_ &m){
         py::arg("psi0"),
         py::arg("nparticles")
         );
+
+    bind_device_table<double>(m, "DeviceInterpolantTable",
+        "A persistent device copy of a CATAPULT interpolant table, in double precision.");
+    bind_device_table<float>(m, "DeviceInterpolantTableF32",
+        "A persistent device copy of a CATAPULT interpolant table, in single precision.");
+    bind_table_tracing<double>(m);
+    bind_table_tracing<float>(m);
 
     m.def("test_gpu_interpolation", &test_gpu_interpolation<double>,
         py::arg("quad_pts").noconvert(),
