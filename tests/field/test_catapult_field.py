@@ -1,8 +1,15 @@
+import contextlib
+import copy
+import os
+import pickle
 import unittest
+import warnings
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
+import firm3dpp
 from firm3d.catapult.field import CatapultBoozerField, CatapultPerturbedBoozerField
 from firm3d.catapult.tracing import (
     save_trajectories_boozer_gpu,
@@ -295,6 +302,213 @@ class TestCatapultPerturbedBoozerField(unittest.TestCase):
             trace_particles_boozer_perturbed_gpu(
                 perturbed, stz, vpar, mus, forget_exact_path=False
             )
+
+
+def cuda_device_available():
+    """Whether CUDA bindings are present and a visible GPU is not masked out."""
+    if not hasattr(firm3dpp, "DeviceInterpolantTable"):
+        return False
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is not None:
+        toks = [t.strip() for t in visible.split(",") if t.strip()]
+        if not toks or toks[0].startswith("-") or toks[0] == "NoDevFiles":
+            return False
+    return os.path.exists("/dev/nvidiactl")
+
+
+class FakeTable:
+    """Stands in for the device table and records what was uploaded."""
+
+    def __init__(self, uploads, info, *ranges):
+        self.info, self.ranges, self.released = info.copy(), ranges, False
+        uploads.append(self)
+
+    def release(self):
+        self.released = True
+
+    def empty(self):
+        return self.released
+
+    def is_valid(self):
+        return not self.released
+
+
+class TestDeviceTableLifecycle(unittest.TestCase):
+    """
+    When the device copy of a table is uploaded, reused and freed. The table
+    classes and kernels are faked, except in the last test, which needs a GPU.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.field = BoozerRadialInterpolant(filename_vac, 3, enforce_vacuum=True)
+        cls.saw = get_saw(cls.field)
+        cls.stz = np.array([[0.5, 0.1, 0.2], [0.4, 1.0, 2.0]])
+        cls.vpar = np.array([1e6, -1e6])
+
+    def fake_gpu(self):
+        uploads, launched = [], []
+
+        def kernel(**kwargs):
+            launched.append(kwargs["quad_pts"])
+            return np.zeros(7 * kwargs["nparticles"])
+
+        def table(*args):
+            return FakeTable(uploads, *args)
+
+        patcher = mock.patch.multiple(
+            firm3dpp,
+            create=True,
+            DeviceInterpolantTable=table,
+            DeviceInterpolantTableF32=table,
+            boozer_gpu_tracing=kernel,
+            boozer_saw_gpu_tracing=kernel,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return uploads, launched
+
+    def trace(self, cfield):
+        if isinstance(cfield, CatapultPerturbedBoozerField):
+            return trace_particles_boozer_perturbed_gpu(
+                cfield, self.stz, self.vpar, np.full(2, 1e11), tmax=1e-7, Ekin=1e-13
+            )
+        return trace_particles_boozer_gpu(
+            cfield, self.stz, self.vpar, tmax=1e-7, forget_exact_path=True
+        )
+
+    def test_quad_info_is_a_read_only_view(self):
+        cfield = CatapultBoozerField(self.field, *RESOLUTION)
+        expected = cfield.quad_info.copy()
+        view = cfield.quad_info
+        self.assertFalse(view.flags.writeable)
+        with self.assertRaises(ValueError):
+            view[0] = 0.0
+        with self.assertRaises(ValueError):
+            view.flags.writeable = True
+        # relabelling one view in place must not leak into the next
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            view.shape = (view.size,)
+            view.strides = (0,)
+        self.assertEqual(cfield.quad_info.strides, expected.strides)
+        np.testing.assert_array_equal(cfield.quad_info, expected)
+        # nor may the caller's own array alias what will be uploaded
+        mine = expected.copy()
+        cfield.quad_info = mine
+        mine[:] = 0.0
+        np.testing.assert_array_equal(cfield.quad_info, expected)
+
+    def test_one_upload_serves_repeated_traces(self):
+        uploads, launched = self.fake_gpu()
+        for source, cls in (
+            (self.field, CatapultBoozerField),
+            (self.saw, CatapultPerturbedBoozerField),
+        ):
+            for precision in ("double", "single"):
+                with self.subTest(kind=cls.__name__, precision=precision):
+                    uploads.clear()
+                    launched.clear()
+                    cfield = cls(source, *RESOLUTION, precision=precision)
+                    self.assertEqual(uploads, [])
+                    self.trace(cfield)
+                    self.trace(cfield)
+                    (table,) = uploads
+                    self.assertEqual(launched, [table, table])
+                    self.assertIs(cfield.gpu_table(), table)
+                    self.assertEqual(table.info.dtype, cfield.dtype)
+                    np.testing.assert_array_equal(table.info, cfield.quad_info.ravel())
+                    self.assertEqual(
+                        table.ranges, (cfield.srange, cfield.trange, cfield.zrange)
+                    )
+
+    def test_release_replace_and_copy(self):
+        uploads, launched = self.fake_gpu()
+        cfield = CatapultBoozerField(self.field, *RESOLUTION)
+        cfield.release_gpu_table()  # nothing uploaded yet
+        first = cfield.gpu_table()
+        cfield.release_gpu_table()
+        cfield.release_gpu_table()
+        self.assertTrue(first.released)
+        self.trace(cfield)
+        second = launched[-1]
+        self.assertIsNot(second, first)
+        self.assertFalse(second.released)
+
+        # a handle freed behind the cache's back is not handed to a kernel
+        second.release()
+        third = cfield.gpu_table()
+        self.assertIsNot(third, second)
+
+        # new samples free the old table at once and are what gets uploaded
+        doubled = 2 * cfield.quad_info
+        cfield.quad_info = doubled
+        self.assertTrue(third.released)
+        np.testing.assert_array_equal(cfield.gpu_table().info, doubled.ravel())
+
+        # copies and pickles own their own allocation
+        original = cfield.gpu_table()
+        bare = copy.copy(cfield)
+        bare.field = None  # the equilibrium itself cannot be pickled
+        for clone in (copy.copy(cfield), pickle.loads(pickle.dumps(bare))):
+            table = clone.gpu_table()
+            self.assertIsNot(table, original)
+            clone.release_gpu_table()
+            self.assertTrue(table.released)
+            self.assertFalse(original.released)
+        self.assertEqual(len(uploads), 6)
+
+    def test_uncacheable_and_failed_uploads(self):
+        uploads, launched = self.fake_gpu()
+        cfield = CatapultBoozerField(self.field, *RESOLUTION)
+        good = cfield.quad_info
+
+        # a table of another dtype is passed through, never silently converted
+        other = good.astype(np.float32)
+        cfield.quad_info = other
+        with self.assertRaises(ValueError):
+            cfield.gpu_table()
+        self.trace(cfield)
+        self.assertIs(launched[-1], other)
+        self.assertEqual(uploads, [])
+
+        # a failed upload reaches the caller, leaving nothing half cached
+        cfield.quad_info = good
+        error = RuntimeError("no CUDA device")
+        with (
+            mock.patch.object(firm3dpp, "DeviceInterpolantTable", side_effect=error),
+            self.assertRaisesRegex(RuntimeError, "no CUDA device"),
+        ):
+            self.trace(cfield)
+        self.trace(cfield)
+        self.assertIs(launched[-1], uploads[-1])
+
+    @unittest.skipUnless(cuda_device_available(), "needs a CUDA build and a GPU")
+    def test_cached_table_matches_host_upload(self):
+        finite_beta = BoozerRadialInterpolant(filename_mhd, 3)
+        for source, cls in (
+            (self.field, CatapultBoozerField),
+            (finite_beta, CatapultBoozerField),
+            (self.saw, CatapultPerturbedBoozerField),
+        ):
+            for precision in ("double", "single"):
+                with self.subTest(source=source, precision=precision):
+                    cfield = cls(source, *RESOLUTION, precision=precision)
+                    cached = self.trace(cfield)[0]
+                    table = cfield.gpu_table()
+                    again = self.trace(cfield)[0]
+                    self.assertIs(cfield.gpu_table(), table)
+                    cfield.release_gpu_table()
+                    self.assertTrue(table.empty())
+                    # the reference hands the kernel the host array each launch
+                    with mock.patch.object(
+                        cls,
+                        "_launch_quad_pts",
+                        lambda f: contextlib.nullcontext(f.quad_info),
+                    ):
+                        host = self.trace(cfield)[0]
+                    np.testing.assert_array_equal(cached, host)
+                    np.testing.assert_array_equal(again, host)
 
 
 if __name__ == "__main__":
