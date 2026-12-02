@@ -1,9 +1,54 @@
-__all__ = []
+__all__ = ["boozer_interpolant", "cartesian_interpolant"]
 
 
 import numpy as np
 
-__all__ = ["boozer_interpolant", "cartesian_interpolant"]
+
+def _grid3(x1, x2, x3):
+    r"""
+    The tensor-product grid of three coordinate vectors.
+
+    Returns an ``(n1*n2*n3, 3)`` array whose row ``i*n2*n3 + j*n3 + k`` is
+    ``(x1[i], x2[j], x3[k])``, the ordering the kernels use.
+    """
+    return np.stack(
+        np.broadcast_arrays(
+            np.asarray(x1, dtype=np.float64)[:, None, None],
+            np.asarray(x2, dtype=np.float64)[None, :, None],
+            np.asarray(x3, dtype=np.float64)[None, None, :],
+        ),
+        axis=-1,
+    ).reshape(-1, 3)
+
+
+def _repack_cells(quad_info, n1, n2, n3, dtype):
+    r"""
+    Reorder a tensor-product table for the device's per-cell access.
+
+    ``quad_info`` is an ``((3*n1+1)*(3*n2+1)*(3*n3+1), ncols)`` table whose
+    first three axes are the spline grid. The result is
+    ``(n1*n2*n3, ncols, 64)``: cell-major, then feature, then the 4x4x4 spline
+    nodes of that cell in ``16*i + 4*j + k`` order. It is a pure permutation,
+    exact in either precision.
+    """
+    quad_info = np.asarray(quad_info)
+    if n1 < 0 or n2 < 0 or n3 < 0:
+        raise ValueError(f"cell counts must be non-negative, got ({n1}, {n2}, {n3})")
+    n1_pts, n2_pts, n3_pts = 3 * n1 + 1, 3 * n2 + 1, 3 * n3 + 1
+    if quad_info.ndim != 2 or quad_info.shape[0] != n1_pts * n2_pts * n3_pts:
+        raise ValueError(
+            f"quad_info must have shape ({n1_pts * n2_pts * n3_pts}, ncols), "
+            f"got {quad_info.shape}"
+        )
+    ncols = quad_info.shape[1]
+    if n1 == 0 or n2 == 0 or n3 == 0:
+        return np.empty((0, ncols, 64), dtype=dtype)
+    grid = quad_info.reshape(n1_pts, n2_pts, n3_pts, ncols)
+    windows = np.lib.stride_tricks.sliding_window_view(grid, (4, 4, 4), axis=(0, 1, 2))
+    cells = windows[::3, ::3, ::3].reshape(n1 * n2 * n3, ncols, 64)
+    # Round through float64 first, as the original per-cell packing did; a
+    # direct longdouble-to-float32 cast can round differently.
+    return np.ascontiguousarray(cells, dtype=np.float64).astype(dtype)
 
 
 def boozer_interpolant(field, nfp, ns, ntheta, nzeta, vacuum=False, dtype=np.float64):
@@ -13,34 +58,29 @@ def boozer_interpolant(field, nfp, ns, ntheta, nzeta, vacuum=False, dtype=np.flo
     Args:
         field: BoozerMagneticField object
         nfp: Integer, number of field periods in the device
-        n_meta_grid_pts: Integer, number of cells in s, theta, zeta
+        ns, ntheta, nzeta: Integer, number of cells in s, theta, zeta
             to use for interpolation
 
     Returns:
         srange : (s_start, s_end, number of grid points in s for interpolation)
         trange : same as srange, but for theta
         zrange : same as srange, but for zeta
-        cell_quad_pts : The interpolant data. Each row is a point in the grid,
-            data is stored in columns modB, dmodBds, dmodBdtheta, dmodBdzeta, G, iota
+        cell_quad_pts : The interpolant data, shape
+            ``(n_cells, n_features, 64)``: cell-major, then the features
+            modB, dmodBds, dmodBdtheta, dmodBdzeta, G, iota (with dGds, I,
+            dIds, K, K_derivs added for a finite-beta field), then the 64
+            spline nodes of that cell.
         maximum observed J at grid points, useful for rejection sampling
     """
     srange = (0, 1.0, 3 * ns + 1)
     trange = (0, np.pi, 3 * ntheta + 1)
     zrange = (0, 2 * np.pi / nfp, 3 * nzeta + 1)
 
-    s_grid = np.linspace(srange[0], srange[1], srange[2])
-    theta_grid = np.linspace(trange[0], trange[1], trange[2])
-    zeta_grid = np.linspace(zrange[0], zrange[1], zrange[2])
+    s_grid = np.linspace(srange[0], srange[1], srange[2], dtype=np.float64)
+    theta_grid = np.linspace(trange[0], trange[1], trange[2], dtype=np.float64)
+    zeta_grid = np.linspace(zrange[0], zrange[1], zrange[2], dtype=np.float64)
 
-    quad_pts = np.empty((srange[2] * trange[2] * zrange[2], 3))
-    for i in range(srange[2]):
-        for j in range(trange[2]):
-            for k in range(zrange[2]):
-                quad_pts[trange[2] * zrange[2] * i + zrange[2] * j + k, :] = [
-                    s_grid[i],
-                    theta_grid[j],
-                    zeta_grid[k],
-                ]
+    quad_pts = _grid3(s_grid, theta_grid, zeta_grid)
 
     field.set_points(quad_pts)
 
@@ -72,34 +112,8 @@ def boozer_interpolant(field, nfp, ns, ntheta, nzeta, vacuum=False, dtype=np.flo
     t_ncells = int((trange[2] - 1) / 3)
     z_ncells = int((zrange[2] - 1) / 3)
 
-    n_windows = s_ncells * t_ncells * z_ncells
-
-    cell_quad_pts = np.empty((n_windows, quad_info.shape[1], 64))
-
-    for cell_s in range(s_ncells):
-        for cell_t in range(t_ncells):
-            for cell_z in range(z_ncells):
-                window_id = cell_s * t_ncells * z_ncells + cell_t * z_ncells + cell_z
-
-                # iterate over spline locations for this cell
-                window = np.empty((64, quad_info.shape[1]))
-                for i in range(4):
-                    for j in range(4):
-                        for k in range(4):
-                            row_idx = 16 * i + 4 * j + k
-                            window[row_idx, :] = quad_info[
-                                trange[2] * zrange[2] * (3 * cell_s + i)
-                                + zrange[2] * (3 * cell_t + j)
-                                + 3 * cell_z
-                                + k,
-                                :,
-                            ]
-
-                # tranpose each window independently
-                cell_quad_pts[window_id, :, :] = window.T
-
-    cell_quad_pts = np.ascontiguousarray(cell_quad_pts)
-    return srange, trange, zrange, cell_quad_pts.astype(dtype), np.max(J)
+    cell_quad_pts = _repack_cells(quad_info, s_ncells, t_ncells, z_ncells, dtype)
+    return srange, trange, zrange, cell_quad_pts, np.max(J)
 
 
 def boozer_saw_interpolant(field, nfp, ns, ntheta, nzeta, dtype=np.float64):
@@ -109,16 +123,17 @@ def boozer_saw_interpolant(field, nfp, ns, ntheta, nzeta, dtype=np.float64):
     Args:
         field: BoozerMagneticField object
         nfp: Integer, number of field periods in the device
-        n_meta_grid_pts: Integer, number of cells in s, theta, zeta
+        ns, ntheta, nzeta: Integer, number of cells in s, theta, zeta
             to use for interpolation
 
     Returns:
         srange : (s_start, s_end, number of grid points in s for interpolation)
         trange : same as srange, but for theta
         zrange : same as srange, but for zeta
-        cell_quad_pts : The interpolant data. Each row is a point in the grid,
-            data is stored in columns
-            modB, dmodBds, dmodBdtheta, dmodBdzeta, G, dGds, I, dIds, iota, diotads
+        cell_quad_pts : The interpolant data, shape
+            ``(n_cells, n_features, 64)``: cell-major, then the features
+            modB, dmodBds, dmodBdtheta, dmodBdzeta, G, dGds, I, dIds, iota,
+            diotads, then the 64 spline nodes of that cell.
         maximum observed J at grid points, useful for rejection sampling
     """
 
@@ -126,19 +141,11 @@ def boozer_saw_interpolant(field, nfp, ns, ntheta, nzeta, dtype=np.float64):
     trange = (0, np.pi, 3 * ntheta + 1)
     zrange = (0, 2 * np.pi / nfp, 3 * nzeta + 1)
 
-    s_grid = np.linspace(srange[0], srange[1], srange[2])
-    theta_grid = np.linspace(trange[0], trange[1], trange[2])
-    zeta_grid = np.linspace(zrange[0], zrange[1], zrange[2])
+    s_grid = np.linspace(srange[0], srange[1], srange[2], dtype=np.float64)
+    theta_grid = np.linspace(trange[0], trange[1], trange[2], dtype=np.float64)
+    zeta_grid = np.linspace(zrange[0], zrange[1], zrange[2], dtype=np.float64)
 
-    quad_pts = np.empty((srange[2] * trange[2] * zrange[2], 3))
-    for i in range(srange[2]):
-        for j in range(trange[2]):
-            for k in range(zrange[2]):
-                quad_pts[trange[2] * zrange[2] * i + zrange[2] * j + k, :] = [
-                    s_grid[i],
-                    theta_grid[j],
-                    zeta_grid[k],
-                ]
+    quad_pts = _grid3(s_grid, theta_grid, zeta_grid)
 
     field.set_points(quad_pts)
 
@@ -162,34 +169,9 @@ def boozer_saw_interpolant(field, nfp, ns, ntheta, nzeta, dtype=np.float64):
     s_ncells = int((srange[2] - 1) / 3)
     t_ncells = int((trange[2] - 1) / 3)
     z_ncells = int((zrange[2] - 1) / 3)
-    n_windows = s_ncells * t_ncells * z_ncells
 
-    cell_quad_pts = np.empty((n_windows, quad_info.shape[1], 64))
-
-    for cell_s in range(s_ncells):
-        for cell_t in range(t_ncells):
-            for cell_z in range(z_ncells):
-                window_id = cell_s * t_ncells * z_ncells + cell_t * z_ncells + cell_z
-
-                # iterate over spline locations for this cell
-                window = np.empty((64, quad_info.shape[1]))
-                for i in range(4):
-                    for j in range(4):
-                        for k in range(4):
-                            row_idx = 16 * i + 4 * j + k
-                            window[row_idx, :] = quad_info[
-                                trange[2] * zrange[2] * (3 * cell_s + i)
-                                + zrange[2] * (3 * cell_t + j)
-                                + 3 * cell_z
-                                + k,
-                                :,
-                            ]
-
-                # tranpose each window independently
-                cell_quad_pts[window_id, :, :] = window.T
-
-    cell_quad_pts = np.ascontiguousarray(cell_quad_pts)
-    return srange, trange, zrange, cell_quad_pts.astype(dtype), np.max(J)
+    cell_quad_pts = _repack_cells(quad_info, s_ncells, t_ncells, z_ncells, dtype)
+    return srange, trange, zrange, cell_quad_pts, np.max(J)
 
 
 def cartesian_interpolant(field, surface_classifier, flux_label=None, dtype=np.float64):
@@ -214,30 +196,22 @@ def cartesian_interpolant(field, surface_classifier, flux_label=None, dtype=np.f
         r_range : (r_start, r_end, number of grid points in r)
         phi_range : (phi_start, phi_end, number of grid points in phi)
         z_range : (z_start, z_end, number of grid points in z)
-        cell_quad_pts : Interpolant data reordered for GPU access. Shape is
-            ``(n_cells * 64, n_features)`` where columns contain the magnetic
-            field, gradient of |B|, the signed distance function, and, when
-            ``flux_label`` is given, the flux label values at the spline
-            quadrature nodes for each cell.
+        cell_quad_pts : Interpolant data reordered for GPU access, shape
+            ``(n_cells, n_features, 64)``: cell-major, then the features
+            (the magnetic field, the gradient of |B|, the signed distance
+            function, and, when ``flux_label`` is given, the flux label),
+            then the 64 spline nodes of that cell.
     """
 
     r_range = (field.r_range[0], field.r_range[1], 3 * field.r_range[2] + 1)
     phi_range = (field.phi_range[0], field.phi_range[1], 3 * field.phi_range[2] + 1)
     z_range = (field.z_range[0], field.z_range[1], 3 * field.z_range[2] + 1)
 
-    r_grid = np.linspace(r_range[0], r_range[1], r_range[2])
-    phi_grid = np.linspace(phi_range[0], phi_range[1], phi_range[2])
-    z_grid = np.linspace(z_range[0], z_range[1], z_range[2])
+    r_grid = np.linspace(r_range[0], r_range[1], r_range[2], dtype=np.float64)
+    phi_grid = np.linspace(phi_range[0], phi_range[1], phi_range[2], dtype=np.float64)
+    z_grid = np.linspace(z_range[0], z_range[1], z_range[2], dtype=np.float64)
 
-    quad_pts = np.empty((r_range[2] * phi_range[2] * z_range[2], 3))
-    for i in range(r_range[2]):
-        for j in range(phi_range[2]):
-            for k in range(z_range[2]):
-                quad_pts[phi_range[2] * z_range[2] * i + z_range[2] * j + k, :] = [
-                    r_grid[i],
-                    phi_grid[j],
-                    z_grid[k],
-                ]
+    quad_pts = _grid3(r_grid, phi_grid, z_grid)
 
     field.set_points_cyl(quad_pts)
 
@@ -266,43 +240,10 @@ def cartesian_interpolant(field, surface_classifier, flux_label=None, dtype=np.f
 
     # reorder for device memory accesses
     # print("reordering interpolant data form device accesses")
-    cell_quad_pts = np.empty(
-        (
-            field.r_range[2] * field.z_range[2] * field.phi_range[2] * 64,
-            quad_info.shape[1],
-        )
-    )
-
     r_ncells = int((r_range[2] - 1) / 3)
     phi_ncells = int((phi_range[2] - 1) / 3)
     z_ncells = int((z_range[2] - 1) / 3)
-    n_windows = r_ncells * phi_ncells * z_ncells
 
-    cell_quad_pts = np.empty((n_windows, quad_info.shape[1], 64))
-    for cell_r in range(r_ncells):
-        for cell_phi in range(phi_ncells):
-            for cell_z in range(z_ncells):
-                window_id = (
-                    cell_r * phi_ncells * z_ncells + cell_phi * z_ncells + cell_z
-                )
+    cell_quad_pts = _repack_cells(quad_info, r_ncells, phi_ncells, z_ncells, dtype)
 
-                # iterate over spline locations for this cell
-                window = np.empty((64, quad_info.shape[1]))
-                for i in range(4):
-                    for j in range(4):
-                        for k in range(4):
-                            row_idx = 16 * i + 4 * j + k
-                            window[row_idx, :] = quad_info[
-                                phi_range[2] * z_range[2] * (3 * cell_r + i)
-                                + z_range[2] * (3 * cell_phi + j)
-                                + 3 * cell_z
-                                + k,
-                                :,
-                            ]
-
-                # tranpose each window independently
-                cell_quad_pts[window_id, :, :] = window.T
-
-    cell_quad_pts = np.ascontiguousarray(cell_quad_pts)
-
-    return r_range, phi_range, z_range, cell_quad_pts.astype(dtype)
+    return r_range, phi_range, z_range, cell_quad_pts
