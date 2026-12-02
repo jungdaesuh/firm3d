@@ -185,9 +185,35 @@ void RegularGridInterpolant3D<Array>::evaluate_inplace(double x, double y, doubl
     if(z >= zmax) z -= _EPS_;
     else if (z <= zmin) z += _EPS_;
 
-    int xidx = int(nx*(x-xmin)/(xmax-xmin)); // find idx so that xmesh[xidx] <= x <= xs[xidx+1]
-    int yidx = int(ny*(y-ymin)/(ymax-ymin));
-    int zidx = int(nz*(z-zmin)/(zmax-zmin));
+    // Cell selection deliberately keeps the exact pre-refactor arithmetic:
+    // nx*(x-xmin)/(xmax-xmin), not (x-xmin)*(nx/(xmax-xmin)). The two round
+    // differently near a knot, and the former is what the stored tables and
+    // skipped-cell layout were built with. safe_int_cast only defines the
+    // NaN/Inf/huge inputs that the original static_cast left undefined.
+    int xidx = firm3d::safe_int_cast<double>(nx*(x-xmin)/(xmax-xmin));
+    int yidx = firm3d::safe_int_cast<double>(ny*(y-ymin)/(ymax-ymin));
+    int zidx = firm3d::safe_int_cast<double>(nz*(z-zmin)/(zmax-zmin));
+    if(uniform_cubic){
+        if(!out_of_bounds_ok){
+            if(xidx < 0 || xidx >= nx)
+                throw std::runtime_error((boost::format("xidx=%d not within [0, %d]") % xidx % (nx-1)).str());
+            if(yidx < 0 || yidx >= ny)
+                throw std::runtime_error((boost::format("yidx=%d not within [0, %d]") % yidx % (ny-1)).str());
+            if(zidx < 0 || zidx >= nz)
+                throw std::runtime_error((boost::format("zidx=%d not within [0, %d]") % zidx % (nz-1)).str());
+        } else {
+            xidx = std::max(0, std::min(nx-1, xidx));
+            yidx = std::max(0, std::min(ny-1, yidx));
+            zidx = std::max(0, std::min(nz-1, zidx));
+        }
+        double xlocal = (x-xmesh[xidx])/hx;
+        double ylocal = (y-ymesh[yidx])/hy;
+        double zlocal = (z-zmesh[zidx])/hz;
+        return evaluate_local_cubic(3.0*xlocal, 3.0*ylocal, 3.0*zlocal,
+                                    idx_cell(xidx, yidx, zidx), res);
+    }
+
+    // find idx so that xmesh[idx] <= x <= xmesh[idx+1]
     if(!out_of_bounds_ok){
         if(xidx < 0 || xidx >= nx)
             throw std::runtime_error((boost::format("xidx=%d not within [0, %d]") % xidx % (nx-1)).str());
@@ -205,6 +231,70 @@ void RegularGridInterpolant3D<Array>::evaluate_inplace(double x, double y, doubl
     double ylocal = (y-ymesh[yidx])/hy;
     double zlocal = (z-zmesh[zidx])/hz;
     return evaluate_local(xlocal, ylocal, zlocal, idx_cell(xidx, yidx, zidx), res);
+}
+
+// Uniform degree-3 evaluation through the kernels shared with the CUDA path.
+// ux, uy, uz are in knot spacings relative to each cell's first knot.
+template<class Array>
+void RegularGridInterpolant3D<Array>::evaluate_local_cubic(double ux, double uy, double uz, int cell_idx, double* res)
+{
+    int64_t flat_offset = cell_offsets[cell_idx];
+    if (flat_offset < 0) {
+        if(out_of_bounds_ok)
+            return;
+        else
+            throw std::runtime_error((boost::format("cell_idx=%d is outside the interpolation domain") % cell_idx).str());
+    }
+
+    firm3d::Cubic4<double> wx = firm3d::cubic4(ux);
+    firm3d::Cubic4<double> wy = firm3d::cubic4(uy);
+    firm3d::Cubic4<double> wz = firm3d::cubic4(uz);
+    const double* val_ptr = local_vals_flat.data() + flat_offset;
+
+    // Stack-allocated dispatch. The Boozer tables use 6 (vacuum), 8/10 (SAW)
+    // and 12 (finite beta) columns; the Cartesian table uses 7. The generic
+    // path below heap-allocates two scratch vectors per call, which used to
+    // happen on every 6/12-column Boozer evaluation.
+    switch (value_size) {
+        case 1: firm3d::interp_cell<firm3d::CellAoS, double, 1>(res, val_ptr, wx, wy, wz); return;
+        case 2: firm3d::interp_cell<firm3d::CellAoS, double, 2>(res, val_ptr, wx, wy, wz); return;
+        case 3: firm3d::interp_cell<firm3d::CellAoS, double, 3>(res, val_ptr, wx, wy, wz); return;
+        case 4: firm3d::interp_cell<firm3d::CellAoS, double, 4>(res, val_ptr, wx, wy, wz); return;
+        case 6: firm3d::interp_cell<firm3d::CellAoS, double, 6>(res, val_ptr, wx, wy, wz); return;
+        case 7: firm3d::interp_cell<firm3d::CellAoS, double, 7>(res, val_ptr, wx, wy, wz); return;
+        case 8: firm3d::interp_cell<firm3d::CellAoS, double, 8>(res, val_ptr, wx, wy, wz); return;
+        case 10: firm3d::interp_cell<firm3d::CellAoS, double, 10>(res, val_ptr, wx, wy, wz); return;
+        case 12: firm3d::interp_cell<firm3d::CellAoS, double, 12>(res, val_ptr, wx, wy, wz); return;
+    }
+
+    // General case: same nesting with scratch sized at runtime.
+    const double* __restrict vp = val_ptr;
+    double* __restrict out = res;
+    std::vector<double> sumj(value_size), sumk(value_size);
+    for (int l = 0; l < value_size; ++l) {
+        out[l] = 0.;
+    }
+    for (int i = 0; i < 4; ++i) {
+        std::fill(sumj.begin(), sumj.end(), 0.);
+        for (int j = 0; j < 4; ++j) {
+            std::fill(sumk.begin(), sumk.end(), 0.);
+            for (int k = 0; k < 4; ++k) {
+                double wk = wz.w[k];
+                for (int l = 0; l < value_size; ++l) {
+                    sumk[l] += vp[l] * wk;
+                }
+                vp += value_size;
+            }
+            double wj = wy.w[j];
+            for (int l = 0; l < value_size; ++l) {
+                sumj[l] += sumk[l] * wj;
+            }
+        }
+        double wi = wx.w[i];
+        for (int l = 0; l < value_size; ++l) {
+            out[l] += sumj[l] * wi;
+        }
+    }
 }
 
 // Evaluate one cell: res[l] = sum_i p_i(x) [ sum_j p_j(y) [ sum_k p_k(z)
@@ -281,6 +371,11 @@ void RegularGridInterpolant3D<Array>::evaluate_local(double x, double y, double 
         case 2: interp_cell_accumulate<2>(val_ptr, pkxs, pkys, pkzs, degree, res); return;
         case 3: interp_cell_accumulate<3>(val_ptr, pkxs, pkys, pkzs, degree, res); return;
         case 4: interp_cell_accumulate<4>(val_ptr, pkxs, pkys, pkzs, degree, res); return;
+        case 6: interp_cell_accumulate<6>(val_ptr, pkxs, pkys, pkzs, degree, res); return;
+        case 7: interp_cell_accumulate<7>(val_ptr, pkxs, pkys, pkzs, degree, res); return;
+        case 8: interp_cell_accumulate<8>(val_ptr, pkxs, pkys, pkzs, degree, res); return;
+        case 10: interp_cell_accumulate<10>(val_ptr, pkxs, pkys, pkzs, degree, res); return;
+        case 12: interp_cell_accumulate<12>(val_ptr, pkxs, pkys, pkzs, degree, res); return;
     }
     // general case (value_size > 4): same nesting as above, with scratch
     // sized at runtime. The scratch vectors allocate on every call, which is

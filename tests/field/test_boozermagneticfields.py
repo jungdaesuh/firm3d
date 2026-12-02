@@ -1188,6 +1188,37 @@ class TestingRegularGridInterpolantStorage(unittest.TestCase):
         dst.evaluate_batch(kept, out_dst)
         np.testing.assert_array_equal(out, out_dst)
 
+    def test_cell_selection_matches_head_near_knot(self):
+        """
+        Regression for the x=(0, 0.3, 3), q=0.09999999999999999 case. HEAD's
+        3*q/0.3 rounds to 1.0 and selects the populated cell 1; evaluating
+        q*(3/0.3) rounds to 0.9999999999999999 and selects the skipped cell 0.
+        """
+        q = 0.09999999999999999
+        self.assertEqual(int(3 * q / 0.3), 1)
+        self.assertEqual(int(q * (3 / 0.3)), 0)
+
+        def seven(x, y, z):
+            return np.full((np.asarray(x).size, 1), 7.0)
+
+        def skip(xs, ys, zs):
+            # skips only cell 0 (x corners 0 and 0.1); cell 1 has x=0.2
+            return [x < 0.15 for x in xs]
+
+        interp = self._build(seven, 1, skip=skip, grid=(0.0, 0.3, 3))
+        out = np.zeros((1, 1))
+        interp.evaluate_batch(np.array([[q, 0.15, 0.15]]), out)
+        np.testing.assert_allclose(out, 7.0, rtol=0.0, atol=1e-12)
+
+    def test_nonfinite_coordinates_are_defined(self):
+        """safe_int_cast keeps NaN/Inf/huge host cell selection out of UB."""
+        interp = self._build(self._f(2), 2, grid=(0.0, 0.3, 3))
+        for q in (np.nan, np.inf, -np.inf, 1e300):
+            out = np.zeros((1, 2))
+            interp.evaluate_batch(np.array([[q, 0.15, 0.15]]), out)
+            self.assertEqual(out.shape, (1, 2))
+            self.assertFalse(np.all(np.isfinite(out)))
+
     def test_degree_cap(self):
         """MAX_NODES = 16 stack buffers: degree 15 works, degree 16 throws."""
         tiny = (0.0, 1.0, 2)
