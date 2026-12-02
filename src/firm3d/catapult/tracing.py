@@ -79,7 +79,7 @@ def _launch_boozer(
     if np.any(mu < 0):
         _validate_parallel_speeds(parallel_speeds, vtotal)
     kwargs = {
-        "quad_pts": cfield.quad_info,
+        "quad_pts": None,
         "srange": cfield.srange,
         "trange": cfield.trange,
         "zrange": cfield.zrange,
@@ -114,7 +114,11 @@ def _launch_boozer(
     else:
         kwargs["vacuum"] = cfield.vacuum
         trace = firm3dpp.boozer_gpu_tracing
-    return np.asarray(trace(**kwargs), dtype=dtype).reshape(nparticles, 7)
+    # hold the cache lock for the whole launch, so a concurrent replacement or
+    # release cannot free the table under the running kernel
+    with cfield._launch_quad_pts() as quad_pts:
+        kwargs["quad_pts"] = quad_pts
+        return np.asarray(trace(**kwargs), dtype=dtype).reshape(nparticles, 7)
 
 
 def _launch_cartesian(
@@ -152,23 +156,24 @@ def _launch_cartesian(
     # parallel speed, where |vpar| > vtotal would make it negative
     if np.any(mu < 0):
         _validate_parallel_speeds(parallel_speeds, vtotal)
-    out = firm3dpp.cartesian_gpu_tracing(
-        quad_pts=cfield.quad_info,
-        rrange=cfield.rrange,
-        phirange=cfield.phirange,
-        zrange=cfield.zrange,
-        xyz_init=xyz_inits,
-        m=mass,
-        q=charge,
-        vtotal=vtotal,
-        vtang=parallel_speeds,
-        tmax=tmax,
-        tol=tol,
-        dt_in=dt,
-        mu_in=mu,
-        nparticles=nparticles,
-    )
-    return np.asarray(out, dtype=dtype).reshape(nparticles, 7)
+    with cfield._launch_quad_pts() as quad_pts:
+        out = firm3dpp.cartesian_gpu_tracing(
+            quad_pts=quad_pts,
+            rrange=cfield.rrange,
+            phirange=cfield.phirange,
+            zrange=cfield.zrange,
+            xyz_init=xyz_inits,
+            m=mass,
+            q=charge,
+            vtotal=vtotal,
+            vtang=parallel_speeds,
+            tmax=tmax,
+            tol=tol,
+            dt_in=dt,
+            mu_in=mu,
+            nparticles=nparticles,
+        )
+        return np.asarray(out, dtype=dtype).reshape(nparticles, 7)
 
 
 def _per_particle(value, nparticles, dtype, default):
@@ -770,26 +775,27 @@ def _launch_boozer_collision(
     dt = np.ascontiguousarray(dt, dtype=np.float64)
     _check_per_particle(nparticles, parallel_speeds=parallel_speeds, tmax=tmax, dt=dt)
     _validate_parallel_speeds(parallel_speeds, vtotal)
-    out = firm3dpp.boozer_collision_gpu_tracing(
-        quad_pts=cfield.quad_info,
-        srange=cfield.srange,
-        trange=cfield.trange,
-        zrange=cfield.zrange,
-        stz_init=x_inits,
-        m=mass,
-        q=charge,
-        vtotal=vtotal,
-        vtang=parallel_speeds,
-        tmax=tmax,
-        tol=tol,
-        dt_in=dt,
-        psi0=cfield.psi0,
-        nparticles=nparticles,
-        backgrounds=backgrounds,
-        vacuum=cfield.vacuum,
-        rng_seed=int(rng_seed),
-    )
-    return np.asarray(out, dtype=np.float64).reshape(nparticles, 8)
+    with cfield._launch_quad_pts() as quad_pts:
+        out = firm3dpp.boozer_collision_gpu_tracing(
+            quad_pts=quad_pts,
+            srange=cfield.srange,
+            trange=cfield.trange,
+            zrange=cfield.zrange,
+            stz_init=x_inits,
+            m=mass,
+            q=charge,
+            vtotal=vtotal,
+            vtang=parallel_speeds,
+            tmax=tmax,
+            tol=tol,
+            dt_in=dt,
+            psi0=cfield.psi0,
+            nparticles=nparticles,
+            backgrounds=backgrounds,
+            vacuum=cfield.vacuum,
+            rng_seed=int(rng_seed),
+        )
+        return np.asarray(out, dtype=np.float64).reshape(nparticles, 8)
 
 
 def _launch_cartesian_collision(
@@ -823,24 +829,25 @@ def _launch_cartesian_collision(
     dt = np.ascontiguousarray(dt, dtype=np.float64)
     _check_per_particle(nparticles, parallel_speeds=parallel_speeds, tmax=tmax, dt=dt)
     _validate_parallel_speeds(parallel_speeds, vtotal)
-    out = firm3dpp.cartesian_collision_gpu_tracing(
-        quad_pts=cfield.quad_info,
-        rrange=cfield.rrange,
-        phirange=cfield.phirange,
-        zrange=cfield.zrange,
-        xyz_init=xyz_inits,
-        m=mass,
-        q=charge,
-        vtotal=vtotal,
-        vtang=parallel_speeds,
-        tmax=tmax,
-        tol=tol,
-        dt_in=dt,
-        nparticles=nparticles,
-        backgrounds=backgrounds,
-        rng_seed=int(rng_seed),
-    )
-    return np.asarray(out, dtype=np.float64).reshape(nparticles, 8)
+    with cfield._launch_quad_pts() as quad_pts:
+        out = firm3dpp.cartesian_collision_gpu_tracing(
+            quad_pts=quad_pts,
+            rrange=cfield.rrange,
+            phirange=cfield.phirange,
+            zrange=cfield.zrange,
+            xyz_init=xyz_inits,
+            m=mass,
+            q=charge,
+            vtotal=vtotal,
+            vtang=parallel_speeds,
+            tmax=tmax,
+            tol=tol,
+            dt_in=dt,
+            nparticles=nparticles,
+            backgrounds=backgrounds,
+            rng_seed=int(rng_seed),
+        )
+        return np.asarray(out, dtype=np.float64).reshape(nparticles, 8)
 
 
 def trace_particles_boozer_with_collisions_gpu(

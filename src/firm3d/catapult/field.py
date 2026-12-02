@@ -4,8 +4,12 @@ __all__ = [
     "CatapultCartesianField",
 ]
 
+import threading
+from contextlib import contextmanager
+
 import numpy as np
 
+import firm3dpp
 from firm3d.catapult.utils import (
     boozer_interpolant,
     boozer_saw_interpolant,
@@ -32,10 +36,338 @@ def _dtype_from_precision(precision):
     return dtype
 
 
-class _CatapultBoozerTable:
+class _CatapultTable:
+    """
+    What the CATAPULT field kinds share: the host table and its device copy.
+
+    Constructing a field only tabulates the interpolant on the host. The first
+    GPU trace uploads the table and later traces reuse it; release_gpu_table()
+    frees it explicitly. The cached table is rebuilt if quad_info is replaced
+    or if the device allocation is no longer valid (for example after
+    cudaDeviceReset). quad_info is an owned, read-only copy, so an alias held by
+    the caller cannot mutate the buffer behind the cache's back. Replacement,
+    upload, release, and use of the table by a launch are serialised by
+    _gpu_lock, and _generation lets an upload detect that it was superseded.
+    """
+
+    def __init__(self):
+        self._gpu_lock = threading.RLock()
+        self._generation = 0
+        self._gpu_table = None
+        self._gpu_table_key = None
+        self._quad_bytes = None
+        self._quad_shape = None
+        self._quad_dtype = None
+        self._quad_order = "C"
+        self._custom_quad_info = None
+        self._ranges = ()
+
+    def __getstate__(self):
+        with self._gpu_lock:
+            state = self.__dict__.copy()
+        state.pop("_gpu_lock", None)
+        state.pop("_gpu_table", None)
+        state.pop("_gpu_table_key", None)
+        return state
+
+    def __copy__(self):
+        with self._gpu_lock:
+            state = self.__dict__.copy()
+        state.pop("_gpu_lock", None)
+        state.pop("_gpu_table", None)
+        state.pop("_gpu_table_key", None)
+        clone = self.__class__.__new__(self.__class__)
+        clone.__dict__.update(state)
+        clone._gpu_lock = threading.RLock()
+        clone._gpu_table = None
+        clone._gpu_table_key = None
+        return clone
+
+    def __setstate__(self, state):
+        state = dict(state)
+        legacy_quad = state.pop("quad_info", None)
+        legacy_ranges = None
+        if "_ranges" not in state:
+            if "srange" in state and "trange" in state and "zrange" in state:
+                legacy_ranges = (
+                    state.pop("srange"),
+                    state.pop("trange"),
+                    state.pop("zrange"),
+                )
+            elif "rrange" in state and "phirange" in state and "zrange" in state:
+                legacy_ranges = (
+                    state.pop("rrange"),
+                    state.pop("phirange"),
+                    state.pop("zrange"),
+                )
+
+        self.__dict__.update(state)
+        self._gpu_lock = threading.RLock()
+        self._gpu_table = None
+        self._gpu_table_key = None
+        if not hasattr(self, "_generation"):
+            self._generation = 0
+        if not hasattr(self, "_quad_bytes"):
+            self._quad_bytes = None
+        if not hasattr(self, "_quad_shape"):
+            self._quad_shape = None
+        if not hasattr(self, "_quad_dtype"):
+            self._quad_dtype = None
+        if not hasattr(self, "_quad_order"):
+            self._quad_order = "C"
+        if not hasattr(self, "_custom_quad_info"):
+            self._custom_quad_info = None
+        if not hasattr(self, "_ranges"):
+            self._ranges = ()
+        if (
+            self._quad_order != "C"
+            and self._quad_bytes is not None
+            and self._custom_quad_info is None
+        ):
+            self._custom_quad_info = (
+                np.frombuffer(self._quad_bytes, dtype=self._quad_dtype)
+                .reshape(self._quad_shape, order=self._quad_order)
+                .copy(order=self._quad_order)
+            )
+            self._quad_bytes = None
+            self._quad_shape = None
+            self._quad_dtype = None
+            self._quad_order = "C"
+
+        if legacy_ranges is not None:
+            self._ranges = legacy_ranges
+        if legacy_quad is not None:
+            # Keep pre-cache HEAD pickled tables verbatim so mutability and
+            # shared references in the pickle graph match HEAD.
+            self._quad_bytes = None
+            self._quad_shape = None
+            self._quad_dtype = None
+            self._quad_order = "C"
+            self._custom_quad_info = legacy_quad
+            self._generation += 1
+
+    @staticmethod
+    def _normalize_ranges(ranges):
+        normalized = []
+        for item in ranges:
+            if len(item) == 3:
+                npts = item[2]
+                if isinstance(npts, (int, np.integer)) or (
+                    np.isfinite(npts) and float(npts).is_integer()
+                ):
+                    normalized.append((float(item[0]), float(item[1]), int(npts)))
+                else:
+                    normalized.append((float(item[0]), float(item[1]), float(npts)))
+            else:
+                normalized.append(tuple(item))
+        return tuple(normalized)
+
+    def _expected_table_unit(self):
+        """Return 64 * n_cells for valid 3*n+1 ranges, or 0 if not cacheable."""
+        if len(self._ranges) != 3:
+            return 0
+        ncells = 1
+        for item in self._ranges:
+            if len(item) != 3:
+                return 0
+            start, end, npts = item[0], item[1], item[2]
+            if not (
+                np.isfinite(start)
+                and np.isfinite(end)
+                and np.isfinite(npts)
+                and end > start
+                and npts >= 4
+                and float(npts).is_integer()
+                and (int(npts) - 1) % 3 == 0
+            ):
+                return 0
+            ncells *= (int(npts) - 1) // 3
+        return 64 * ncells
+
+    def _expected_ncols(self):
+        """Return the expected column count for this field kind, or 0 if unspecified."""
+        return 0
+
+    def _store_quad_info_locked(self, value):
+        """Store quad_info under _gpu_lock; freeze standard layouts as bytes."""
+        resolved_dtype = np.dtype(self.dtype)
+        expected = self._expected_table_unit()
+        expected_ncols = self._expected_ncols()
+        if (
+            type(value) is np.ndarray
+            and value.dtype.str == resolved_dtype.str
+            and value.dtype.metadata is None
+        ):
+            is_c_contiguous = value.flags.c_contiguous
+            if value.size == 0:
+                size_ok = True
+            elif expected > 0 and expected_ncols > 0:
+                size_ok = value.size == expected * expected_ncols
+            elif expected > 0:
+                size_ok = value.size % expected == 0
+            else:
+                size_ok = False
+        else:
+            is_c_contiguous = False
+            size_ok = False
+
+        if is_c_contiguous and size_ok:
+            self._quad_bytes = value.tobytes(order="C")
+            self._quad_shape = value.shape
+            self._quad_dtype = value.dtype
+            self._quad_order = "C"
+            self._custom_quad_info = None
+        else:
+            # Non-standard layouts (padded, axis-permuted, mismatched-dtype, or
+            # ndarray subclasses) keep the exact object verbatim and fall back
+            # to the legacy upload path rather than coercing or reordering.
+            self._quad_bytes = None
+            self._quad_shape = None
+            self._quad_dtype = None
+            self._quad_order = "C"
+            self._custom_quad_info = value
+
+        self._generation += 1
+        table = self._gpu_table
+        self._gpu_table = None
+        self._gpu_table_key = None
+        if table is not None:
+            table.release()
+
+    def _quad_view(self):
+        """Build a fresh read-only view preserving exact layout and memory order."""
+        if self._custom_quad_info is not None:
+            return self._custom_quad_info
+        if self._quad_bytes is None:
+            return None
+        return np.frombuffer(self._quad_bytes, dtype=self._quad_dtype).reshape(
+            self._quad_shape, order=self._quad_order
+        )
+
+    @property
+    def quad_info(self):
+        with self._gpu_lock:
+            return self._quad_view()
+
+    @quad_info.setter
+    def quad_info(self, value):
+        with self._gpu_lock:
+            self._store_quad_info_locked(value)
+
+    def _set_table(self, quad_info, ranges):
+        """Install a newly tabulated host table and its immutable ranges."""
+        immutable_ranges = self._normalize_ranges(ranges)
+        with self._gpu_lock:
+            self._ranges = immutable_ranges
+            self._store_quad_info_locked(quad_info)
+
+    def _gpu_ranges(self):
+        """The three (start, end, npoints) ranges the device table covers."""
+        return self._ranges
+
+    def _gpu_table_locked(self):
+        """The live device table; the caller holds _gpu_lock."""
+        if self._custom_quad_info is not None:
+            raise ValueError(
+                "quad_info has a non-standard padded or non-contiguous layout "
+                "that cannot be cached as a DeviceInterpolantTable"
+            )
+        if self._quad_bytes is None:
+            raise ValueError("the field has no interpolant table")
+        key = (
+            self._generation,
+            id(self._quad_bytes),
+            self._quad_shape,
+            self._quad_dtype.str,
+            self._quad_order,
+            self._normalize_ranges(self._ranges),
+        )
+        table = self._gpu_table
+        if (
+            table is not None
+            and not table.empty()
+            and table.is_valid()
+            and self._gpu_table_key == key
+        ):
+            return table
+
+        generation = self._generation
+        # Upload the exact frozen memory buffer as a 1-D C-contiguous view so
+        # Fortran-order replacement views preserve their raw byte order.
+        info = np.frombuffer(self._quad_bytes, dtype=self._quad_dtype)
+        stale = self._gpu_table
+        self._gpu_table = None
+        self._gpu_table_key = None
+        if stale is not None:
+            stale.release()
+
+        table_class = (
+            firm3dpp.DeviceInterpolantTable
+            if self._quad_dtype == np.float64
+            else firm3dpp.DeviceInterpolantTableF32
+        )
+        fresh = table_class(info, *self._ranges)
+        if generation != self._generation:
+            # Defensive: an upload must never publish a superseded table.
+            fresh.release()
+            raise RuntimeError(
+                "the interpolant table was replaced while it was being uploaded"
+            )
+        self._gpu_table = fresh
+        self._gpu_table_key = key
+        return fresh
+
+    def gpu_table(self):
+        """
+        The device copy of ``quad_info``, uploaded on first use and reused
+        afterwards. Uploads again if the cached handle was released, found
+        stale after a device reset, or ``quad_info`` was replaced.
+        """
+        with self._gpu_lock:
+            return self._gpu_table_locked()
+
+    @contextmanager
+    def device_table(self):
+        """
+        Yield the live device table while holding the cache lock.
+
+        The lock is held for the whole launch, so a concurrent replacement or
+        release cannot free the allocation under a running kernel.
+        """
+        with self._gpu_lock:
+            yield self._gpu_table_locked()
+
+    @contextmanager
+    def _launch_quad_pts(self):
+        """
+        Yield the cached device table for standard tables, or the raw host
+        array for empty/padded/axis-permuted overrides, holding _gpu_lock for
+        the whole launch.
+        """
+        with self._gpu_lock:
+            if self._custom_quad_info is not None:
+                yield self._custom_quad_info
+            elif self._quad_bytes == b"":
+                yield self._quad_view()
+            else:
+                yield self._gpu_table_locked()
+
+    def release_gpu_table(self):
+        """Free the cached device table, if any."""
+        with self._gpu_lock:
+            table = self._gpu_table
+            self._gpu_table = None
+            self._gpu_table_key = None
+            self._generation += 1
+            if table is not None:
+                table.release()
+
+
+class _CatapultBoozerTable(_CatapultTable):
     """What the Boozer field objects share: the precision and the equilibrium."""
 
     def __init__(self, B0, ns, ntheta, nzeta, precision, field_types):
+        super().__init__()
         self.dtype = _dtype_from_precision(precision)
         self.ns, self.ntheta, self.nzeta = ns, ntheta, nzeta
         if B0.field_type not in field_types:
@@ -47,6 +379,18 @@ class _CatapultBoozerTable:
         self.vacuum = B0.field_type == "vac"
         self.nfp = B0.nfp
         self.psi0 = B0.psi0
+
+    @property
+    def srange(self):
+        return self._ranges[0]
+
+    @property
+    def trange(self):
+        return self._ranges[1]
+
+    @property
+    def zrange(self):
+        return self._ranges[2]
 
     @property
     def precision(self):
@@ -82,8 +426,11 @@ class CatapultBoozerField(_CatapultBoozerTable):
     Attributes:
         dtype: The numpy dtype matching ``precision``.
         srange, trange, zrange: ``(start, end, npoints)`` of the grid in each
-            coordinate.
-        quad_info: The tabulated field, in ``dtype``.
+            coordinate. They are read-only: the samples and their coordinates
+            are installed together, so assigning one cannot relabel the table.
+        quad_info: The tabulated field, in ``dtype``. It is an owned, read-only
+            copy: it backs the device table cached by :meth:`gpu_table`, and
+            assigning a new array replaces it and drops the cache.
         maxJ: The largest Jacobian seen on the grid, for rejection sampling
             of positions.
         field_type, vacuum, nfp, psi0: Taken from the field.
@@ -97,17 +444,20 @@ class CatapultBoozerField(_CatapultBoozerTable):
             )
         super().__init__(field, ns, ntheta, nzeta, precision, ("vac", ""))
         self.field = field
-        self.srange, self.trange, self.zrange, self.quad_info, self.maxJ = (
-            boozer_interpolant(
-                field,
-                field.nfp,
-                ns,
-                ntheta,
-                nzeta,
-                vacuum=self.vacuum,
-                dtype=self.dtype,
-            )
+        srange, trange, zrange, quad_info, maxJ = boozer_interpolant(
+            field,
+            field.nfp,
+            ns,
+            ntheta,
+            nzeta,
+            vacuum=self.vacuum,
+            dtype=self.dtype,
         )
+        self._set_table(quad_info, (srange, trange, zrange))
+        self.maxJ = maxJ
+
+    def _expected_ncols(self):
+        return 6 if self.vacuum else 12
 
 
 class CatapultPerturbedBoozerField(_CatapultBoozerTable):
@@ -116,8 +466,8 @@ class CatapultPerturbedBoozerField(_CatapultBoozerTable):
     for CATAPULT.
 
     Builds the table the perturbed GPU kernels read, once, from the equilibrium
-    under the waves, and keeps the waves' harmonics alongside it. Pass it as
-    the ``perturbed_field`` argument of
+    under the waves, and keeps the waves' harmonics alongside it. Pass it as the
+    ``perturbed_field`` argument of
     :func:`trace_particles_boozer_perturbed_gpu`.
 
     Args:
@@ -137,8 +487,12 @@ class CatapultPerturbedBoozerField(_CatapultBoozerTable):
     Attributes:
         dtype: The numpy dtype matching ``precision``.
         srange, trange, zrange: ``(start, end, npoints)`` of the grid in each
-            coordinate.
-        quad_info: The tabulated equilibrium, in ``dtype``.
+            coordinate. They are read-only: the samples and their coordinates
+            are installed together, so assigning one cannot relabel the table.
+        quad_info: The tabulated equilibrium, in ``dtype``. It is an owned,
+            read-only copy: it backs the device table cached by
+            :meth:`gpu_table`, and assigning a new array replaces it and drops
+            the cache.
         maxJ: The largest Jacobian seen on the grid, for rejection sampling
             of positions.
         field_type, vacuum, nfp, psi0: Taken from the equilibrium.
@@ -156,9 +510,11 @@ class CatapultPerturbedBoozerField(_CatapultBoozerTable):
         super().__init__(B0, ns, ntheta, nzeta, precision, ("vac", "nok"))
         self.perturbed_field = perturbed_field
         self.B0 = B0
-        self.srange, self.trange, self.zrange, self.quad_info, self.maxJ = (
-            boozer_saw_interpolant(B0, B0.nfp, ns, ntheta, nzeta, dtype=self.dtype)
+        srange, trange, zrange, quad_info, maxJ = boozer_saw_interpolant(
+            B0, B0.nfp, ns, ntheta, nzeta, dtype=self.dtype
         )
+        self._set_table(quad_info, (srange, trange, zrange))
+        self.maxJ = maxJ
         waves = [perturbed_field.get_wave(i) for i in range(len(perturbed_field))]
         self.saw_nharmonics = len(waves)
         self.saw_omega = waves[0].omega
@@ -173,8 +529,11 @@ class CatapultPerturbedBoozerField(_CatapultBoozerTable):
             dtype=self.dtype,
         )
 
+    def _expected_ncols(self):
+        return 10
 
-class CatapultCartesianField:
+
+class CatapultCartesianField(_CatapultTable):
     r"""
     A magnetic field in Cartesian coordinates tabulated for CATAPULT.
 
@@ -208,12 +567,18 @@ class CatapultCartesianField:
     Attributes:
         dtype: The numpy dtype matching ``precision``.
         rrange, phirange, zrange: ``(start, end, npoints)`` of the grid in
-            each coordinate.
-        quad_info: The tabulated field and distance function, in ``dtype``.
+            each coordinate. They are read-only: the samples and their
+            coordinates are installed together, so assigning one cannot
+            relabel the table.
+        quad_info: The tabulated field and distance function, in ``dtype``. It
+            is an owned, read-only copy: it backs the device table cached by
+            :meth:`gpu_table`, and assigning a new array replaces it and drops
+            the cache.
         has_flux_label: Whether the flux label column is present.
     """
 
     def __init__(self, field, surface_classifier, precision="double", flux_label=None):
+        super().__init__()
         self.dtype = _dtype_from_precision(precision)
         if flux_label is not None and self.dtype != np.float64:
             raise ValueError(
@@ -223,9 +588,25 @@ class CatapultCartesianField:
         self.field = field
         self.surface_classifier = surface_classifier
         self.has_flux_label = flux_label is not None
-        self.rrange, self.phirange, self.zrange, self.quad_info = cartesian_interpolant(
+        rrange, phirange, zrange, quad_info = cartesian_interpolant(
             field, surface_classifier, flux_label=flux_label, dtype=self.dtype
         )
+        self._set_table(quad_info, (rrange, phirange, zrange))
+
+    def _expected_ncols(self):
+        return 8 if self.has_flux_label else 7
+
+    @property
+    def rrange(self):
+        return self._ranges[0]
+
+    @property
+    def phirange(self):
+        return self._ranges[1]
+
+    @property
+    def zrange(self):
+        return self._ranges[2]
 
     @property
     def precision(self):
