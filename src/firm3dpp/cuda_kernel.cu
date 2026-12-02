@@ -181,6 +181,40 @@ __constant__ double coll_s_max_d[COLL_MAX_SPECIES];
 __constant__ double coll_mass_d[COLL_MAX_SPECIES];
 __constant__ double coll_charge_d[COLL_MAX_SPECIES];
 
+// Poincare crossing detection, uploaded per launch.  Up to four
+// phase planes n_zeta*zeta + m_theta*theta - omega*t = phase (mod 2pi) and
+// two v_parallel planes are tracked simultaneously; the first few crossings a
+// particle makes are stored in a fixed-capacity per-particle buffer.
+constexpr int POINCARE_MAX_PHASES = 4;
+constexpr int POINCARE_MAX_VPARS  = 2;
+constexpr int POINCARE_HIT_COLS   = 7; // [t_hit, hit_idx, s, theta, zeta, v_par, mu]
+
+struct PoincareConfig {
+    int n_phases;
+    double phases[POINCARE_MAX_PHASES];
+    double n_zetas[POINCARE_MAX_PHASES];
+    double m_thetas[POINCARE_MAX_PHASES];
+    double omegas[POINCARE_MAX_PHASES];
+    int n_vpars;
+    double vpars[POINCARE_MAX_VPARS];
+    double s_min;      // <= 0 disables; else s <= s_min stops with hit_idx = -2.0
+    double s_max;      // <= 0 disables; else s >= s_max stops with hit_idx = -1.0
+    int max_hits;      // >= 0; stops when hit_count >= max_hits (if max_hits > 0)
+    bool phases_stop;  // stop on first phase-plane crossing
+    bool vpars_stop;   // stop on first vpar-plane crossing
+};
+__constant__ PoincareConfig poincare_cfg_d;
+
+// Per-warp crossing bookkeeping, only instantiated by the track_hits kernels.
+struct PoincareWarpState {
+    long long zeta_turns[PARTICLES_PER_BLOCK];
+    double theta_unwrapped[PARTICLES_PER_BLOCK];
+    int hit_count[PARTICLES_PER_BLOCK];
+    int p_idx[PARTICLES_PER_BLOCK];
+    bool stopped[PARTICLES_PER_BLOCK];
+};
+struct EmptyPoincareWarpState {};
+
 // global counter for workstealing
 __device__ int next_particle_d;
 
@@ -1498,6 +1532,315 @@ __device__ void check_has_left(bool* has_left, const T* __restrict__ state, cons
 
 
 // ---------------------------------------------------------------------------
+// Poincare crossing detection.
+//
+// The DP5 dense output of boost::numeric::odeint's runge_kutta_dopri5 is
+// reproduced exactly (to machine precision) from the seven stage derivatives
+// the kernel already holds, so a root found by bisection lies on the same
+// interpolant the CPU collisionless and collisional solvers use.  Angles are
+// unwrapped continuously across the +-pi branch cut and across the kernel's
+// per-step zeta wrapping, so a phase plane n_zeta*zeta + m_theta*theta -
+// omega*t = phase is crossed at the same event as on the CPU even for
+// fractional n_zeta / m_theta.
+// ---------------------------------------------------------------------------
+struct PoincareDense {
+    double y0[4], dy[4], dk0[4], dk6[4], pc[4], pl[4];
+
+    __device__ __forceinline__ double eval(int c, double u) const {
+        const double u1 = u - 1.0;
+        const double u2 = u * u;
+        const double A = u2 * (3.0 - 2.0 * u);
+        const double B = u2 * u1;
+        const double C = u2 * u1 * u1;
+        const double D = u * u1 * u1;
+        return y0[c] + A * dy[c] + D * dk0[c] + B * dk6[c]
+             + C * (pc[c] + u * pl[c]);
+    }
+};
+
+template<typename T, RHS id, bool coll>
+__device__ void check_poincare_step(PoincareWarpState& hs, int p,
+        const T* __restrict__ state, const T* __restrict__ derivs,
+        const T* __restrict__ x_temp, const T* __restrict__ t,
+        const T* __restrict__ dt, const T* __restrict__ mu,
+        double* __restrict__ hits_d){
+    constexpr int nout = map_rhs_to_n_deriv_outputs<id, coll>();
+
+    const double t0 = (double)t[p];
+    const double dt_step = (double)dt[p];
+    const double t1 = t0 + dt_step;
+    const double mu_step = (double)mu[p];
+
+    double y0[4], y1[4];
+    for (int c = 0; c < 4; ++c) {
+        y0[c] = (double)state[c*PARTICLES_PER_BLOCK + p];
+        y1[c] = (double)x_temp[(c + 1)*PARTICLES_PER_BLOCK + p];
+    }
+
+    // Boost 1.84 runge_kutta_dopri5 dense-output coefficients, X_j(u) = a_j - g_j*u.
+    constexpr double a1 = 5.0 * 2558722523.0 / 11282082432.0;
+    constexpr double g1 = 5.0 * 31403016.0 / 11282082432.0;
+    constexpr double a3 = 100.0 * 882725551.0 / 32700410799.0;
+    constexpr double g3 = 100.0 * 15701508.0 / 32700410799.0;
+    constexpr double a4 = 25.0 * 443332067.0 / 1880347072.0;
+    constexpr double g4 = 25.0 * 31403016.0 / 1880347072.0;
+    constexpr double a5 = 32805.0 * 23143187.0 / 199316789632.0;
+    constexpr double g5 = 32805.0 * 3489224.0 / 199316789632.0;
+    constexpr double a6 = 55.0 * 29972135.0 / 822651844.0;
+    constexpr double g6 = 55.0 * 7076736.0 / 822651844.0;
+    constexpr double a7 = 10.0 * 7414447.0 / 29380423.0;
+    constexpr double g7 = 10.0 * 829305.0 / 29380423.0;
+
+    // Stage derivatives used by Boost: k0, k2, k3, k4, k5, k6.
+    const int stage_of[6] = {0, 2, 3, 4, 5, 6};
+    PoincareDense dense;
+    for (int c = 0; c < 4; ++c) {
+        double k[6];
+        for (int s = 0; s < 6; ++s) {
+            k[s] = (double)derivs[(nout*stage_of[s] + c)*PARTICLES_PER_BLOCK + p];
+        }
+        dense.y0[c] = y0[c];
+        dense.dy[c] = y1[c] - y0[c];
+        dense.dk0[c] = dt_step * k[0];
+        dense.dk6[c] = dt_step * k[5];
+        dense.pc[c] = dt_step * (-a1*k[0] + a3*k[1] - a4*k[2] + a5*k[3] - a6*k[4] + a7*k[5]);
+        dense.pl[c] = dt_step * ( g1*k[0] - g3*k[1] + g4*k[2] - g5*k[3] + g6*k[4] - g7*k[5]);
+    }
+
+    // Continuous unwrapped theta: split the step at u = 0.5 so no branch cut
+    // jump can hide a phase-plane crossing.
+    const double x1_m = dense.eval(0, 0.5);
+    const double x2_m = dense.eval(1, 0.5);
+    const double theta0 = hs.theta_unwrapped[p];
+    const double dth_1 = atan2(y0[0]*x2_m - y0[1]*x1_m, y0[0]*x1_m + y0[1]*x2_m);
+    const double dth_2 = atan2(x1_m*y1[1] - x2_m*y1[0], x1_m*y1[0] + x2_m*y1[1]);
+    const double theta_mid = theta0 + dth_1;
+    const double theta1 = theta_mid + dth_2;
+
+    // Continuous unwrapped zeta: count the turns removed by adjust_time's wrap.
+    const double two_pi = 2.0 * M_PI;
+    const double zeta_off = two_pi * (double)hs.zeta_turns[p];
+    const double zeta0 = y0[2] + zeta_off;
+    const double zeta1 = y1[2] + zeta_off;
+
+    auto theta_at = [&](double u, double x1_u, double x2_u) -> double {
+        if (u <= 0.5) {
+            return theta0 + atan2(y0[0]*x2_u - y0[1]*x1_u, y0[0]*x1_u + y0[1]*x2_u);
+        }
+        return theta_mid + atan2(x1_m*x2_u - x2_m*x1_u, x1_m*x1_u + x2_m*x2_u);
+    };
+    auto zeta_at = [&](double u) -> double { return dense.eval(2, u) + zeta_off; };
+
+    // Streaming k-way chronological merge over the <= 4 phase planes and <= 2
+    // v_parallel planes: handles arbitrarily many crossings in a single step
+    // with zero fixed candidate-array cap and stops immediately on max_hits or
+    // stop flags without bisecting later crossings.
+    const int n_ph = poincare_cfg_d.n_phases;
+    const int n_vp = poincare_cfg_d.n_vpars;
+    const double inv_2pi = 1.0 / two_pi;
+
+    bool vpar_has[POINCARE_MAX_VPARS] = {};
+    double vpar_u[POINCARE_MAX_VPARS] = {};
+    if (poincare_cfg_d.max_hits > 0 || poincare_cfg_d.vpars_stop) {
+        for (int j = 0; j < n_vp; ++j) {
+            const double vtarget = poincare_cfg_d.vpars[j];
+            const double dv0 = y0[3] - vtarget;
+            const double dv1 = y1[3] - vtarget;
+            if (!((dv0 > 0.0 && dv1 <= 0.0) || (dv0 < 0.0 && dv1 >= 0.0))) continue;
+            double u_root;
+            if (dv1 == 0.0) {
+                u_root = 1.0;
+            } else {
+                double lo = 0.0, hi = 1.0;
+                for (int it = 0; it < 52; ++it) {
+                    const double mid = 0.5 * (lo + hi);
+                    const double fm = dense.eval(3, mid) - vtarget;
+                    if ((fm > 0.0) == (dv0 > 0.0)) lo = mid; else hi = mid;
+                }
+                u_root = 0.5 * (lo + hi);
+            }
+            if (u_root > 0.0) {
+                vpar_has[j] = true;
+                vpar_u[j] = u_root;
+            }
+        }
+    }
+
+    bool ph_has[POINCARE_MAX_PHASES] = {};
+    double ph_u[POINCARE_MAX_PHASES] = {};
+    double ph_p0[POINCARE_MAX_PHASES] = {};
+    double ph_p1[POINCARE_MAX_PHASES] = {};
+    long long ph_k[POINCARE_MAX_PHASES] = {};
+    long long ph_kend[POINCARE_MAX_PHASES] = {};
+    int ph_step[POINCARE_MAX_PHASES] = {};
+
+    auto advance_phase_stream = [&](int i) {
+        ph_has[i] = false;
+        const double target = poincare_cfg_d.phases[i];
+        const double nz = poincare_cfg_d.n_zetas[i];
+        const double mt = poincare_cfg_d.m_thetas[i];
+        const double om = poincare_cfg_d.omegas[i];
+        const double p0 = ph_p0[i];
+        const double p1 = ph_p1[i];
+        const int step_k = ph_step[i];
+        while ((step_k > 0) ? (ph_k[i] <= ph_kend[i]) : (ph_k[i] >= ph_kend[i])) {
+            const long long k = ph_k[i];
+            ph_k[i] += step_k;
+            const double phase_shift = target + two_pi * (double)k;
+            const double f0 = p0 - phase_shift;
+            const double f1 = p1 - phase_shift;
+            if (f0 == 0.0) continue;
+            if (f1 != 0.0 && ((f0 > 0.0) == (f1 > 0.0))) continue;
+            double u_root;
+            if (f1 == 0.0) {
+                u_root = 1.0;
+            } else {
+                double lo = 0.0, hi = 1.0;
+                for (int it = 0; it < 52; ++it) {
+                    const double mid = 0.5 * (lo + hi);
+                    const double x1_u = dense.eval(0, mid);
+                    const double x2_u = dense.eval(1, mid);
+                    const double th = (mt != 0.0) ? theta_at(mid, x1_u, x2_u) : 0.0;
+                    const double fm = nz*zeta_at(mid) + mt*th - om*(t0 + mid*dt_step) - phase_shift;
+                    if ((fm > 0.0) == (f0 > 0.0)) lo = mid; else hi = mid;
+                }
+                u_root = 0.5 * (lo + hi);
+            }
+            if (u_root > 0.0) {
+                ph_has[i] = true;
+                ph_u[i] = u_root;
+                return;
+            }
+        }
+    };
+
+    if (poincare_cfg_d.max_hits > 0 || poincare_cfg_d.phases_stop) {
+        for (int i = 0; i < n_ph; ++i) {
+            const double target = poincare_cfg_d.phases[i];
+            const double nz = poincare_cfg_d.n_zetas[i];
+            const double mt = poincare_cfg_d.m_thetas[i];
+            const double om = poincare_cfg_d.omegas[i];
+            const double p0 = nz*zeta0 + mt*theta0 - om*t0;
+            const double p1 = nz*zeta1 + mt*theta1 - om*t1;
+            if (p1 == p0) continue;
+            const double q0 = (p0 - target) * inv_2pi;
+            const double q1 = (p1 - target) * inv_2pi;
+            ph_p0[i] = p0;
+            ph_p1[i] = p1;
+            if (p1 > p0) {
+                ph_k[i] = (long long)floor(q0);
+                ph_kend[i] = (long long)floor(q1) + 1;
+                ph_step[i] = 1;
+            } else {
+                ph_k[i] = (long long)ceil(q0);
+                ph_kend[i] = (long long)ceil(q1) - 1;
+                ph_step[i] = -1;
+            }
+            advance_phase_stream(i);
+        }
+    }
+
+    int cnt = hs.hit_count[p];
+    bool poincare_stop = false;
+    const size_t base = (size_t)hs.p_idx[p] * (size_t)poincare_cfg_d.max_hits;
+    while (true) {
+        int best_kind = -1;
+        int best_i = -1;
+        double best_u = 2.0;
+        double best_idx = 0.0;
+        for (int i = 0; i < n_ph; ++i) {
+            if (ph_has[i] && (ph_u[i] < best_u
+                || (ph_u[i] == best_u && (double)i < best_idx))) {
+                best_kind = 0;
+                best_i = i;
+                best_u = ph_u[i];
+                best_idx = (double)i;
+            }
+        }
+        for (int j = 0; j < n_vp; ++j) {
+            const double idx_j = (double)(n_ph + j);
+            if (vpar_has[j] && (vpar_u[j] < best_u
+                || (vpar_u[j] == best_u && idx_j < best_idx))) {
+                best_kind = 1;
+                best_i = j;
+                best_u = vpar_u[j];
+                best_idx = idx_j;
+            }
+        }
+        if (best_kind < 0) break;
+
+        const double u = best_u;
+        const double x1_h = dense.eval(0, u);
+        const double x2_h = dense.eval(1, u);
+        const double s_h = hypot(x1_h, x2_h);
+        const double th_h = theta_at(u, x1_h, x2_h);
+        const double ze_h = zeta_at(u);
+        const double vp_h = dense.eval(3, u);
+        const double t_h = t0 + u * dt_step;
+        if (cnt < poincare_cfg_d.max_hits) {
+            double* row = hits_d + (base + (size_t)cnt) * POINCARE_HIT_COLS;
+            row[0] = t_h;
+            row[1] = best_idx;
+            row[2] = s_h;
+            row[3] = th_h;
+            row[4] = ze_h;
+            row[5] = vp_h;
+            row[6] = mu_step;
+            ++cnt;
+        }
+        const bool is_phase = (best_kind == 0);
+        const bool is_vpar = (best_kind == 1);
+        if ((is_phase && poincare_cfg_d.phases_stop)
+            || (is_vpar && poincare_cfg_d.vpars_stop)
+            || (poincare_cfg_d.max_hits > 0 && cnt >= poincare_cfg_d.max_hits)) {
+            poincare_stop = true;
+            break;
+        }
+        if (is_vpar) {
+            vpar_has[best_i] = false;
+        } else {
+            advance_phase_stream(best_i);
+        }
+    }
+
+    const double s1 = hypot(y1[0], y1[1]);
+    if (!poincare_stop) {
+        double bound_idx = 0.0;
+        if (!(s1 < poincare_cfg_d.s_max)) {
+            bound_idx = -1.0;
+        } else if (poincare_cfg_d.s_min > 0.0 && s1 <= poincare_cfg_d.s_min) {
+            bound_idx = -2.0;
+        }
+        if (bound_idx != 0.0) {
+            if (cnt < poincare_cfg_d.max_hits) {
+                double* row = hits_d + (base + (size_t)cnt) * POINCARE_HIT_COLS;
+                row[0] = t1;
+                row[1] = bound_idx;
+                row[2] = s1;
+                row[3] = theta1;
+                row[4] = zeta1;
+                row[5] = y1[3];
+                row[6] = mu_step;
+                ++cnt;
+            }
+            poincare_stop = true;
+        }
+    }
+
+    hs.hit_count[p] = cnt;
+    hs.stopped[p] = poincare_stop;
+    if (s1 > 0.0) {
+        const double th1_p = atan2(y1[1], y1[0]);
+        hs.theta_unwrapped[p] = th1_p
+            + two_pi * round((theta1 - th1_p) * inv_2pi);
+    } else {
+        hs.theta_unwrapped[p] = theta1;
+    }
+    const double z_wrapped = wrap_periodic_T(y1[2], two_pi, inv_2pi);
+    hs.zeta_turns[p] += llround((y1[2] - z_wrapped) * inv_2pi);
+}
+
+// ---------------------------------------------------------------------------
 // Collision kick, applied to (v, xi) after an accepted orbit step.
 //
 // It runs in the one thread per particle that adjust_time gives state_id 0,
@@ -1570,10 +1913,11 @@ __device__ void collision_kick(T* state, T* mu, const T* __restrict__ derivs,
 
 // this function estimates error, accepts/rejects the proposed step
 // and adjust the step size
-template<typename T, RHS id, bool coll>
+template<typename T, RHS id, bool coll, bool track_hits = false>
 __device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, const double* __restrict__ tmax, T* __restrict__ state, T* __restrict__ derivs, const T* __restrict__ x_temp,
                             bool* __restrict__ has_left, const T* __restrict__ dtmax, const bool* __restrict__ is_valid,
-                            T* mu = nullptr, curandStatePhilox4_32_10_t* rng = nullptr, T* v_out = nullptr){
+                            T* mu = nullptr, curandStatePhilox4_32_10_t* rng = nullptr, T* v_out = nullptr,
+                            PoincareWarpState* hs = nullptr, double* hits_d = nullptr){
     // identify a particle and state index
     const int lane = warp_lane();
     const int p = lane & (PARTICLES_PER_BLOCK - 1);   // particle
@@ -1612,6 +1956,17 @@ __device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, const double*
     // thread i holds max value for particle i
     const T max_err = __shfl_sync(FULL_MASK, error_elt, p); // each thread reads from thread p
     const bool accept = active && (max_err <= T(1));
+
+    // Crossing detection runs before the accepted state overwrites y0 and k0:
+    // lane 0 must read the exact pre-step state, the post-step x_temp and all
+    // seven stage derivatives.  warp_sync() publishes them to lanes 1..3.
+    if constexpr (track_hits && map_rhs_to_coord<id>() == CoordSys::Boozer) {
+        if (accept && state_id == 0) {
+            check_poincare_step<T, id, coll>(*hs, p, state, derivs, x_temp, t, dt, mu, hits_d);
+        }
+        warp_sync();
+    }
+
     if(accept){
         state[state_id*PARTICLES_PER_BLOCK + p] = x_temp[(state_id+1)*PARTICLES_PER_BLOCK + p];
 
@@ -1656,11 +2011,11 @@ __device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, const double*
             t[p] += dt_p;
         }
         dt_new = min(dt_new, dtmax[p]);
-        // Collisional kernels land exactly on tmax, as solve_sde does, so the
-        // kick window never extends past it and the two tracers can be
-        // compared at the same time. The collisionless kernels keep master's
-        // overshoot of up to one step, which their callers allow for.
-        if constexpr (coll){
+        // Collisional and Poincare kernels land exactly on tmax, as solve_sde
+        // does, so the kick window and the crossing interval never extend past
+        // it. The collisionless kernels keep master's overshoot of up to one
+        // step, which their callers allow for.
+        if constexpr (coll || track_hits){
             if(t[p] < tmax[p]){
                 dt_new = min(dt_new, T(tmax[p] - t[p]));
             }
@@ -1670,20 +2025,42 @@ __device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, const double*
     warp_sync();
     if(accept && state_id == 0){
         if constexpr (coll){
-            // the flux label: the Boozer state carries it, the Cartesian
-            // path reads the column the rhs tabulated for it
-            double s_flux;
-            if constexpr (map_rhs_to_coord<id>() == CoordSys::Boozer){
-                double x1 = (double)state[0*PARTICLES_PER_BLOCK + p];
-                double x2 = (double)state[1*PARTICLES_PER_BLOCK + p];
-                s_flux = sqrt(x1*x1 + x2*x2);
-            } else {
-                constexpr int nout = map_rhs_to_n_deriv_outputs<id, coll>();
-                s_flux = (double)derivs[(nout*6 + 6)*PARTICLES_PER_BLOCK + p];
+            bool do_kick = true;
+            if constexpr (track_hits) {
+                do_kick = !hs->stopped[p];
             }
-            collision_kick<T, id>(state, mu, derivs, (double)dt_p, s_flux, rng, v_out);
+            if (do_kick) {
+                // the flux label: the Boozer state carries it, the Cartesian
+                // path reads the column the rhs tabulated for it
+                double s_flux;
+                if constexpr (map_rhs_to_coord<id>() == CoordSys::Boozer){
+                    double x1 = (double)state[0*PARTICLES_PER_BLOCK + p];
+                    double x2 = (double)state[1*PARTICLES_PER_BLOCK + p];
+                    s_flux = sqrt(x1*x1 + x2*x2);
+                } else {
+                    constexpr int nout = map_rhs_to_n_deriv_outputs<id, coll>();
+                    s_flux = (double)derivs[(nout*6 + 6)*PARTICLES_PER_BLOCK + p];
+                }
+                collision_kick<T, id>(state, mu, derivs, (double)dt_p, s_flux, rng, v_out);
+            } else {
+                // A stopped particle takes no kick, but its reported speed must
+                // still be refreshed from (v_par, mu, |B|) at the stop point.
+                constexpr int nout = map_rhs_to_n_deriv_outputs<id, true>();
+                constexpr int modB_slot = map_rhs_to_n_deriv_outputs<id, false>();
+                const double v_par = (double)state[3*PARTICLES_PER_BLOCK + p];
+                const double B = (double)derivs[(nout*6 + modB_slot)*PARTICLES_PER_BLOCK + p];
+                const double v2 = v_par*v_par + 2.0*(double)mu[p]*B;
+                v_out[p] = (isfinite(B) && isfinite(v2) && v2 >= 0.0)
+                    ? (T)sqrt(v2) : (T)NAN;
+            }
         }
-        check_has_left<T, id, coll>(has_left, state, derivs);
+        if constexpr (track_hits) {
+            // Custom s_max / s_min / max_hits / phases_stop / vpars_stop
+            // govern stopping; check_has_left_boozer would use s >= 1 only.
+            has_left[p] = hs->stopped[p];
+        } else {
+            check_has_left<T, id, coll>(has_left, state, derivs);
+        }
     }
 }
 
@@ -1742,9 +2119,10 @@ struct WarpShared {
  * WarpShared slice, synchronizing exclusively via __syncwarp() /
  * __ballot_sync() with zero cross-warp barriers.
  */
-template<typename T, RHS id, bool coll, bool use_1d_flux, typename... Args>
+template<typename T, RHS id, bool coll, bool use_1d_flux, bool track_hits = false, typename... Args>
 __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict__ quadpts_arr, T* derivs, T* mu,
-                                            double* tmax,T* t, T* dt, T* dtmax, const T* __restrict__ v_init, Args... args){
+                                            double* tmax,T* t, T* dt, T* dtmax, const T* __restrict__ v_init,
+                                            double* hits_d, int* hit_counts_d, Args... args){
     constexpr int W = TRACE_WARPS_PER_BLOCK;
     constexpr int nout = map_rhs_to_n_deriv_outputs<id, coll>();
     constexpr int ncols = coll ? 8 : 7;
@@ -1756,6 +2134,13 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
 
     __shared__ WarpShared<T, id, coll> s_warp[W];
     WarpShared<T, id, coll>& ws = s_warp[warp_id];
+    using HitWarpT = std::conditional_t<track_hits, PoincareWarpState, EmptyPoincareWarpState>;
+    __shared__ HitWarpT s_hit[W];
+    HitWarpT& hs = s_hit[warp_id];
+    PoincareWarpState* hs_ptr = nullptr;
+    if constexpr (track_hits) {
+        hs_ptr = &hs;
+    }
     T* block_derivs = TRACE_SHARED_DERIVS
         ? ws.derivs
         : (derivs + global_warp_id * PARTICLES_PER_BLOCK * 7 * nout);
@@ -1774,13 +2159,23 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
         ws.block_t[lane] = t[idx];
         ws.block_tmax[lane] = tmax[idx];
         ws.block_dtmax[lane] = dtmax[idx];
+        if constexpr (track_hits) {
+            hs.zeta_turns[lane] = 0;
+            hs.theta_unwrapped[lane] = atan2((double)ws.state[1*PARTICLES_PER_BLOCK + lane],
+                                             (double)ws.state[0*PARTICLES_PER_BLOCK + lane]);
+            hs.hit_count[lane] = 0;
+            hs.p_idx[lane] = idx;
+            hs.stopped[lane] = false;
+        }
         if constexpr (coll){
             curand_init(coll_seed_d, (unsigned long long)idx, 0ULL, &ws.rng_state[lane]);
             ws.v_tot[lane] = (v_init != nullptr) ? v_init[idx] : T(v_total_d);
+        }
+        if constexpr (coll || track_hits){
             // setup_kernel sized this step from the orbit alone, so the first
             // one can already reach past tmax; adjust_time only bounds the
-            // steps after it. Clamp it here so the kick never covers an
-            // interval the caller did not ask for.
+            // steps after it. Clamp it here so the kick / crossing window never
+            // covers an interval the caller did not ask for.
             if(ws.block_t[lane] < ws.block_tmax[lane]){
                 ws.block_dt[lane] = min(ws.block_dt[lane],
                     T(ws.block_tmax[lane] - ws.block_t[lane]));
@@ -1799,6 +2194,9 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
             if constexpr (coll){
                 out[ncols*idx + 7] = ws.v_tot[lane];
             }
+            if constexpr (track_hits) {
+                hit_counts_d[idx] = hs.hit_count[lane];
+            }
             idx = atomicAdd(&next_particle_d, 1);
             if(idx < nparticles_d){
                 for(int i=0; i<4; ++i){
@@ -1811,9 +2209,20 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
                 ws.block_tmax[lane] = tmax[idx];
                 ws.has_left[lane] = false;
                 ws.symmetry_exploited[lane] = false;
+                if constexpr (track_hits) {
+                    hs.zeta_turns[lane] = 0;
+                    hs.theta_unwrapped[lane] = atan2(
+                        (double)ws.state[1*PARTICLES_PER_BLOCK + lane],
+                        (double)ws.state[0*PARTICLES_PER_BLOCK + lane]);
+                    hs.hit_count[lane] = 0;
+                    hs.p_idx[lane] = idx;
+                    hs.stopped[lane] = false;
+                }
                 if constexpr (coll){
                     curand_init(coll_seed_d, (unsigned long long)idx, 0ULL, &ws.rng_state[lane]);
                     ws.v_tot[lane] = (v_init != nullptr) ? v_init[idx] : T(v_total_d);
+                }
+                if constexpr (coll || track_hits){
                     if(ws.block_t[lane] < ws.block_tmax[lane]){
                         ws.block_dt[lane] = min(ws.block_dt[lane],
                             T(ws.block_tmax[lane] - ws.block_t[lane]));
@@ -1854,10 +2263,13 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
                                     ws.block_t, ws.block_dt, ws.symmetry_exploited, ws.state, ws.block_mu, ws.is_valid, args...);
         }
         if constexpr (coll){
-            adjust_time<T, id, coll>(ws.block_t, ws.block_dt, ws.block_tmax, ws.state, block_derivs, ws.x_temp, ws.has_left, ws.block_dtmax, ws.is_valid,
-                               ws.block_mu, &ws.rng_state[p_lane], ws.v_tot);
+            adjust_time<T, id, coll, track_hits>(ws.block_t, ws.block_dt, ws.block_tmax, ws.state, block_derivs, ws.x_temp, ws.has_left, ws.block_dtmax, ws.is_valid,
+                               ws.block_mu, &ws.rng_state[p_lane], ws.v_tot, hs_ptr, hits_d);
+        } else if constexpr (track_hits){
+            adjust_time<T, id, coll, track_hits>(ws.block_t, ws.block_dt, ws.block_tmax, ws.state, block_derivs, ws.x_temp, ws.has_left, ws.block_dtmax, ws.is_valid,
+                               ws.block_mu, nullptr, nullptr, hs_ptr, hits_d);
         } else {
-            adjust_time<T, id, coll>(ws.block_t, ws.block_dt, ws.block_tmax, ws.state, block_derivs, ws.x_temp, ws.has_left, ws.block_dtmax, ws.is_valid);
+            adjust_time<T, id, coll, track_hits>(ws.block_t, ws.block_dt, ws.block_tmax, ws.state, block_derivs, ws.x_temp, ws.has_left, ws.block_dtmax, ws.is_valid);
         }
 
         if(lane < PARTICLES_PER_BLOCK){
@@ -1872,6 +2284,9 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
                 if constexpr (coll){
                     out[ncols*idx + 7] = ws.v_tot[lane];
                 }
+                if constexpr (track_hits) {
+                    hit_counts_d[idx] = hs.hit_count[lane];
+                }
 
                 idx = atomicAdd(&next_particle_d, 1);
                 if(idx < nparticles_d){
@@ -1885,10 +2300,21 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
                     ws.block_tmax[lane] = tmax[idx];
                     ws.has_left[lane] = false;
                     ws.symmetry_exploited[lane] = false;
+                    if constexpr (track_hits) {
+                        hs.zeta_turns[lane] = 0;
+                        hs.theta_unwrapped[lane] = atan2(
+                            (double)ws.state[1*PARTICLES_PER_BLOCK + lane],
+                            (double)ws.state[0*PARTICLES_PER_BLOCK + lane]);
+                        hs.hit_count[lane] = 0;
+                        hs.p_idx[lane] = idx;
+                        hs.stopped[lane] = false;
+                    }
 
                     if constexpr (coll){
                         curand_init(coll_seed_d, (unsigned long long)idx, 0ULL, &ws.rng_state[lane]);
                         ws.v_tot[lane] = (v_init != nullptr) ? v_init[idx] : T(v_total_d);
+                    }
+                    if constexpr (coll || track_hits){
                         if(ws.block_t[lane] < ws.block_tmax[lane]){
                             ws.block_dt[lane] = min(ws.block_dt[lane],
                                 T(ws.block_tmax[lane] - ws.block_t[lane]));
@@ -2067,6 +2493,83 @@ static size_t checked_mul_size(size_t a, size_t b)
         throw std::invalid_argument("the interpolant grid is too large for 32-bit indexing");
     }
     return a * b;
+}
+
+// Validate the crossing planes and upload them to constant memory. Runs for
+// empty batches too: a bad config must fail before any early return.
+static void validate_and_upload_poincare_config(
+    const vector<double>& phases, const vector<double>& n_zetas,
+    const vector<double>& m_thetas, const vector<double>& omegas,
+    const vector<double>& vpars, int max_hits, double s_min, double s_max,
+    bool phases_stop, bool vpars_stop, int nparticles)
+{
+    const size_t n_phases = phases.size();
+    if (n_zetas.size() != n_phases || m_thetas.size() != n_phases
+        || omegas.size() != n_phases) {
+        throw std::invalid_argument(
+            "phases, n_zetas, m_thetas and omegas must have matching lengths");
+    }
+    if (n_phases > static_cast<size_t>(POINCARE_MAX_PHASES)) {
+        throw std::invalid_argument("at most " + std::to_string(POINCARE_MAX_PHASES)
+            + " phase planes are supported");
+    }
+    if (vpars.size() > static_cast<size_t>(POINCARE_MAX_VPARS)) {
+        throw std::invalid_argument("at most " + std::to_string(POINCARE_MAX_VPARS)
+            + " vpar planes are supported");
+    }
+    auto require_finite = [](const vector<double>& values, const char* name) {
+        for (double v : values) {
+            if (!std::isfinite(v)) {
+                throw std::invalid_argument(std::string(name) + " must hold finite values");
+            }
+        }
+    };
+    require_finite(phases, "phases");
+    require_finite(n_zetas, "n_zetas");
+    require_finite(m_thetas, "m_thetas");
+    require_finite(omegas, "omegas");
+    require_finite(vpars, "vpars");
+    if (!std::isfinite(s_min) || !std::isfinite(s_max)) {
+        throw std::invalid_argument("s_min and s_max must be finite");
+    }
+    if (s_max > 1.0) {
+        throw std::invalid_argument("s_max must not exceed 1.0");
+    }
+    if (max_hits < 0) {
+        throw std::invalid_argument("max_hits must be non-negative");
+    }
+    // s_max <= 0 defaults to the interpolant domain boundary 1.0 so particles
+    // never silently extrapolate outside s = 1.
+    const double effective_s_max = (s_max > 0.0) ? s_max : 1.0;
+    if (s_min > 0.0 && s_min >= effective_s_max) {
+        throw std::invalid_argument(
+            "s_min must be smaller than s_max when both bounds are enabled");
+    }
+    if (nparticles < 0) {
+        throw std::invalid_argument("nparticles must be non-negative");
+    }
+    checked_mul_size(checked_mul_size(static_cast<size_t>(nparticles),
+        static_cast<size_t>(max_hits)), static_cast<size_t>(POINCARE_HIT_COLS));
+
+    PoincareConfig cfg{};
+    cfg.n_phases = static_cast<int>(n_phases);
+    for (size_t i = 0; i < n_phases; ++i) {
+        cfg.phases[i] = phases[i];
+        cfg.n_zetas[i] = n_zetas[i];
+        cfg.m_thetas[i] = m_thetas[i];
+        cfg.omegas[i] = omegas[i];
+    }
+    cfg.n_vpars = static_cast<int>(vpars.size());
+    for (size_t i = 0; i < vpars.size(); ++i) {
+        cfg.vpars[i] = vpars[i];
+    }
+    cfg.s_min = s_min;
+    cfg.s_max = effective_s_max;
+    cfg.max_hits = max_hits;
+    cfg.phases_stop = phases_stop;
+    cfg.vpars_stop = vpars_stop;
+    cuda_throw(cudaMemcpyToSymbol(poincare_cfg_d, &cfg, sizeof(PoincareConfig)),
+        "cudaMemcpyToSymbol(poincare_cfg_d)");
 }
 
 // Requires a C-contiguous buffer of at least `count` elements.
@@ -2441,10 +2944,15 @@ static void upload_grid_ranges(const double grid_ranges[12])
 
 // The one host launcher behind every tracing entry point. The caller has
 // checked the table with launch_needed and validated the particle buffers.
-template<typename T, RHS id, bool coll, typename... Args>
-static vector<T> gpu_tracing(DeviceInterpolantTable<T> const& table,
+// track_hits instantiates the kernel's Poincare path and allocates the
+// fixed-capacity per-particle hit buffer; it is compiled out otherwise, so
+// existing kernels keep their registers and shared memory. When track_hits
+// is true, device outputs are copied straight into the caller-provided NumPy
+// buffers to avoid double host allocation.
+template<typename T, RHS id, bool coll, bool track_hits = false, typename... Args>
+static vector<T> gpu_trace_impl(DeviceInterpolantTable<T> const& table,
     py::array_t<T> loc_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in,
-    int nparticles, Args... args){
+    int nparticles, int max_hits, T* rows_dst, double* hits_dst, int* hit_counts_dst, Args... args){
 
     //  read data in from python
     T* loc_init_arr = create_array(loc_init);
@@ -2530,6 +3038,21 @@ static vector<T> gpu_tracing(DeviceInterpolantTable<T> const& table,
     constexpr size_t ncols = coll ? 8u : 7u;
     out_d.allocate(ncols * npart_sz, "cudaMalloc(out_d)");
 
+    // The hit buffer is zeroed on the device; it is only allocated for a
+    // non-empty batch and a positive capacity, so cudaMalloc(0) never runs.
+    LaunchDeviceBuffer<double> hits_d;
+    LaunchDeviceBuffer<int> hit_counts_d;
+    if constexpr (track_hits) {
+        if (npart_sz > 0 && max_hits > 0) {
+            const size_t hits_count = checked_mul_size(checked_mul_size(
+                npart_sz, static_cast<size_t>(max_hits)),
+                static_cast<size_t>(POINCARE_HIT_COLS));
+            hits_d.allocate(hits_count, "cudaMalloc(hits_d)");
+            cuda_throw(cudaMemset(hits_d.get(), 0, hits_count * sizeof(double)), "cudaMemset(hits_d)");
+        }
+        hit_counts_d.allocate(npart_sz, "cudaMalloc(hit_counts_d)");
+    }
+
     // launch params
     int nthreads = THREADS_PER_BLOCK;
     int setup_nblks = nparticles / PARTICLES_PER_BLOCK + 1;
@@ -2539,9 +3062,9 @@ static vector<T> gpu_tracing(DeviceInterpolantTable<T> const& table,
 
     // the 1D flux shortcut runs when every flux column the RHS requires is 1D
     constexpr unsigned int req_1d_mask = rhs_required_1d_mask<id>();
-    auto trace_kernel = particle_trace_kernel<T, id, coll, req_1d_mask != 0u, Args...>;
+    auto trace_kernel = particle_trace_kernel<T, id, coll, req_1d_mask != 0u, track_hits, Args...>;
     if ((flux_1d_mask & req_1d_mask) != req_1d_mask) {
-        trace_kernel = particle_trace_kernel<T, id, coll, false, Args...>;
+        trace_kernel = particle_trace_kernel<T, id, coll, false, track_hits, Args...>;
     }
 
     // compute maximum number of blocks for a single wave for persistent
@@ -2580,13 +3103,41 @@ static vector<T> gpu_tracing(DeviceInterpolantTable<T> const& table,
     int n_total_threads = nblks*trace_particles_per_block;
     cuda_throw(cudaMemcpyToSymbol(next_particle_d, &n_total_threads, sizeof(int)), "cudaMemcpyToSymbol(next_particle_d)");
     trace_kernel<<<nblks, trace_threads>>>(out_d.get(), init_pos_d.get(), quadpts_d, derivs_d.get(),
-        mu_d.get(), tmax_d.get(), t_d.get(), dt_d.get(), dtmax_d.get(), v_init_d.get(), args...);
+        mu_d.get(), tmax_d.get(), t_d.get(), dt_d.get(), dtmax_d.get(), v_init_d.get(),
+        hits_d.get(), hit_counts_d.get(), args...);
     cuda_throw(cudaPeekAtLastError(), "particle_trace_kernel launch");
 
-    vector<T> particle_output(ncols * npart_sz);
-    cuda_throw(cudaMemcpy(particle_output.data(), out_d.get(), ncols * npart_sz * sizeof(T), cudaMemcpyDeviceToHost),
-        "cudaMemcpy(out_d)");
-    return particle_output;
+    vector<T> rows_vec;
+    if constexpr (track_hits) {
+        if (npart_sz > 0) {
+            cuda_throw(cudaMemcpy(rows_dst, out_d.get(), ncols * npart_sz * sizeof(T), cudaMemcpyDeviceToHost),
+                "cudaMemcpy(out_d)");
+            if (max_hits > 0) {
+                const size_t hits_count = checked_mul_size(checked_mul_size(
+                    npart_sz, static_cast<size_t>(max_hits)),
+                    static_cast<size_t>(POINCARE_HIT_COLS));
+                cuda_throw(cudaMemcpy(hits_dst, hits_d.get(), hits_count * sizeof(double), cudaMemcpyDeviceToHost),
+                    "cudaMemcpy(hits_d)");
+            }
+            cuda_throw(cudaMemcpy(hit_counts_dst, hit_counts_d.get(), npart_sz * sizeof(int), cudaMemcpyDeviceToHost),
+                "cudaMemcpy(hit_counts_d)");
+        }
+    } else {
+        rows_vec.resize(ncols * npart_sz);
+        if (!rows_vec.empty()) {
+            cuda_throw(cudaMemcpy(rows_vec.data(), out_d.get(), ncols * npart_sz * sizeof(T), cudaMemcpyDeviceToHost),
+                "cudaMemcpy(out_d)");
+        }
+    }
+    return rows_vec;
+}
+
+template<typename T, RHS id, bool coll, typename... Args>
+static vector<T> gpu_tracing(DeviceInterpolantTable<T> const& table,
+    py::array_t<T> loc_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in,
+    int nparticles, Args... args){
+    return gpu_trace_impl<T, id, coll, false>(table, loc_init, m, q, vtotal,
+        vtang, tmax, tol, dt_in, mu_in, nparticles, 0, nullptr, nullptr, nullptr, args...);
 }
 
 // Each legacy entry point below uploads its quad_pts into a DeviceInterpolantTable
@@ -2865,6 +3416,266 @@ vector<double> name(py::array_t<double> quad_pts, py::array_t<double> srange, \
 SAW_COLLISION_ENTRY_POINTS(boozer_saw_collision_gpu_tracing, GC_BoozerVacuumSAW)
 SAW_COLLISION_ENTRY_POINTS(boozer_saw_nok_collision_gpu_tracing, GC_BoozerNoKSAW)
 #undef SAW_COLLISION_ENTRY_POINTS
+
+// ---------------------------------------------------------------------------
+// Poincare crossing entry points.  Every launch returns
+// (endpoints, hits, hit_counts): endpoints keeps the usual 7/8 columns, hits
+// is (nparticles, max_hits, 7) in [t_hit, hit_idx, s, theta, zeta, v_par, mu]
+// order (zeroed on the device), and hit_counts holds the rows written.
+// ---------------------------------------------------------------------------
+static PoincareArrays empty_poincare_arrays(int nparticles, int ncols, int max_hits)
+{
+    py::array_t<double> endpoints({(py::ssize_t)nparticles, (py::ssize_t)ncols});
+    py::array_t<double> hits({(py::ssize_t)nparticles, (py::ssize_t)max_hits,
+                              (py::ssize_t)POINCARE_HIT_COLS});
+    py::array_t<int> hit_counts(nparticles);
+    return PoincareArrays(endpoints, hits, hit_counts);
+}
+
+// Shared tail of the six Poincare entry points: validate everything the
+// empty batch must still reject, then launch the track_hits instantiation
+// copying straight into the returned NumPy arrays.
+template<RHS id, bool coll, typename... Args>
+static PoincareArrays poincare_gpu_tracing(DeviceInterpolantTable<double> const& table,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, int nparticles,
+        const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop, bool launch, Args... args)
+{
+    validate_and_upload_poincare_config(phases, n_zetas, m_thetas, omegas, vpars,
+        max_hits, s_min, s_max, phases_stop, vpars_stop, nparticles);
+    const int ncols = coll ? 8 : 7;
+    if (!launch) {
+        return empty_poincare_arrays(nparticles, ncols, max_hits);
+    }
+    validate_particle_buffers(stz_init, vtang, tmax, dt_in, mu_in, nparticles, "stz_init");
+    py::array_t<double> endpoints({(py::ssize_t)nparticles, (py::ssize_t)ncols});
+    py::array_t<double> hits({(py::ssize_t)nparticles, (py::ssize_t)max_hits,
+                              (py::ssize_t)POINCARE_HIT_COLS});
+    py::array_t<int> hit_counts(nparticles);
+    gpu_trace_impl<double, id, coll, true>(table, stz_init, m, q, vtotal, vtang,
+        tmax, tol, dt_in, mu_in, nparticles, max_hits,
+        endpoints.mutable_data(), hits.mutable_data(), hit_counts.mutable_data(), args...);
+    return PoincareArrays(endpoints, hits, hit_counts);
+}
+
+PoincareArrays boozer_poincare_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table, py::array_t<double> srange,
+        py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0,
+        int nparticles, const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop, bool vacuum)
+{
+    const bool launch = launch_needed(table, srange, trange, zrange,
+        vacuum ? map_rhs_to_n_interpolants<RHS::GC_BoozerVacuum, false>()
+               : map_rhs_to_n_interpolants<RHS::GC_Boozer, false>(), nparticles);
+    if (launch) {
+        upload_psi0(psi0, q, true);
+    }
+    if (vacuum) {
+        return poincare_gpu_tracing<RHS::GC_BoozerVacuum, false>(table, srange, trange,
+            zrange, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles,
+            phases, n_zetas, m_thetas, omegas, vpars, max_hits, s_min, s_max,
+            phases_stop, vpars_stop, launch);
+    }
+    return poincare_gpu_tracing<RHS::GC_Boozer, false>(table, srange, trange, zrange,
+        stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles,
+        phases, n_zetas, m_thetas, omegas, vpars, max_hits, s_min, s_max,
+        phases_stop, vpars_stop, launch);
+}
+
+PoincareArrays boozer_poincare_gpu_tracing(
+        py::array_t<double> quad_pts, py::array_t<double> srange,
+        py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0,
+        int nparticles, const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop, bool vacuum)
+{
+    return boozer_poincare_gpu_tracing_with_table(
+        DeviceInterpolantTable<double>(quad_pts, srange, trange, zrange),
+        srange, trange, zrange, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in,
+        mu_in, psi0, nparticles, phases, n_zetas, m_thetas, omegas, vpars, max_hits,
+        s_min, s_max, phases_stop, vpars_stop, vacuum);
+}
+
+// Collisional equilibrium: mu is always the kernel's to derive, exactly as in
+// boozer_collision_gpu_tracing, and the backgrounds are validated even for an
+// empty batch before it returns the empty result.
+PoincareArrays boozer_collision_poincare_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table, py::array_t<double> srange,
+        py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, double psi0, int nparticles,
+        const vector<ThermalBackground>& backgrounds, const vector<double>& phases,
+        const vector<double>& n_zetas, const vector<double>& m_thetas,
+        const vector<double>& omegas, const vector<double>& vpars, int max_hits,
+        double s_min, double s_max, bool phases_stop, bool vpars_stop,
+        bool vacuum, unsigned long long rng_seed)
+{
+    const bool launch = launch_needed(table, srange, trange, zrange,
+        vacuum ? map_rhs_to_n_interpolants<RHS::GC_BoozerVacuum, true>()
+               : map_rhs_to_n_interpolants<RHS::GC_Boozer, true>(), nparticles);
+    py::array_t<double> mu_in = kernel_derived_mu(nparticles);
+    CollisionBackgroundsGuard bg_guard(backgrounds, rng_seed);
+    if (launch) {
+        upload_psi0(psi0, q, true);
+    }
+    if (vacuum) {
+        return poincare_gpu_tracing<RHS::GC_BoozerVacuum, true>(table, srange, trange,
+            zrange, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles,
+            phases, n_zetas, m_thetas, omegas, vpars, max_hits, s_min, s_max,
+            phases_stop, vpars_stop, launch);
+    }
+    return poincare_gpu_tracing<RHS::GC_Boozer, true>(table, srange, trange, zrange,
+        stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles,
+        phases, n_zetas, m_thetas, omegas, vpars, max_hits, s_min, s_max,
+        phases_stop, vpars_stop, launch);
+}
+
+PoincareArrays boozer_collision_poincare_gpu_tracing(
+        py::array_t<double> quad_pts, py::array_t<double> srange,
+        py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, double psi0, int nparticles,
+        const vector<ThermalBackground>& backgrounds, const vector<double>& phases,
+        const vector<double>& n_zetas, const vector<double>& m_thetas,
+        const vector<double>& omegas, const vector<double>& vpars, int max_hits,
+        double s_min, double s_max, bool phases_stop, bool vpars_stop,
+        bool vacuum, unsigned long long rng_seed)
+{
+    return boozer_collision_poincare_gpu_tracing_with_table(
+        DeviceInterpolantTable<double>(quad_pts, srange, trange, zrange),
+        srange, trange, zrange, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in,
+        psi0, nparticles, backgrounds, phases, n_zetas, m_thetas, omegas, vpars,
+        max_hits, s_min, s_max, phases_stop, vpars_stop, vacuum, rng_seed);
+}
+
+// SAW Poincare launches mirror saw_gpu_tracing: validate the wave buffers
+// (even for an empty batch), upload them only when launching, and hand the
+// optional backgrounds to the kick.
+template<RHS id, bool coll>
+static PoincareArrays saw_poincare_gpu_tracing(DeviceInterpolantTable<double> const& table,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m,
+        py::array_t<int> saw_n, py::array_t<double> saw_phihats, int saw_nharmonics,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0,
+        int nparticles, const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop,
+        const vector<ThermalBackground>* backgrounds, unsigned long long rng_seed)
+{
+    const bool launch = launch_needed(table, srange, trange, zrange,
+        map_rhs_to_n_interpolants<id, coll>(), nparticles);
+    double saw_srange_ext[4] = {0.0, 0.0, 0.0, 0.0};
+    const int saw_ns = validate_saw_buffers(saw_srange, saw_m, saw_n, saw_phihats,
+        saw_nharmonics, saw_srange_ext);
+    const size_t nh = static_cast<size_t>(saw_nharmonics);
+    LaunchDeviceBuffer<int> saw_m_d, saw_n_d;
+    LaunchDeviceBuffer<double> saw_phihats_d;
+    if (launch) {
+        saw_m_d.upload(create_array(saw_m), nh, "uploading saw_m_d");
+        saw_n_d.upload(create_array(saw_n), nh, "uploading saw_n_d");
+        saw_phihats_d.upload(create_array(saw_phihats), nh * static_cast<size_t>(saw_ns),
+            "uploading saw_phihats_d");
+        saw_srange_ext[3] = (saw_ns >= 2)
+            ? (saw_srange_ext[1] - saw_srange_ext[0]) / (saw_srange_ext[2] - 1) : 0.0;
+        cuda_throw(cudaMemcpyToSymbol(saw_srange_d, saw_srange_ext, 4*sizeof(double)),
+            "cudaMemcpyToSymbol(saw_srange_d)");
+        upload_psi0(psi0, q, coll);
+    }
+    if constexpr (coll) {
+        if (backgrounds == nullptr) {
+            throw std::invalid_argument("collisional SAW tracing requires collision backgrounds");
+        }
+        CollisionBackgroundsGuard bg_guard(*backgrounds, rng_seed);
+        return poincare_gpu_tracing<id, true>(table, srange, trange, zrange, stz_init,
+            m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles, phases, n_zetas,
+            m_thetas, omegas, vpars, max_hits, s_min, s_max, phases_stop, vpars_stop,
+            launch, saw_omega, saw_m_d.get(), saw_n_d.get(), saw_phihats_d.get(),
+            saw_nharmonics);
+    } else {
+        return poincare_gpu_tracing<id, false>(table, srange, trange, zrange, stz_init,
+            m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles, phases, n_zetas,
+            m_thetas, omegas, vpars, max_hits, s_min, s_max, phases_stop, vpars_stop,
+            launch, saw_omega, saw_m_d.get(), saw_n_d.get(), saw_phihats_d.get(),
+            saw_nharmonics);
+    }
+}
+
+#define SAW_POINCARE_PREFIX_ARGS \
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange, \
+        double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, \
+        py::array_t<int> saw_n, py::array_t<double> saw_phihats, int saw_nharmonics, \
+        py::array_t<double> stz_init, double m, double q, double vtotal, \
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol, \
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles
+#define POINCARE_TAIL_ARGS \
+        const vector<double>& phases, const vector<double>& n_zetas, \
+        const vector<double>& m_thetas, const vector<double>& omegas, \
+        const vector<double>& vpars, int max_hits, double s_min, double s_max, \
+        bool phases_stop, bool vpars_stop
+
+#define SAW_POINCARE_ENTRY_POINTS(name, rhs) \
+PoincareArrays name##_with_table(DeviceInterpolantTable<double> const& table, \
+        SAW_POINCARE_PREFIX_ARGS, POINCARE_TAIL_ARGS){ \
+    return saw_poincare_gpu_tracing<RHS::rhs, false>(table, srange, trange, zrange, \
+        saw_omega, saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics, stz_init, \
+        m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, psi0, nparticles, phases, \
+        n_zetas, m_thetas, omegas, vpars, max_hits, s_min, s_max, phases_stop, \
+        vpars_stop, nullptr, 0); \
+} \
+PoincareArrays name(py::array_t<double> quad_pts, SAW_POINCARE_PREFIX_ARGS, \
+        POINCARE_TAIL_ARGS){ \
+    return name##_with_table(DeviceInterpolantTable<double>(quad_pts, srange, trange, zrange), \
+        srange, trange, zrange, saw_omega, saw_srange, saw_m, saw_n, saw_phihats, \
+        saw_nharmonics, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, psi0, \
+        nparticles, phases, n_zetas, m_thetas, omegas, vpars, max_hits, s_min, s_max, \
+        phases_stop, vpars_stop); \
+}
+#define SAW_COLLISION_POINCARE_ENTRY_POINTS(name, rhs) \
+PoincareArrays name##_with_table(DeviceInterpolantTable<double> const& table, \
+        SAW_POINCARE_PREFIX_ARGS, const vector<ThermalBackground>& backgrounds, \
+        POINCARE_TAIL_ARGS, unsigned long long rng_seed){ \
+    return saw_poincare_gpu_tracing<RHS::rhs, true>(table, srange, trange, zrange, \
+        saw_omega, saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics, stz_init, \
+        m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, psi0, nparticles, phases, \
+        n_zetas, m_thetas, omegas, vpars, max_hits, s_min, s_max, phases_stop, \
+        vpars_stop, &backgrounds, rng_seed); \
+} \
+PoincareArrays name(py::array_t<double> quad_pts, SAW_POINCARE_PREFIX_ARGS, \
+        const vector<ThermalBackground>& backgrounds, POINCARE_TAIL_ARGS, \
+        unsigned long long rng_seed){ \
+    return name##_with_table(DeviceInterpolantTable<double>(quad_pts, srange, trange, zrange), \
+        srange, trange, zrange, saw_omega, saw_srange, saw_m, saw_n, saw_phihats, \
+        saw_nharmonics, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, psi0, \
+        nparticles, backgrounds, phases, n_zetas, m_thetas, omegas, vpars, max_hits, \
+        s_min, s_max, phases_stop, vpars_stop, rng_seed); \
+}
+SAW_POINCARE_ENTRY_POINTS(boozer_saw_poincare_gpu_tracing, GC_BoozerVacuumSAW)
+SAW_POINCARE_ENTRY_POINTS(boozer_saw_nok_poincare_gpu_tracing, GC_BoozerNoKSAW)
+SAW_COLLISION_POINCARE_ENTRY_POINTS(boozer_saw_collision_poincare_gpu_tracing, GC_BoozerVacuumSAW)
+SAW_COLLISION_POINCARE_ENTRY_POINTS(boozer_saw_nok_collision_poincare_gpu_tracing, GC_BoozerNoKSAW)
+#undef SAW_POINCARE_ENTRY_POINTS
+#undef SAW_COLLISION_POINCARE_ENTRY_POINTS
+#undef POINCARE_TAIL_ARGS
+#undef SAW_POINCARE_PREFIX_ARGS
 
 /*
  * This function accounts for exploiting stellarator symmetry

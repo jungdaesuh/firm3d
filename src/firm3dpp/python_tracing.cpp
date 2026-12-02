@@ -69,6 +69,69 @@ static void bind_saw_collision(py::module_ &m, const char* name, Fn fn){
         py::arg("rng_seed") = (unsigned long long)0);
 }
 
+// Poincare entry points return (endpoints, hits, hit_counts).  The crossing
+// planes and their stopping switches are the same ten trailing arguments for
+// every kernel, so they are listed once per launch shape here rather than in
+// six hand-written registrations.
+template <bool coll, typename Fn>
+static void bind_poincare_equilibrium(py::module_ &m, const char* name, Fn fn){
+    if constexpr (coll) {
+        m.def(name, fn,
+            py::arg("quad_pts").noconvert(), py::arg("srange"), py::arg("trange"),
+            py::arg("zrange"), py::arg("stz_init").noconvert(), py::arg("m"), py::arg("q"),
+            py::arg("vtotal"), py::arg("vtang").noconvert(), py::arg("tmax"), py::arg("tol"),
+            py::arg("dt_in").noconvert(), py::arg("psi0"), py::arg("nparticles"),
+            py::arg("backgrounds"), py::arg("phases"), py::arg("n_zetas"),
+            py::arg("m_thetas"), py::arg("omegas"), py::arg("vpars"),
+            py::arg("max_hits"), py::arg("s_min") = 0.0, py::arg("s_max") = 1.0,
+            py::arg("phases_stop") = false, py::arg("vpars_stop") = false,
+            py::arg("vacuum") = false, py::arg("rng_seed") = (unsigned long long)0);
+    } else {
+        m.def(name, fn,
+            py::arg("quad_pts").noconvert(), py::arg("srange"), py::arg("trange"),
+            py::arg("zrange"), py::arg("stz_init").noconvert(), py::arg("m"), py::arg("q"),
+            py::arg("vtotal"), py::arg("vtang").noconvert(), py::arg("tmax"), py::arg("tol"),
+            py::arg("dt_in").noconvert(), py::arg("mu_in").noconvert(), py::arg("psi0"),
+            py::arg("nparticles"), py::arg("phases"), py::arg("n_zetas"),
+            py::arg("m_thetas"), py::arg("omegas"), py::arg("vpars"),
+            py::arg("max_hits"), py::arg("s_min") = 0.0, py::arg("s_max") = 1.0,
+            py::arg("phases_stop") = false, py::arg("vpars_stop") = false,
+            py::arg("vacuum") = false);
+    }
+}
+
+template <bool coll, typename Fn>
+static void bind_poincare_saw(py::module_ &m, const char* name, Fn fn){
+    if constexpr (coll) {
+        m.def(name, fn,
+            py::arg("quad_pts").noconvert(), py::arg("srange"), py::arg("trange"),
+            py::arg("zrange"), py::arg("saw_omega"), py::arg("saw_srange"),
+            py::arg("saw_m"), py::arg("saw_n"), py::arg("saw_phihats").noconvert(),
+            py::arg("saw_nharmonics"), py::arg("stz_init").noconvert(), py::arg("m"),
+            py::arg("q"), py::arg("vtotal"), py::arg("vtang").noconvert(),
+            py::arg("tmax"), py::arg("tol"), py::arg("dt_in").noconvert(),
+            py::arg("mu_in").noconvert(), py::arg("psi0"), py::arg("nparticles"),
+            py::arg("backgrounds"), py::arg("phases"), py::arg("n_zetas"),
+            py::arg("m_thetas"), py::arg("omegas"), py::arg("vpars"),
+            py::arg("max_hits"), py::arg("s_min") = 0.0, py::arg("s_max") = 1.0,
+            py::arg("phases_stop") = false, py::arg("vpars_stop") = false,
+            py::arg("rng_seed") = (unsigned long long)0);
+    } else {
+        m.def(name, fn,
+            py::arg("quad_pts").noconvert(), py::arg("srange"), py::arg("trange"),
+            py::arg("zrange"), py::arg("saw_omega"), py::arg("saw_srange"),
+            py::arg("saw_m"), py::arg("saw_n"), py::arg("saw_phihats").noconvert(),
+            py::arg("saw_nharmonics"), py::arg("stz_init").noconvert(), py::arg("m"),
+            py::arg("q"), py::arg("vtotal"), py::arg("vtang").noconvert(),
+            py::arg("tmax"), py::arg("tol"), py::arg("dt_in").noconvert(),
+            py::arg("mu_in").noconvert(), py::arg("psi0"), py::arg("nparticles"),
+            py::arg("phases"), py::arg("n_zetas"), py::arg("m_thetas"),
+            py::arg("omegas"), py::arg("vpars"), py::arg("max_hits"),
+            py::arg("s_min") = 0.0, py::arg("s_max") = 1.0,
+            py::arg("phases_stop") = false, py::arg("vpars_stop") = false);
+    }
+}
+
 template <typename T>
 static void bind_table_tracing(py::module_ &m){
     m.def("cartesian_gpu_tracing", &cartesian_gpu_tracing_with_table<T>,
@@ -92,6 +155,18 @@ static void bind_table_tracing(py::module_ &m){
             &boozer_saw_collision_gpu_tracing_with_table);
         bind_saw_collision(m, "boozer_saw_nok_collision_gpu_tracing",
             &boozer_saw_nok_collision_gpu_tracing_with_table);
+        bind_poincare_equilibrium<false>(m, "boozer_poincare_gpu_tracing",
+            &boozer_poincare_gpu_tracing_with_table);
+        bind_poincare_equilibrium<true>(m, "boozer_collision_poincare_gpu_tracing",
+            &boozer_collision_poincare_gpu_tracing_with_table);
+        bind_poincare_saw<false>(m, "boozer_saw_poincare_gpu_tracing",
+            &boozer_saw_poincare_gpu_tracing_with_table);
+        bind_poincare_saw<false>(m, "boozer_saw_nok_poincare_gpu_tracing",
+            &boozer_saw_nok_poincare_gpu_tracing_with_table);
+        bind_poincare_saw<true>(m, "boozer_saw_collision_poincare_gpu_tracing",
+            &boozer_saw_collision_poincare_gpu_tracing_with_table);
+        bind_poincare_saw<true>(m, "boozer_saw_nok_collision_poincare_gpu_tracing",
+            &boozer_saw_nok_collision_poincare_gpu_tracing_with_table);
     }
     using SawFn = decltype(&boozer_saw_gpu_tracing_with_table<T>);
     const std::pair<const char*, SawFn> saw_entry_points[] = {
@@ -193,7 +268,14 @@ void init_tracing(py::module_ &m){
         py::arg("reltol")=1e-9,
         py::arg("ode_solver")="dormand_prince",
         py::arg("DP_hmin")=0.0,
-        py::arg("rng_seed")=uint64_t(0)
+        py::arg("rng_seed")=uint64_t(0),
+        py::arg("phases")=vector<double>{},
+        py::arg("n_zetas")=vector<double>{},
+        py::arg("m_thetas")=vector<double>{},
+        py::arg("omegas")=vector<double>{},
+        py::arg("vpars")=vector<double>{},
+        py::arg("phases_stop")=false,
+        py::arg("vpars_stop")=false
     );
 
     m.def("particle_guiding_center_boozer_perturbed_collision_tracing",
@@ -214,7 +296,14 @@ void init_tracing(py::module_ &m){
         py::arg("reltol")=1e-9,
         py::arg("ode_solver")="dormand_prince",
         py::arg("DP_hmin")=0.0,
-        py::arg("rng_seed")=uint64_t(0)
+        py::arg("rng_seed")=uint64_t(0),
+        py::arg("phases")=vector<double>{},
+        py::arg("n_zetas")=vector<double>{},
+        py::arg("m_thetas")=vector<double>{},
+        py::arg("omegas")=vector<double>{},
+        py::arg("vpars")=vector<double>{},
+        py::arg("phases_stop")=false,
+        py::arg("vpars_stop")=false
     );
 
     m.def("particle_guiding_center_boozer_tracing", &particle_guiding_center_boozer_tracing,
@@ -487,6 +576,19 @@ void init_tracing(py::module_ &m){
         &boozer_saw_collision_gpu_tracing);
     bind_saw_collision(m, "boozer_saw_nok_collision_gpu_tracing",
         &boozer_saw_nok_collision_gpu_tracing);
+
+    bind_poincare_equilibrium<false>(m, "boozer_poincare_gpu_tracing",
+        &boozer_poincare_gpu_tracing);
+    bind_poincare_equilibrium<true>(m, "boozer_collision_poincare_gpu_tracing",
+        &boozer_collision_poincare_gpu_tracing);
+    bind_poincare_saw<false>(m, "boozer_saw_poincare_gpu_tracing",
+        &boozer_saw_poincare_gpu_tracing);
+    bind_poincare_saw<false>(m, "boozer_saw_nok_poincare_gpu_tracing",
+        &boozer_saw_nok_poincare_gpu_tracing);
+    bind_poincare_saw<true>(m, "boozer_saw_collision_poincare_gpu_tracing",
+        &boozer_saw_collision_poincare_gpu_tracing);
+    bind_poincare_saw<true>(m, "boozer_saw_nok_collision_poincare_gpu_tracing",
+        &boozer_saw_nok_collision_poincare_gpu_tracing);
 
     bind_device_table<double>(m, "DeviceInterpolantTable",
         "A persistent device copy of a CATAPULT interpolant table, in double precision.");

@@ -249,6 +249,44 @@ def _validate_coulomb_log(cpp_backgrounds, mass, charge):
         )
 
 
+def _normalize_crossing_planes(
+    phases, n_zetas, m_thetas, omegas, vpars, *, axis=0, check_axis=True
+):
+    """
+    Normalize and validate the optional crossing-plane arguments to float lists.
+
+    ``None`` means no planes of that kind.  The four phase-plane arrays must
+    have matching lengths, and every value must be finite.  When ``check_axis``
+    is true (the CPU ``solve_sde`` path), non-zero ``m_thetas`` requires
+    ``axis=0`` so ``atan2`` wrapping does not trigger false crossings at
+    ``theta = +-pi``.
+    """
+    phases = [] if phases is None else [float(v) for v in phases]
+    n_zetas = [] if n_zetas is None else [float(v) for v in n_zetas]
+    m_thetas = [] if m_thetas is None else [float(v) for v in m_thetas]
+    omegas = [] if omegas is None else [float(v) for v in omegas]
+    vpars = [] if vpars is None else [float(v) for v in vpars]
+    if not (len(phases) == len(n_zetas) == len(m_thetas) == len(omegas)):
+        raise ValueError(
+            "phases, n_zetas, m_thetas and omegas must have matching lengths."
+        )
+    for name, vals in (
+        ("phases", phases),
+        ("n_zetas", n_zetas),
+        ("m_thetas", m_thetas),
+        ("omegas", omegas),
+        ("vpars", vpars),
+    ):
+        if vals and not np.all(np.isfinite(vals)):
+            raise ValueError(f"{name} must contain only finite values.")
+    if check_axis and int(axis) != 0 and any(mt != 0.0 for mt in m_thetas):
+        raise ValueError(
+            "non-zero m_thetas requires axis=0 on CPU collisional tracing "
+            "to avoid atan2 branch-cut crossings at theta = +-pi."
+        )
+    return phases, n_zetas, m_thetas, omegas, vpars
+
+
 def trace_particles_boozer_with_collisions(
     field: BoozerMagneticField,
     stz_inits: RealArray,
@@ -268,6 +306,13 @@ def trace_particles_boozer_with_collisions(
     DP_hmin=0.0,
     rng_seed=0,
     mode=None,
+    phases=None,
+    n_zetas=None,
+    m_thetas=None,
+    omegas=None,
+    vpars=None,
+    phases_stop=False,
+    vpars_stop=False,
 ):
     r"""
     Trace guiding-center particles including Monte Carlo Coulomb collisions
@@ -325,6 +370,12 @@ def trace_particles_boozer_with_collisions(
             or ``"gc_nok"``.  Defaults to ``"gc_" + field.field_type``;
             passing a value inconsistent with the field warns and proceeds
             with the value given.
+        phases, n_zetas, m_thetas, omegas: Phase planes
+            ``n_zeta*zeta + m_theta*theta - omega*t = phase (mod 2*pi)`` to
+            record in ``res_hits``.  The lists must have equal lengths.
+        vpars: ``v_parallel`` planes to record in ``res_hits``.
+        phases_stop, vpars_stop: Stop the trace at the first crossing of a
+            phase plane or a ``v_parallel`` plane, respectively.
 
     Returns:
         Tuple ``(res_tys, res_hits)`` where each element of ``res_tys`` is a
@@ -339,10 +390,19 @@ def trace_particles_boozer_with_collisions(
     if is_catapult_boozer or is_gpu():
 
         def _validate_collision():
+            p, nz, mt, om, vp = _normalize_crossing_planes(
+                phases, n_zetas, m_thetas, omegas, vpars, check_axis=False
+            )
             require_cuda_available()
             _validate_gpu_stopping_criteria(stopping_criteria)
             _validate_gpu_ode_solver(ode_solver, allowed=("boost", "dormand_prince"))
             _validate_gpu_axis(axis)
+            if p or nz or mt or om or vp:
+                raise NotImplementedError(
+                    "GPU collisional tracing does not support crossing planes "
+                    "(phases, n_zetas, m_thetas, omegas or vpars) yet; use the "
+                    "CPU backend for reference crossings."
+                )
             if DP_hmin != 0.0:
                 raise NotImplementedError(
                     "GPU collisional tracing does not support non-zero DP_hmin; "
@@ -500,6 +560,13 @@ def trace_particles_boozer_with_collisions(
             label="GPU collision tracing",
         )
 
+    phases, n_zetas, m_thetas, omegas, vpars = _mpi_checked(
+        comm,
+        lambda: _normalize_crossing_planes(
+            phases, n_zetas, m_thetas, omegas, vpars, axis=axis, check_axis=True
+        ),
+        label="CPU collision crossing-plane validation",
+    )
     if stopping_criteria is None:
         stopping_criteria = []
     if abstol is None:
@@ -569,6 +636,13 @@ def trace_particles_boozer_with_collisions(
                 ode_solver=str(ode_solver),
                 DP_hmin=float(DP_hmin),
                 rng_seed=seed_i,
+                phases=phases,
+                n_zetas=n_zetas,
+                m_thetas=m_thetas,
+                omegas=omegas,
+                vpars=vpars,
+                phases_stop=bool(phases_stop),
+                vpars_stop=bool(vpars_stop),
             )
         except Exception as exc:
             # Recorded rather than raised, so that every rank reaches the
@@ -615,6 +689,13 @@ def trace_particles_boozer_perturbed_with_collisions(
     DP_hmin=0.0,
     rng_seed=0,
     mode=None,
+    phases=None,
+    n_zetas=None,
+    m_thetas=None,
+    omegas=None,
+    vpars=None,
+    phases_stop=False,
+    vpars_stop=False,
 ):
     r"""
     Trace guiding-center particles through a shear Alfven wave including
@@ -656,10 +737,19 @@ def trace_particles_boozer_perturbed_with_collisions(
     if is_catapult_perturbed or is_gpu():
 
         def _validate_perturbed_collision():
+            p, nz, mt, om, vp = _normalize_crossing_planes(
+                phases, n_zetas, m_thetas, omegas, vpars, check_axis=False
+            )
             require_cuda_available()
             _validate_gpu_stopping_criteria(stopping_criteria)
             _validate_gpu_ode_solver(ode_solver, allowed=("boost", "dormand_prince"))
             _validate_gpu_axis(axis)
+            if p or nz or mt or om or vp:
+                raise NotImplementedError(
+                    "GPU collisional tracing does not support crossing planes "
+                    "(phases, n_zetas, m_thetas, omegas or vpars) yet; use the "
+                    "CPU backend for reference crossings."
+                )
             if DP_hmin != 0.0:
                 raise NotImplementedError(
                     "GPU collisional tracing does not support non-zero DP_hmin; "
@@ -796,6 +886,13 @@ def trace_particles_boozer_perturbed_with_collisions(
             label="GPU perturbed collision tracing",
         )
 
+    phases, n_zetas, m_thetas, omegas, vpars = _mpi_checked(
+        comm,
+        lambda: _normalize_crossing_planes(
+            phases, n_zetas, m_thetas, omegas, vpars, axis=axis, check_axis=True
+        ),
+        label="CPU collision crossing-plane validation",
+    )
     if stopping_criteria is None:
         stopping_criteria = []
     if abstol is None:
@@ -865,6 +962,13 @@ def trace_particles_boozer_perturbed_with_collisions(
                     ode_solver=str(ode_solver),
                     DP_hmin=float(DP_hmin),
                     rng_seed=int(rng_seed) + i,
+                    phases=phases,
+                    n_zetas=n_zetas,
+                    m_thetas=m_thetas,
+                    omegas=omegas,
+                    vpars=vpars,
+                    phases_stop=bool(phases_stop),
+                    vpars_stop=bool(vpars_stop),
                 )
             )
         except Exception as exc:
