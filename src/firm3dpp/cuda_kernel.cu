@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 #include <iostream>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <string>
 #include "tracing.h"
@@ -160,6 +161,12 @@ __constant__ double saw_srange_d[4]; // used for SAW RHS only
 
 __constant__ bool rescale_abstol_var_d = true;
 __constant__ bool is_test_d = false;
+// Bitmask of interpolant columns verified on host to be constant across all
+// angular cells and angular knots (j, k, jj, kk) for every radial cell i.
+// When all 1D flux columns of an RHS have their bits set, interpolate_rhs
+// evaluates those columns with exact 1D cubic Lagrange interpolation (4 loads
+// at j=0, k=0) via partition of unity (sum wy = sum wz = 1).
+__constant__ unsigned int flux_1d_mask_d = 0u;
 
 // the thermal backgrounds the collision kick reads, and the base RNG seed.
 // coll_n_backgrounds_d is 0 unless a collisional launch uploaded profiles,
@@ -379,6 +386,197 @@ __device__ void interpolate(T* __restrict__ out, const T* __restrict__ data, con
                 shape_jk1, shape_jk2, shape_fun_vals);
         }
     }
+}
+
+// Flux-function columns an RHS needs to be 1D before its 1D kernel is
+// launched: G (col 4) and iota (col 5 in vacuum, col 8 otherwise). The
+// optional flux columns 5..7 and 9 are dispatched per column via flux_1d_mask_d.
+template <RHS id>
+__host__ __device__ constexpr unsigned int rhs_required_1d_mask(){
+    if constexpr (id == RHS::GC_BoozerVacuum) {
+        return (1u << 4) | (1u << 5);
+    } else if constexpr (id == RHS::GC_Boozer || id == RHS::GC_BoozerVacuumSAW
+                         || id == RHS::GC_BoozerNoKSAW) {
+        return (1u << 4) | (1u << 8);
+    } else {
+        return 0u;
+    }
+}
+
+// interpolate() with the flux-function columns of the Boozer RHS read from
+// the 1D radial profile at (j, k) = (0, 0) when use_1d_flux is set.
+template <typename T, RHS id, bool coll, bool use_1d_flux = false>
+__device__ void interpolate_rhs(T* __restrict__ out, const T* __restrict__ data, const int* __restrict__ cell_index_start,
+    const T* __restrict__ shape_fun_vals, const bool* __restrict__ is_valid){
+
+    constexpr int n = map_rhs_to_n_interpolants<id, coll>();
+    constexpr unsigned int req_mask = rhs_required_1d_mask<id>();
+
+    if constexpr (!use_1d_flux || req_mask == 0u) {
+        interpolate<T, n>(out, data, cell_index_start, shape_fun_vals, is_valid);
+        return;
+    } else {
+
+    const int wlane = warp_lane();
+
+    // Per-particle fallback: an active particle that extrapolates outside
+    // [0, 3]^3 (L1(w) > 1.7) or carries non-finite weights uses the exact 3D
+    // interpolation for every flux column, preserving 0*inf/NaN semantics
+    // and bounding 1D condition numbers <= 20. Invalid slots remain in box so
+    // they never trigger a fallback. One ballot broadcasts all 8 per-particle
+    // decisions without coupling any particle's arithmetic to its warp-mates.
+    bool p_in_box = true;
+    if (wlane < PARTICLES_PER_BLOCK && is_valid[wlane]) {
+        T l1[3];
+        for (int d = 0; d < 3; ++d) {
+            l1[d] = fabs(shape_fun_vals[(4*d + 0) * PARTICLES_PER_BLOCK + wlane])
+                  + fabs(shape_fun_vals[(4*d + 1) * PARTICLES_PER_BLOCK + wlane])
+                  + fabs(shape_fun_vals[(4*d + 2) * PARTICLES_PER_BLOCK + wlane])
+                  + fabs(shape_fun_vals[(4*d + 3) * PARTICLES_PER_BLOCK + wlane]);
+        }
+        p_in_box = (l1[0] <= static_cast<T>(1.7))
+                && (l1[1] <= static_cast<T>(1.7))
+                && (l1[2] <= static_cast<T>(1.7));
+    }
+    const unsigned int in_box_bits = __ballot_sync(FULL_MASK, p_in_box) & 0xFFu;
+
+    const int lane = wlane & 7;
+    const unsigned int mask_1d = flux_1d_mask_d;
+
+    // 1. Evaluate true 3D columns. Optional 1D flux columns are evaluated here
+    // only for particles that need the fallback, so each particle's bits are
+    // independent of its warp-mates. Every guard below is warp-uniform; only
+    // the p_valid argument passed to interpolate_col_3d_body varies per particle.
+    for (int p = wlane >> 3; p < PARTICLES_PER_BLOCK; p += 4) {
+        const bool p_valid = is_valid[p];
+        const bool p_fallback = p_valid && (((in_box_bits >> p) & 1u) == 0u);
+
+        T wx = static_cast<T>(0), wy0 = static_cast<T>(0), wy1 = static_cast<T>(0);
+        T wz0 = static_cast<T>(0), wz1 = static_cast<T>(0), wz2 = static_cast<T>(0), wz3 = static_cast<T>(0);
+        const T* __restrict__ lane_ptr = data;
+        T shape_jk1 = static_cast<T>(0), shape_jk2 = static_cast<T>(0);
+
+        if constexpr (sizeof(T) == 4) {
+            if (p_valid) {
+                const int ipos = lane >> 1;
+                const int jpair = lane & 1;
+                const int i = cell_index_start[3*p];
+                const int j = cell_index_start[3*p + 1];
+                const int k = cell_index_start[3*p + 2];
+                wx  = shape_fun_vals[ipos*PARTICLES_PER_BLOCK + p];
+                wy0 = shape_fun_vals[(4 + 2*jpair)*PARTICLES_PER_BLOCK + p];
+                wy1 = shape_fun_vals[(5 + 2*jpair)*PARTICLES_PER_BLOCK + p];
+                wz0 = shape_fun_vals[8*PARTICLES_PER_BLOCK + p];
+                wz1 = shape_fun_vals[9*PARTICLES_PER_BLOCK + p];
+                wz2 = shape_fun_vals[10*PARTICLES_PER_BLOCK + p];
+                wz3 = shape_fun_vals[11*PARTICLES_PER_BLOCK + p];
+                const int cell_base = 64*n*(i*n_x2_d * n_x3_d + j*n_x3_d + k);
+                lane_ptr = data + cell_base + 8*lane;
+            }
+        } else {
+            const int jj = lane >> 2;
+            const int kk = lane & 3;
+            if (p_valid) {
+                const int i = cell_index_start[3*p];
+                const int j = cell_index_start[3*p + 1];
+                const int k = cell_index_start[3*p + 2];
+                const int cell_base = 64*n*(i*n_x2_d * n_x3_d + j*n_x3_d + k);
+                lane_ptr = data + cell_base + 4*jj + kk;
+                const T wz = shape_fun_vals[(8 + kk)*PARTICLES_PER_BLOCK + p];
+                shape_jk1 = wz * shape_fun_vals[(4 + jj)*PARTICLES_PER_BLOCK + p];
+                shape_jk2 = wz * shape_fun_vals[(4 + jj + 2)*PARTICLES_PER_BLOCK + p];
+            }
+        }
+
+        auto col_3d = [&](int zz, bool valid) {
+            interpolate_col_3d_body<T, n>(
+                zz, lane, p, valid, out, lane_ptr,
+                wx, wy0, wy1, wz0, wz1, wz2, wz3,
+                shape_jk1, shape_jk2, shape_fun_vals);
+        };
+        // An optional flux column is 3D for everyone when its mask bit is 0,
+        // and for the fallback particles only otherwise.
+        auto optional_col = [&](int zz) {
+            const bool col_1d = (mask_1d & (1u << zz)) != 0u;
+            if (!col_1d || in_box_bits != 0xFFu) {
+                col_3d(zz, col_1d ? p_fallback : p_valid);
+            }
+        };
+
+        // All Boozer RHS variants share 3D cols 0..3 (modB, dmodBds, dmodBdtheta, dmodBdzeta).
+        for (int zz = 0; zz < 4; ++zz) {
+            col_3d(zz, p_valid);
+        }
+        // Optional flux cols: 5..7 (dGds, I, dIds) and 9 (diotads); VacuumSAW
+        // does not read 5..7.
+        if constexpr (id == RHS::GC_Boozer || id == RHS::GC_BoozerNoKSAW) {
+            for (int zz = 5; zz < 8; ++zz) {
+                optional_col(zz);
+            }
+        }
+        if constexpr (id == RHS::GC_BoozerVacuumSAW || id == RHS::GC_BoozerNoKSAW) {
+            optional_col(9);
+        }
+        // Required flux cols G and iota use 3D only for fallback particles;
+        // in-box particles take the 1D path in Section 2.
+        if (in_box_bits != 0xFFu) {
+            col_3d(4, p_fallback);
+            col_3d(id == RHS::GC_BoozerVacuum ? 5 : 8, p_fallback);
+        }
+        // Finite-beta Boozer also has 3D cols 9..11 (K, dKdtheta, dKdzeta).
+        if constexpr (id == RHS::GC_Boozer) {
+            for (int zz = 9; zz < 12; ++zz) {
+                col_3d(zz, p_valid);
+            }
+        }
+    }
+
+    // 2. Evaluate the verified well-conditioned 1D flux columns across all
+    // 8 particles x 4 column slots in parallel (zero shuffles, L1-resident).
+    // Only in-box particles participate: out-of-box particles already hold
+    // their exact 3D values from Section 1 and must not be overwritten.
+    const int p1d = wlane & 7;
+    const int slot = wlane >> 3;
+    if (is_valid[p1d] && (((in_box_bits >> p1d) & 1u) != 0u)) {
+        const int i = cell_index_start[3 * p1d];
+        const T wx0 = shape_fun_vals[0 * PARTICLES_PER_BLOCK + p1d];
+        const T wx1 = shape_fun_vals[1 * PARTICLES_PER_BLOCK + p1d];
+        const T wx2 = shape_fun_vals[2 * PARTICLES_PER_BLOCK + p1d];
+        const T wx3 = shape_fun_vals[3 * PARTICLES_PER_BLOCK + p1d];
+        const T* __restrict__ cell_i00 = data + 64 * n * (i * n_x2_d * n_x3_d);
+
+        auto eval_1d = [&](int col) {
+            const T* __restrict__ cptr = cell_i00 + 64 * col;
+            if constexpr (sizeof(T) == 4) {
+                out[PARTICLES_PER_BLOCK * col + p1d] =
+                    (wx0 * __ldg(cptr + 0) + wx2 * __ldg(cptr + 32))
+                  + (wx1 * __ldg(cptr + 16) + wx3 * __ldg(cptr + 48));
+            } else {
+                T acc = wx0 * __ldg(cptr + 0);
+                acc += wx1 * __ldg(cptr + 16);
+                acc += wx2 * __ldg(cptr + 32);
+                acc += wx3 * __ldg(cptr + 48);
+                out[PARTICLES_PER_BLOCK * col + p1d] = acc;
+            }
+        };
+        auto col_is_1d = [&](int col) { return (mask_1d & (1u << col)) != 0u; };
+
+        if constexpr (id == RHS::GC_BoozerVacuum) {
+            if (slot < 2) eval_1d(4 + slot);
+        } else if constexpr (id == RHS::GC_BoozerVacuumSAW) {
+            if (slot == 0) eval_1d(4);
+            else if (slot == 1) eval_1d(8);
+            else if (slot == 2 && col_is_1d(9)) eval_1d(9);
+        } else {
+            // GC_Boozer and GC_BoozerNoKSAW: slot s owns col 4 + s, slot 0
+            // also iota; NoKSAW's slot 1 also takes diotads.
+            const int col = 4 + slot;
+            if (slot == 0 || col_is_1d(col)) eval_1d(col);
+            if (slot == 0) eval_1d(8);
+            else if (id == RHS::GC_BoozerNoKSAW && slot == 1 && col_is_1d(9)) eval_1d(9);
+        }
+    }
+    } // end if constexpr (use_1d_flux)
 }
 
 
@@ -896,7 +1094,7 @@ __device__ void rhs_GC_BoozerNoKSAW(int deriv_id, T* __restrict__ derivs, const 
 // the results are stored in the appropriate region of derivs
 //
 // this function is templated across rhs options
-template<typename T, RHS id, bool coll, typename... Args>
+template<typename T, RHS id, bool coll, bool use_1d_flux, typename... Args>
 __device__ void calc_derivs(int deriv_id, T* __restrict__ derivs_base, T* __restrict__ block_interpolants, const T* __restrict__ quadpts_arr,
                                 const T* __restrict__ x_temp_base, const bool* __restrict__ symmetry_exploited_base,
                                 const int* __restrict__ cell_index_start, const T* __restrict__ shape_fun_vals,
@@ -906,7 +1104,7 @@ __device__ void calc_derivs(int deriv_id, T* __restrict__ derivs_base, T* __rest
                                 const T* __restrict__ saw_phihats = nullptr, int saw_nharmonics = 0){
 
     const int lane = warp_lane();
-    interpolate<T, map_rhs_to_n_interpolants<id, coll>()>(block_interpolants, quadpts_arr, cell_index_start, shape_fun_vals, is_valid);
+    interpolate_rhs<T, id, coll, use_1d_flux>(block_interpolants, quadpts_arr, cell_index_start, shape_fun_vals, is_valid);
     warp_sync();
 
     if (lane < PARTICLES_PER_BLOCK && is_valid[lane]) {
@@ -1472,7 +1670,7 @@ __device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, const double*
 // code/shared-memory duplication across stages 0..6). A single shared scratch
 // buffer serves interp_pt (first 3*8 entries) during build_state and
 // block_interpolants (n_interp*8 entries) during calc_derivs across warp_sync.
-template<typename T, RHS id, bool coll, typename... Args>
+template<typename T, RHS id, bool coll, bool use_1d_flux, typename... Args>
 __device__ void dp5_one_step(int deriv_id, T* x_temp, T* derivs, T* scratch,
                             const T* __restrict__ quadpts_arr, int* cell_index_start,
                             T* shape_fun_vals, const T* __restrict__ t, const T* __restrict__ dt,
@@ -1480,7 +1678,7 @@ __device__ void dp5_one_step(int deriv_id, T* x_temp, T* derivs, T* scratch,
                             const bool* __restrict__ is_valid, Args... args){
     build_state<T, id, coll>(deriv_id, x_temp, symmetry_exploited, cell_index_start, shape_fun_vals, scratch, state, derivs, t, dt, is_valid);
     warp_sync();
-    calc_derivs<T, id, coll>(deriv_id, derivs, scratch, quadpts_arr, x_temp, symmetry_exploited, cell_index_start,
+    calc_derivs<T, id, coll, use_1d_flux>(deriv_id, derivs, scratch, quadpts_arr, x_temp, symmetry_exploited, cell_index_start,
          shape_fun_vals, mu, is_valid, args...);
     warp_sync();
 }
@@ -1523,7 +1721,7 @@ struct WarpShared {
  * WarpShared slice, synchronizing exclusively via __syncwarp() /
  * __ballot_sync() with zero cross-warp barriers.
  */
-template<typename T, RHS id, bool coll, typename... Args>
+template<typename T, RHS id, bool coll, bool use_1d_flux, typename... Args>
 __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict__ quadpts_arr, T* derivs, T* mu,
                                             double* tmax,T* t, T* dt, T* dtmax, Args... args){
     constexpr int W = TRACE_WARPS_PER_BLOCK;
@@ -1622,14 +1820,14 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
         warp_sync();
 
         if(warp_count(ws.needs_stage0[p_lane]) > 0){
-            dp5_one_step<T, id, coll>(0, ws.x_temp, block_derivs,
+            dp5_one_step<T, id, coll, use_1d_flux>(0, ws.x_temp, block_derivs,
                                     ws.scratch,
                                     quadpts_arr, ws.cell_index_start, ws.shape_fun_vals,
                                     ws.block_t, ws.block_dt, ws.symmetry_exploited, ws.state, ws.block_mu, ws.needs_stage0, args...);
         }
         #pragma unroll 1
         for(int stage = 1; stage <= 6; ++stage){
-            dp5_one_step<T, id, coll>(stage, ws.x_temp, block_derivs,
+            dp5_one_step<T, id, coll, use_1d_flux>(stage, ws.x_temp, block_derivs,
                                     ws.scratch,
                                     quadpts_arr, ws.cell_index_start, ws.shape_fun_vals,
                                     ws.block_t, ws.block_dt, ws.symmetry_exploited, ws.state, ws.block_mu, ws.is_valid, args...);
@@ -1949,6 +2147,57 @@ static bool query_cuda_pointer_attr(const void* ptr, unsigned int attr, void* ou
 // freed and a later cudaMalloc happened to hand out again.
 constexpr unsigned int kCuPointerAttributeBufferId = 7u;
 
+// Only columns 4..9 can be 1D flux functions (G, dGds, I, dIds, iota, diotads)
+// across the Boozer/SAW RHS variants. Bit col is set iff, for every radial cell
+// i, the column's 4 radial nodes are finite and every angular cell (j, k) and
+// angular knot (jj, kk) holds exactly the same 4 values as cell (i, 0, 0).
+// The host table may be unaligned, so values are read with memcpy. Returns 0
+// unless raw_elems covers the cell-major (n_cells, ncols, 64) table.
+template <typename T>
+static unsigned int compute_flux_1d_mask(const void* raw_data, size_t raw_elems,
+    int n_x1, int n_x2, int n_x3, int ncols) noexcept
+{
+    if (raw_data == nullptr || n_x1 <= 0 || n_x2 <= 0 || n_x3 <= 0 || ncols <= 4) {
+        return 0u;
+    }
+    const size_t n_ang = static_cast<size_t>(n_x2) * static_cast<size_t>(n_x3);
+    const size_t cell_stride = 64u * static_cast<size_t>(ncols);
+    if (n_ang > static_cast<size_t>(std::numeric_limits<int>::max()) / static_cast<size_t>(n_x1)
+        || n_ang * n_x1 > static_cast<size_t>(std::numeric_limits<int>::max()) / cell_stride
+        || raw_elems < n_ang * n_x1 * cell_stride) {
+        return 0u;
+    }
+    const unsigned char* bytes = static_cast<const unsigned char*>(raw_data);
+    auto load = [bytes](size_t elem) {
+        T val;
+        std::memcpy(&val, bytes + elem * sizeof(T), sizeof(T));
+        return val;
+    };
+    const double max_safe = 0.25 * static_cast<double>(std::numeric_limits<T>::max());
+    unsigned int mask = 0u;
+    for (int col = 4; col < std::min(ncols, 10); ++col) {
+        bool is_1d = true;
+        for (int i = 0; i < n_x1 && is_1d; ++i) {
+            const size_t cell_i00 = static_cast<size_t>(i) * n_ang * cell_stride + 64u * col;
+            T refs[4];
+            for (int ii = 0; ii < 4; ++ii) {
+                refs[ii] = load(cell_i00 + 16u * ii);
+                const double rv = static_cast<double>(refs[ii]);
+                is_1d = is_1d && std::isfinite(rv) && std::fabs(rv) <= max_safe;
+            }
+            for (size_t jk = 0; jk < n_ang && is_1d; ++jk) {
+                for (size_t q = 0; q < 64u && is_1d; ++q) {
+                    is_1d = load(cell_i00 + jk * cell_stride + q) == refs[q / 16u];
+                }
+            }
+        }
+        if (is_1d) {
+            mask |= (1u << col);
+        }
+    }
+    return mask;
+}
+
 template <typename T>
 DeviceInterpolantTable<T>::DeviceInterpolantTable(py::array_t<T> quad_pts, py::array_t<double> x1_range,
     py::array_t<double> x2_range, py::array_t<double> x3_range)
@@ -2002,6 +2251,7 @@ DeviceInterpolantTable<T>::DeviceInterpolantTable(py::array_t<T> quad_pts, py::a
     }
     s.d_quad_pts = dev_buf.release();
     s.has_buffer_id = true;
+    s.flux_1d_mask = compute_flux_1d_mask<T>(info.ptr, total, s.n_x1, s.n_x2, s.n_x3, s.ncols);
     s_ = s;
 }
 
@@ -2228,6 +2478,9 @@ static vector<T> gpu_tracing(DeviceInterpolantTable<T> const& table,
     cuda_throw(cudaMemcpyToSymbol(n_x3_d, &n_x3, sizeof(int)), "cudaMemcpyToSymbol(n_x3_d)");
     cuda_throw(cudaMemcpyToSymbol(n_x23_d, &n_x23, sizeof(int)), "cudaMemcpyToSymbol(n_x23_d)");
     cuda_throw(cudaMemcpyToSymbol(nparticles_d, &nparticles, sizeof(int)), "cudaMemcpyToSymbol(nparticles_d)");
+    const unsigned int flux_1d_mask = table.flux_1d_mask();
+    cuda_throw(cudaMemcpyToSymbol(flux_1d_mask_d, &flux_1d_mask, sizeof(unsigned int)),
+        "cudaMemcpyToSymbol(flux_1d_mask_d)");
 
     // load initial conditions, on the heap: a batch can be millions of particles
     const size_t npart_sz = static_cast<size_t>(nparticles);
@@ -2260,6 +2513,13 @@ static vector<T> gpu_tracing(DeviceInterpolantTable<T> const& table,
     constexpr int trace_threads = TRACE_WARPS_PER_BLOCK * THREADS_PER_BLOCK;
     constexpr int trace_particles_per_block = TRACE_WARPS_PER_BLOCK * PARTICLES_PER_BLOCK;
 
+    // the 1D flux shortcut runs when every flux column the RHS requires is 1D
+    constexpr unsigned int req_1d_mask = rhs_required_1d_mask<id>();
+    auto trace_kernel = particle_trace_kernel<T, id, coll, req_1d_mask != 0u, Args...>;
+    if ((flux_1d_mask & req_1d_mask) != req_1d_mask) {
+        trace_kernel = particle_trace_kernel<T, id, coll, false, Args...>;
+    }
+
     // compute maximum number of blocks for a single wave for persistent
     // threads, querying the instantiation that is launched (SAW Args included)
     int dev = 0, numSMs = 0, blocks_per_sm = 0;
@@ -2267,7 +2527,7 @@ static vector<T> gpu_tracing(DeviceInterpolantTable<T> const& table,
     cuda_throw(cudaDeviceGetAttribute(&numSMs, cudaDevAttrMultiProcessorCount, dev),
         "cudaDeviceGetAttribute(MultiProcessorCount)");
     cuda_throw(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm,
-        particle_trace_kernel<T, id, coll, Args...>, trace_threads, 0), "cudaOccupancyMaxActiveBlocksPerMultiprocessor");
+        trace_kernel, trace_threads, 0), "cudaOccupancyMaxActiveBlocksPerMultiprocessor");
     if (numSMs <= 0 || blocks_per_sm <= 0) {
         throw std::runtime_error("failed to determine GPU launch grid dimensions");
     }
@@ -2295,7 +2555,7 @@ static vector<T> gpu_tracing(DeviceInterpolantTable<T> const& table,
     // initialize global counter
     int n_total_threads = nblks*trace_particles_per_block;
     cuda_throw(cudaMemcpyToSymbol(next_particle_d, &n_total_threads, sizeof(int)), "cudaMemcpyToSymbol(next_particle_d)");
-    particle_trace_kernel<T, id, coll><<<nblks, trace_threads>>>(out_d.get(), init_pos_d.get(), quadpts_d, derivs_d.get(),
+    trace_kernel<<<nblks, trace_threads>>>(out_d.get(), init_pos_d.get(), quadpts_d, derivs_d.get(),
         mu_d.get(), tmax_d.get(), t_d.get(), dt_d.get(), dtmax_d.get(), args...);
     cuda_throw(cudaPeekAtLastError(), "particle_trace_kernel launch");
 
@@ -2776,7 +3036,7 @@ py::array_t<T> test_gpu_interpolation(py::array_t<T> quad_pts, py::array_t<doubl
 template py::array_t<double> test_gpu_interpolation<double>(py::array_t<double> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range, py::array_t<double> loc, std::string rhs, int n_points);
 template py::array_t<float> test_gpu_interpolation<float>(py::array_t<float> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range, py::array_t<float> loc, std::string rhs, int n_points);
 
-template<typename T, RHS id, typename... Args>
+template<typename T, RHS id, bool use_1d_flux = false, typename... Args>
 __global__ void test_gpu_derivs_kernel(T* quad_pts, T* init_pos, T* time, T* out, T* derivs, T* mu, T* dt, T* dtmax, int n_points, Args... args){
     int idx = threadIdx.x + blockIdx.x*PARTICLES_PER_BLOCK;
     T* loc_arr = init_pos + 4*idx;
@@ -2810,7 +3070,7 @@ __global__ void test_gpu_derivs_kernel(T* quad_pts, T* init_pos, T* time, T* out
     build_state<T, id, false>(0, x_temp, symmetry_exploited, cell_index_start,
             shape_fun_vals, interp_pt, state, block_derivs, block_t, block_dt, is_valid_arr);
     warp_sync();
-    calc_derivs<T, id, false>(0, block_derivs, block_interpolants, quad_pts, x_temp, symmetry_exploited,
+    calc_derivs<T, id, false, use_1d_flux>(0, block_derivs, block_interpolants, quad_pts, x_temp, symmetry_exploited,
          cell_index_start, shape_fun_vals, block_mu, is_valid_arr, args...);
     warp_sync();
 
@@ -2921,10 +3181,20 @@ py::array_t<T> test_gpu_derivatives(py::array_t<T> quad_pts, py::array_t<double>
     int nthreads = THREADS_PER_BLOCK;
     int nblks = n_points / PARTICLES_PER_BLOCK + 1;
 
+    // select the 1D flux shortcut exactly as gpu_tracing does
+    const unsigned int flux_1d_mask = compute_flux_1d_mask<T>(quadpts_arr, quad_pts.size(),
+        n_x1, n_x2, n_x3, map_rhs_to_n_interpolants<id, false>());
+    gpuErrchk(cudaMemcpyToSymbol(flux_1d_mask_d, &flux_1d_mask, sizeof(unsigned int)));
+    constexpr unsigned int req_1d_mask = rhs_required_1d_mask<id>();
+    auto derivs_kernel = test_gpu_derivs_kernel<T, id, req_1d_mask != 0u, Args...>;
+    if ((flux_1d_mask & req_1d_mask) != req_1d_mask) {
+        derivs_kernel = test_gpu_derivs_kernel<T, id, false, Args...>;
+    }
+
     setup_kernel<T, id, false><<<nblks, nthreads>>>(init_pos_d, quadpts_d, mu_d, dt_d, dtmax_d,
                                                 time_d, derivs_d, n_points, args...);
-    test_gpu_derivs_kernel<T, id><<<nblks, nthreads>>>(quadpts_d, init_pos_d, time_d, out_d, derivs_d, mu_d,
-                                                             dt_d, dtmax_d, n_points, args...);
+    derivs_kernel<<<nblks, nthreads>>>(quadpts_d, init_pos_d, time_d, out_d, derivs_d, mu_d,
+                                       dt_d, dtmax_d, n_points, args...);
 
     T out[4*n_points];
     gpuErrchk( cudaMemcpy(&out, out_d, 4*n_points * sizeof(T), cudaMemcpyDeviceToHost) );
@@ -3122,7 +3392,7 @@ __global__ void test_gpu_timestep_kernel(double* out, double* init_pos, double* 
         // calculate the 7 Dormand-Prince 5 derivatives
         #pragma unroll 1
         for(int stage = 0; stage < 7; ++stage){
-            dp5_one_step<double, id, false>(stage, x_temp, block_derivs, scratch, quadpts_arr, cell_index_start, shape_fun_vals,
+            dp5_one_step<double, id, false, false>(stage, x_temp, block_derivs, scratch, quadpts_arr, cell_index_start, shape_fun_vals,
                                 block_t, block_dt, symmetry_exploited, state, block_mu, is_valid_arr, args...);
         }
         adjust_time<double, id, false>(block_t, block_dt, block_tmax, state, block_derivs, x_temp, has_left, block_dtmax, is_valid_arr);

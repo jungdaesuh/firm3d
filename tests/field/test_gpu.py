@@ -1554,11 +1554,11 @@ class TestDeviceInterpolantTable(unittest.TestCase):
         # the interpolated fields need their radial interpolants alive
         cls.keep = (vac_bri, beta_bri, nok_bri)
 
-        def saw(B0):
+        def saw(B0, precision="double"):
             waves = ShearAlfvenWavesSuperposition.from_ae3d(
                 eigenvector=ae, B0=B0, max_dB_normal_by_B0=5e-3, minor_radius_meters=1.7
             )
-            return CatapultPerturbedBoozerField(waves, 4, 4, 4)
+            return CatapultPerturbedBoozerField(waves, 4, 4, 4, precision=precision)
 
         cls.fields = {
             "vacuum": CatapultBoozerField(vac, 4, 4, 4),
@@ -1566,7 +1566,9 @@ class TestDeviceInterpolantTable(unittest.TestCase):
             "finite beta": CatapultBoozerField(beta, 4, 4, 4),
             "finite beta f32": CatapultBoozerField(beta, 4, 4, 4, precision="single"),
             "saw vacuum": saw(vac),
+            "saw vacuum f32": saw(vac, "single"),
             "saw nok": saw(nok),
+            "saw nok f32": saw(nok, "single"),
         }
 
     @staticmethod
@@ -1811,6 +1813,229 @@ class TestDeviceInterpolantTable(unittest.TestCase):
         np.testing.assert_array_equal(out[:, 1:4], stz)
         np.testing.assert_array_equal(out[:, 4], vtang)
         self.assertTrue(np.all(np.isfinite(out)))
+
+    # The 1D flux-function shortcut. Columns 4..9 of a Boozer table hold G,
+    # dGds, I, dIds, iota and diotads (vacuum: G, iota in 4, 5); the kernel
+    # reads them from the radial profile once G and iota are 1D, falling back
+    # to 3D per particle for any particle that extrapolates (L1(w) > 1.7).
+    VTOTAL = float(np.sqrt(2 * ENERGY / MASS))
+    STZ_INNER = np.array(
+        [[0.25, 0.2, 0.1], [0.35, 0.7, 0.3], [0.45, 1.4, 0.5], [0.55, 2.2, 0.4]]
+        + [[0.30, 0.9, 0.2], [0.40, 1.8, 0.6], [0.50, 2.6, 0.15], [0.60, 0.4, 0.35]]
+    )
+    VPAR_INNER = np.linspace(-0.6, 0.6, 8) * VTOTAL
+
+    @staticmethod
+    def flux_masks(cf):
+        """(every 1D flux column, the columns the 1D kernel requires) of cf."""
+        ncols = cf.quad_info.shape[1]
+        if ncols == 6:
+            return 0x30, 0x30
+        return (0x1F0 if ncols == 12 else 0x3F0), (1 << 4) | (1 << 8)
+
+    def trace_at(self, cf, quad_pts, stz, vpar, **kw):
+        """Final (t, x, y, zeta, vpar, ...) rows of particles started at stz."""
+        n = len(stz)
+        kw = {
+            "quad_pts": quad_pts,
+            "stz_init": pseudo_cartesian(stz).astype(cf.dtype),
+            "vtang": np.asarray(vpar, cf.dtype),
+            "tmax": np.full(n, 1e-8),
+            "tol": 1e-6 if cf.dtype == np.float32 else 1e-8,
+            **kw,
+        }
+        return np.asarray(self.launch(cf, n=n, **kw)).reshape(n, 7)
+
+    def derivs(self, cf, quad_pts, stz, vpar):
+        """The guiding-center RHS at stz through the derivative test kernel."""
+        n = len(stz)
+        kw = {
+            "quad_pts": quad_pts,
+            "srange": cf.srange,
+            "trange": cf.trange,
+            "zrange": cf.zrange,
+            "loc": np.ascontiguousarray(stz, cf.dtype),
+            "vpar": np.asarray(vpar, cf.dtype),
+            "v_total": self.VTOTAL,
+            "m": MASS,
+            "q": CHARGE,
+            "psi0": cf.psi0,
+            "n_points": n,
+        }
+        if isinstance(cf, CatapultPerturbedBoozerField):
+            for name in ("omega", "srange", "m", "n", "phihats", "nharmonics"):
+                kw["saw_" + name] = getattr(cf, "saw_" + name)
+            kw["time"] = np.full(n, 2.5e-7, cf.dtype)
+            fn = firm3dpp.test_derivatives_saw
+            if not cf.vacuum:
+                fn = firm3dpp.test_derivatives_saw_nok
+        else:
+            kw["vacuum"] = cf.vacuum
+            fn = firm3dpp.test_derivatives_boozer
+        return np.asarray(fn(**kw)).reshape(n, 4)
+
+    def assert_1d_matches_3d(self, cf, *, check_trace=True):
+        """Tracing and the RHS agree between the 1D shortcut and forced 3D."""
+        raw = cf.quad_info.copy()
+        # G in the last knot of the last cell (s near 1, never reached from
+        # s <= 0.6) breaks the angular constancy: bit 4 clears and the launch
+        # takes the 3D kernel without changing any value the particles read
+        forced_3d = raw.copy()
+        forced_3d[-1, 4, -1] += 1e-2
+        flux, required = self.flux_masks(cf)
+        self.assertEqual(self.upload(cf, raw).flux_1d_mask() & flux, flux)
+        self.assertEqual(self.upload(cf, forced_3d).flux_1d_mask() & (1 << 4), 0)
+        self.assertEqual(flux & required, required)
+        rtol = 1e-4 if cf.dtype == np.float32 else 1e-11
+        stz, vpar = self.STZ_INNER, self.VPAR_INNER
+        if check_trace:
+            dt = np.full(len(stz), 1e-8, cf.dtype)
+            res_1d, res_3d = (
+                self.trace_at(cf, self.upload(cf, q), stz, vpar, dt_in=dt)
+                for q in (raw, forced_3d)
+            )
+            np.testing.assert_allclose(
+                res_1d[:, :5], res_3d[:, :5], rtol=rtol, atol=rtol
+            )
+        np.testing.assert_allclose(
+            self.derivs(cf, raw, stz, vpar),
+            self.derivs(cf, forced_3d, stz, vpar),
+            rtol=rtol,
+            atol=rtol,
+        )
+
+    def test_flux_1d_shortcut_activates_on_real_equilibria_and_saw(self):
+        aten = "examples/inputs/boozmn_aten_rescaled_low_res.nc"
+        tests = "tests/test_files/boozmn_"
+        cases = [
+            (aten, True, True),
+            (tests + "n3are_R7.75B5.7.nc", False, True),
+            # 1m/1T LSP is smaller than a 3.5 MeV alpha gyroradius, so trace
+            # orbits reach the outer perturbed cell; check mask + RHS derivs.
+            (tests + "LandremanSenguptaPlunk_section5p3.nc", False, False),
+        ]
+        for fname, vacuum, check_trace in cases:
+            bri, field, _ = get_field(fname, 15, vacuum)
+            for precision in ("single", "double"):
+                with self.subTest(fname, precision=precision):
+                    cf = CatapultBoozerField(field, 4, 4, 4, precision=precision)
+                    flux = self.flux_masks(cf)[0]
+                    self.assertEqual(cf.gpu_table().flux_1d_mask() & flux, flux)
+                    self.assert_1d_matches_3d(cf, check_trace=check_trace)
+
+        # every SAW column 4..9 is 1D; strong (> 10 kV) waves trace cleanly
+        stz, vpar = self.STZ_INNER, self.VPAR_INNER
+        for name in ("saw vacuum", "saw vacuum f32", "saw nok", "saw nok f32"):
+            with self.subTest(name):
+                cf = self.fields[name]
+                self.assertEqual(cf.gpu_table().flux_1d_mask() & 0x3F0, 0x3F0)
+                self.assertGreater(float(np.max(np.abs(cf.saw_phihats))), 1e4)
+                res_tys, _ = trace_particles_boozer_perturbed_gpu(
+                    cf,
+                    stz,
+                    vpar,
+                    np.full(len(stz), 1e12),
+                    tmax=1e-6,
+                    mass=MASS,
+                    charge=CHARGE,
+                    Ekin=ENERGY,
+                    tol=1e-6 if cf.dtype == np.float32 else 1e-8,
+                    forget_exact_path=True,
+                )
+                final = final_states(res_tys, boozer=True)
+                self.assertTrue(np.all(np.isfinite(final)))
+                self.assertTrue(np.all(final[:, 0] > 0.0))
+
+        # 10 keV electrons, light and negatively charged, take the 1D path too
+        e_mass, e_charge = 9.1093837015e-31, -1.602176634e-19
+        e_energy = 10e3 * abs(e_charge)
+        e_vpar = np.linspace(-0.5, 0.5, 8) * np.sqrt(2.0 * e_energy / e_mass)
+        for name in ("vacuum", "vacuum f32"):
+            with self.subTest(name, electrons=True):
+                cf = self.fields[name]
+                self.assertEqual(cf.gpu_table().flux_1d_mask() & 0x30, 0x30)
+                res_tys, _ = trace_particles_boozer_gpu(
+                    cf,
+                    stz,
+                    e_vpar,
+                    tmax=1e-7,
+                    mass=e_mass,
+                    charge=e_charge,
+                    Ekin=e_energy,
+                    tol=1e-6 if cf.dtype == np.float32 else 1e-8,
+                    forget_exact_path=True,
+                )
+                final = final_states(res_tys, boozer=True)
+                self.assertTrue(np.all(np.isfinite(final)))
+                self.assertTrue(np.all(final[:, 0] > 0.0))
+
+    def test_flux_1d_vs_3d_parity_across_all_boozer_and_saw_rhs(self):
+        for name, cf in self.fields.items():
+            with self.subTest(name):
+                self.assert_1d_matches_3d(cf)
+
+        # G scaled in every angular cell but (j, k) = (0, 0) is no flux
+        # function: bit 4 clears while iota keeps bit 5, and particles leaving
+        # their starting cell (0, 0) see the scaled G through the 3D kernel
+        cf = self.fields["vacuum"]
+        raw = cf.quad_info.copy()
+        non_1d = raw.copy()
+        n_x = [int((r[2] - 1) // 3) for r in (cf.srange, cf.trange, cf.zrange)]
+        grid = non_1d.reshape(*n_x, raw.shape[1], 64)
+        grid[:, 1:, :, 4, :] *= 1.5
+        grid[:, :, 1:, 4, :] *= 1.5
+        stz = np.column_stack(([0.3, 0.4, 0.5, 0.6], np.full((4, 2), 0.05)))
+        kw = {"tmax": np.full(4, 1e-5), "dt_in": np.full(4, 1e-8)}
+        kw["mu_in"] = np.full(4, 1e12)
+        tables = [self.upload(cf, q) for q in (raw, non_1d)]
+        self.assertEqual(tables[0].flux_1d_mask() & 0x30, 0x30)
+        self.assertEqual(tables[1].flux_1d_mask() & 0x30, 0x20)
+        res_1d, res_3d = (
+            self.trace_at(cf, t, stz, np.full(4, 0.5 * self.VTOTAL), **kw)
+            for t in tables
+        )
+        self.assertGreater(np.max(np.abs(res_3d[:, 1:4] - res_1d[:, 1:4])), 1e-2)
+
+    def test_flux_1d_fallback_is_per_particle_across_mixed_warps(self):
+        """In-box particles keep their exact 1D bits next to extrapolating ones."""
+        stz = np.array(
+            [
+                [0.62, 0.85, 0.11],  # in-box particle under test
+                [1.07, 0.55, 0.17],  # extrapolates: L1(w) > 1.7
+                [1.00, 1.45, 0.23],  # boundary crossing / immediately lost
+                [1.09, 2.20, 0.31],  # another extrapolating warp-mate
+                [0.48, 0.30, 0.07],
+                [0.73, 1.10, 0.27],
+                [0.35, 2.60, 0.13],
+                [0.91, 0.70, 0.19],
+            ]
+        )
+        vpar = np.array([0.31, -0.52, 0.18, 0.67, -0.24, 0.45, -0.73, 0.09])
+        vpar *= self.VTOTAL
+        for name, cf in self.fields.items():
+            with self.subTest(name):
+                raw = cf.quad_info.copy()
+                required = self.flux_masks(cf)[1]
+                self.assertEqual(cf.gpu_table().flux_1d_mask() & required, required)
+                # every 1D candidate perturbed in corner cell 0, which no
+                # particle reads: the launch falls back to the full 3D kernel
+                forced_3d = raw.copy()
+                forced_3d[0, 4 : min(10, raw.shape[1]), 0] += 1.0
+                self.assertEqual(self.upload(cf, forced_3d).flux_1d_mask(), 0)
+
+                mixed = self.derivs(cf, raw, stz, vpar)
+                # a mixed warp changes no bit of the in-box particle, and the
+                # extrapolating one keeps exact 3D parity next to 1D warp-mates
+                for i, quad_pts in ((0, raw), (1, raw), (1, forced_3d)):
+                    alone = self.derivs(cf, quad_pts, stz[i : i + 1], vpar[i : i + 1])
+                    np.testing.assert_array_equal(mixed[i], alone[0])
+
+                kw = {"dt_in": -np.ones(8, cf.dtype)}
+                t_mixed = self.trace_at(cf, raw, stz, vpar, **kw)
+                t_alone = self.trace_at(
+                    cf, raw, stz[:1], vpar[:1], dt_in=kw["dt_in"][:1]
+                )
+                np.testing.assert_array_equal(t_mixed[0], t_alone[0])
 
 
 if __name__ == "__main__":
