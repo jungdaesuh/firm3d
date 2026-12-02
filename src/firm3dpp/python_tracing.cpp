@@ -30,6 +30,7 @@ static void bind_device_table(py::module_ &m, const char* name, const char* doc)
         .def("n_x2", &Table::n_x2)
         .def("n_x3", &Table::n_x3)
         .def("device_id", &Table::device_id)
+        .def("flux_1d_mask", &Table::flux_1d_mask)
         .def("empty", &Table::empty)
         .def("is_valid", &Table::is_valid,
              "Whether the cached pointer is still a device allocation on its "

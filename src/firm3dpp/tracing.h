@@ -198,6 +198,8 @@ public:
     int n_x2() const { return s_.n_x2; }
     int n_x3() const { return s_.n_x3; }
     int device_id() const { return s_.device_id; }
+    // Bit c is set when column c is a 1D flux function (constant in angle).
+    unsigned int flux_1d_mask() const { return s_.flux_1d_mask; }
     const double* x1_range() const { return s_.x1_range; }
     const double* x2_range() const { return s_.x2_range; }
     const double* x3_range() const { return s_.x3_range; }
@@ -223,6 +225,7 @@ private:
         size_t count = 0;  // table rows, i.e. 64 per interpolation cell
         int ncols = 0, n_x1 = 0, n_x2 = 0, n_x3 = 0;
         int device_id = -1;
+        unsigned int flux_1d_mask = 0u;  // see compute_flux_1d_mask
         unsigned long long buffer_id = 0;  // CU_POINTER_ATTRIBUTE_BUFFER_ID
         bool has_buffer_id = false;
         double x1_range[3] = {0.0, 0.0, 0.0};
