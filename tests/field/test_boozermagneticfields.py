@@ -1,4 +1,8 @@
 import functools
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -21,6 +25,8 @@ from firm3d.saw.ae3d import AE3DEigenvector
 from firm3dpp import (
     RegularGridInterpolant3D,
     UniformInterpolationRule,
+    compute_kmnc_kmns,
+    compute_kmns,
     inverse_fourier_transform_even,
     inverse_fourier_transform_odd,
 )
@@ -1901,6 +1907,215 @@ class TestInterpolatedShearAlfvenWave(unittest.TestCase):
                     f"{field_name}: normalized error = {normalized_error} "
                     f"(error = {error}, mean = {mean})"
                 )
+
+
+# Argument order of the 2D coefficient arrays in the C++ bindings. The first
+# seven are the stellarator-symmetric set; the rest are only used when asymmetric.
+_K_SYM = ("rmnc", "drmncds", "zmns", "dzmnsds", "numns", "dnumnsds", "bmnc")
+_K_ASYM = ("rmns", "drmnsds", "zmnc", "dzmncds", "numnc", "dnumncds", "bmns")
+_K_1D = ("iota", "G", "I", "xm", "xn", "thetas", "zetas")
+
+
+def _compute_k_inputs(nsurf=3, nmodes=11, npoints=71, ntor=2, zero_mode=0):
+    """Random inputs; the defaults leave both SIMD and tile remainders."""
+    rng = np.random.default_rng(1234)
+    data = {k: 0.02 * rng.standard_normal((nsurf, nmodes)) for k in _K_SYM + _K_ASYM}
+    data["xm"] = (1 + np.arange(nmodes) % 4).astype(float)
+    data["xn"] = 3.0 * (np.arange(nmodes) % (2 * ntor + 1) - ntor)
+    data["xm"][zero_mode] = data["xn"][zero_mode] = 0.0
+    # Keep |B| bounded away from zero, since K is proportional to B**2
+    data["bmnc"][:, zero_mode] = 3.0
+    data["rmnc"][:, zero_mode] = 5.0
+    data["iota"] = np.linspace(0.4, 0.6, nsurf)
+    data["G"] = np.linspace(10.0, 11.0, nsurf)
+    data["I"] = np.linspace(0.1, 0.2, nsurf)
+    data["thetas"] = rng.uniform(0, 2 * np.pi, npoints)
+    data["zetas"] = rng.uniform(0, 2 * np.pi / 3, npoints)
+    return data
+
+
+def _call_compute_k(data, asym, outputs=None):
+    """Call the binding, returning (kmns,) or (kmnc, kmns)."""
+    if outputs is None:
+        outputs = [np.zeros_like(data["rmnc"]) for _ in range(1 + asym)]
+    names = _K_SYM + (_K_ASYM if asym else ()) + _K_1D
+    func = compute_kmnc_kmns if asym else compute_kmns
+    func(*outputs, *(data[k] for k in names))
+    return tuple(outputs)
+
+
+def _reference_compute_k(data, asym):
+    """NumPy DFT of K = (iota * g_stheta + g_szeta) / sqrtg."""
+    d = dict(data)
+    if not asym:
+        d.update({k: np.zeros_like(d["rmnc"]) for k in _K_ASYM})
+    xm, xn = d["xm"], d["xn"]
+    angle = np.outer(d["thetas"], xm) - np.outer(d["zetas"], xn)
+    sin, cos = np.sin(angle), np.cos(angle)  # (npoints, nmodes)
+
+    def series(c_cos, c_sin):  # result has shape (nsurf, npoints)
+        return d[c_cos] @ cos.T + d[c_sin] @ sin.T
+
+    def d_angle(c_cos, c_sin, mode):
+        return (d[c_sin] * mode) @ cos.T - (d[c_cos] * mode) @ sin.T
+
+    B = series("bmnc", "bmns")
+    R = series("rmnc", "rmns")
+    nu = series("numnc", "numns")
+    dRds = series("drmncds", "drmnsds")
+    dZds = series("dzmncds", "dzmnsds")
+    dnuds = series("dnumncds", "dnumnsds")
+    dRdt = d_angle("rmnc", "rmns", xm)
+    dRdz = d_angle("rmnc", "rmns", -xn)
+    dZdt = d_angle("zmnc", "zmns", xm)
+    dZdz = d_angle("zmnc", "zmns", -xn)
+    dnudt = d_angle("numnc", "numns", xm)
+    dnudz = d_angle("numnc", "numns", -xn)
+
+    phi = d["zetas"] - nu
+    cphi, sphi = np.cos(phi), np.sin(phi)
+
+    def d_xyz(dR, dphi, dZ):
+        return np.array(
+            [dR * cphi - R * sphi * dphi, dR * sphi + R * cphi * dphi, dZ]
+        )
+
+    e_s = d_xyz(dRds, -dnuds, dZds)
+    e_theta = d_xyz(dRdt, -dnudt, dZdt)
+    e_zeta = d_xyz(dRdz, 1 - dnudz, dZdz)
+    iota = d["iota"][:, None]
+    sqrtg = (d["G"][:, None] + iota * d["I"][:, None]) / B**2
+    K = np.sum(e_s * (iota * e_theta + e_zeta), axis=0) / sqrtg
+
+    kmns = K @ sin / (2 * np.pi**2)
+    if not asym:
+        return (kmns,)
+    norm = np.where((xm == 0) & (xn == 0), 4 * np.pi**2, 2 * np.pi**2)
+    return (K @ cos / norm, kmns)
+
+
+def _dump_compute_k(path):
+    """Subprocess entry point; large enough to enable the OpenMP region."""
+    data = _compute_k_inputs(nsurf=5, nmodes=35, npoints=500)
+    kmns = _call_compute_k(data, asym=False)[0]
+    kmnc_asym, kmns_asym = _call_compute_k(data, asym=True)
+    np.savez(path, kmns=kmns, kmnc_asym=kmnc_asym, kmns_asym=kmns_asym)
+
+
+class TestingComputeKCppBindings(unittest.TestCase):
+    """Direct tests of sopp.compute_kmns and sopp.compute_kmnc_kmns."""
+
+    def assert_outputs_close(self, actual, expected):
+        self.assertEqual(len(actual), len(expected))
+        for a, e in zip(actual, expected):
+            scale = np.max(np.abs(e))
+            self.assertGreater(scale, 0)
+            np.testing.assert_allclose(a, e, rtol=0, atol=1e-12 * scale)
+
+    def test_parity_with_numpy_dft(self):
+        cases = {
+            "default": {},
+            "zero mode not first": {"zero_mode": 2},
+            "axisymmetric": {"ntor": 0},
+            "single surface and mode block": {"nsurf": 1, "nmodes": 3},
+            "openmp": {"nsurf": 5, "nmodes": 35, "npoints": 500},
+        }
+        for label, kwargs in cases.items():
+            for asym in (False, True):
+                with self.subTest(case=label, asym=asym):
+                    data = _compute_k_inputs(**kwargs)
+                    self.assert_outputs_close(
+                        _call_compute_k(data, asym),
+                        _reference_compute_k(data, asym),
+                    )
+
+    def test_strided_1d_inputs(self):
+        data = _compute_k_inputs()
+        strided = dict(data)
+        for name in _K_1D:
+            strided[name] = np.repeat(data[name], 2)[::2]
+            self.assertFalse(strided[name].flags["C_CONTIGUOUS"])
+        reversed_views = {**data, **{k: data[k][::-1].copy()[::-1] for k in _K_1D}}
+        for asym in (False, True):
+            expected = _call_compute_k(data, asym)
+            for views in (strided, reversed_views):
+                self.assert_outputs_close(_call_compute_k(views, asym), expected)
+
+    def test_invalid_arrays_rejected(self):
+        data = _compute_k_inputs()
+        shape = data["rmnc"].shape
+        errors = (ValueError, RuntimeError)
+        for asym in (False, True):
+            for iout in range(1 + asym):
+                readonly = np.zeros(shape)
+                readonly.flags.writeable = False
+                bad_outputs = {
+                    "read-only": readonly,
+                    "float32": np.zeros(shape, dtype=np.float32),
+                    "shape": np.zeros((shape[0], shape[1] + 1)),
+                    "fortran order": np.zeros(shape, order="F"),
+                    "aliases input": data["rmnc"].copy(),
+                }
+                for label, bad in bad_outputs.items():
+                    with self.subTest(asym=asym, output=iout, case=label):
+                        outputs = [np.zeros(shape) for _ in range(1 + asym)]
+                        outputs[iout] = bad
+                        inputs = dict(data)
+                        if label == "aliases input":
+                            inputs["rmnc"] = bad
+                        with self.assertRaises(errors):
+                            _call_compute_k(inputs, asym, outputs)
+
+            bad_inputs = {
+                "2D shape": ("bmnc", data["bmnc"][:, :-1].copy()),
+                "2D ndim": ("zmns", data["zmns"].ravel()),
+                "2D strided": ("drmncds", np.repeat(data["drmncds"], 2, 1)[:, ::2]),
+                "short modes": ("xm", data["xm"][:-1]),
+                "short surfaces": ("iota", data["iota"][:-1]),
+                "short points": ("zetas", data["zetas"][:-1]),
+            }
+            for label, (name, bad) in bad_inputs.items():
+                with self.subTest(asym=asym, case=label), self.assertRaises(errors):
+                    _call_compute_k({**data, name: bad}, asym)
+
+        with self.assertRaises(errors):
+            shared = np.zeros(shape)
+            _call_compute_k(data, True, [shared, shared])
+
+    def test_accumulates_into_nonzero_outputs(self):
+        data = _compute_k_inputs()
+        rng = np.random.default_rng(12)
+        for asym in (False, True):
+            with self.subTest(asym=asym):
+                expected = _reference_compute_k(data, asym)
+                seeds = [rng.normal(size=data["rmnc"].shape) for _ in range(1 + asym)]
+                outs = [s.copy() for s in seeds]
+                _call_compute_k(data, asym, outs)
+                _call_compute_k(data, asym, outs)
+                for got, seed_arr, ref in zip(outs, seeds, expected):
+                    np.testing.assert_allclose(got, seed_arr + 2.0 * ref, rtol=1e-12)
+
+    def test_thread_count_determinism(self):
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from test_boozermagneticfields import _dump_compute_k; "
+            "_dump_compute_k(sys.argv[2])"
+        )
+        test_dir = str(Path(__file__).resolve().parent)
+        with tempfile.TemporaryDirectory() as tmp:
+            results = []
+            for nthreads in ("1", "4"):
+                path = str(Path(tmp) / f"k_{nthreads}.npz")
+                subprocess.run(
+                    [sys.executable, "-c", code, test_dir, path],
+                    env={**os.environ, "OMP_NUM_THREADS": nthreads},
+                    check=True,
+                    timeout=300,
+                )
+                with np.load(path) as out:
+                    results.append(dict(out))
+        for name, serial in results[0].items():
+            np.testing.assert_allclose(results[1][name], serial, rtol=1e-14, atol=0)
 
 
 if __name__ == "__main__":
