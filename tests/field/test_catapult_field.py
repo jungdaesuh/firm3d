@@ -9,7 +9,12 @@ from firm3d.catapult.tracing import (
     trace_particles_boozer_gpu,
     trace_particles_boozer_perturbed_gpu,
 )
-from firm3d.catapult.utils import boozer_interpolant, boozer_saw_interpolant
+from firm3d.catapult.utils import (
+    _grid3,
+    _repack_cells,
+    boozer_interpolant,
+    boozer_saw_interpolant,
+)
 from firm3d.field.boozermagneticfield import (
     BoozerRadialInterpolant,
     ShearAlfvenWavesSuperposition,
@@ -33,6 +38,99 @@ def get_saw(field):
         max_dB_normal_by_B0=5e-3,
         minor_radius_meters=1.7,
     )
+
+
+def repack_by_loops(quad_info, n1, n2, n3, dtype):
+    """
+    Reference cell layout, one table entry at a time.
+    """
+    n2_pts, n3_pts = 3 * n2 + 1, 3 * n3 + 1
+    ncols = quad_info.shape[1]
+    cells = np.empty((n1 * n2 * n3, ncols, 64))
+    for c1 in range(n1):
+        for c2 in range(n2):
+            for c3 in range(n3):
+                cell = c1 * n2 * n3 + c2 * n3 + c3
+                for i in range(4):
+                    for j in range(4):
+                        for k in range(4):
+                            row = (
+                                n2_pts * n3_pts * (3 * c1 + i)
+                                + n3_pts * (3 * c2 + j)
+                                + 3 * c3
+                                + k
+                            )
+                            cells[cell, :, 16 * i + 4 * j + k] = quad_info[row]
+    return cells.astype(dtype)
+
+
+class TestInterpolantLayout(unittest.TestCase):
+    """
+    The memory layout of the tables the kernels read.
+    """
+
+    def test_grid_ordering(self):
+        ns, nt, nz = 4, 5, 6
+        s = np.linspace(0.0, 1.0, ns)
+        theta = np.linspace(0.0, np.pi, nt)
+        zeta = np.linspace(0.0, 0.5 * np.pi, nz)
+        expected = np.empty((ns * nt * nz, 3))
+        for i in range(ns):
+            for j in range(nt):
+                for k in range(nz):
+                    expected[nt * nz * i + nz * j + k] = s[i], theta[j], zeta[k]
+        np.testing.assert_array_equal(_grid3(s, theta, zeta), expected)
+
+    def test_repack_matches_loops(self):
+        # unequal cell counts, so that swapped axes cannot go unnoticed
+        cells = (2, 3, 4)
+        nrows = np.prod([3 * n + 1 for n in cells])
+        rng = np.random.default_rng(0)
+        for dtype in (np.float64, np.float32):
+            for ncols in (6, 10, 12):
+                with self.subTest(dtype=dtype.__name__, ncols=ncols):
+                    quad_info = rng.standard_normal((nrows, ncols))
+                    packed = _repack_cells(quad_info, *cells, dtype)
+                    expected = repack_by_loops(quad_info, *cells, dtype)
+                    self.assertEqual(packed.dtype, dtype)
+                    self.assertTrue(packed.flags.c_contiguous)
+                    self.assertTrue(np.array_equal(packed, expected))
+
+    def test_repack_rejects(self):
+        cells = (1, 2, 3)
+        nrows = 4 * 7 * 10
+        for shape in ((nrows - 1, 6), (nrows + 1, 6), (nrows,)):
+            with self.subTest(shape=shape), self.assertRaises(ValueError):
+                _repack_cells(np.zeros(shape), *cells, np.float64)
+        # five points along an axis do not make a whole number of cubic cells
+        with self.assertRaises(ValueError):
+            _repack_cells(np.zeros((5 * 7 * 10, 6)), *cells, np.float64)
+        with self.assertRaises(ValueError):
+            _repack_cells(np.zeros((nrows, 6)), -1, 2, 3, np.float64)
+
+    def test_repack_zero_cells(self):
+        # a single point along an axis is an empty table, not an error
+        packed = _repack_cells(np.zeros((1 * 7 * 10, 6)), 0, 2, 3, np.float32)
+        self.assertEqual(packed.shape, (0, 6, 64))
+        self.assertEqual(packed.dtype, np.float32)
+
+    def test_boozer_interpolant_output(self):
+        cases = (
+            (True, 6, BoozerRadialInterpolant(filename_vac, 3, enforce_vacuum=True)),
+            (False, 12, BoozerRadialInterpolant(filename_mhd, 3)),
+        )
+        for vacuum, ncols, field in cases:
+            for dtype in (np.float64, np.float32):
+                with self.subTest(vacuum=vacuum, dtype=dtype.__name__):
+                    quad_info = boozer_interpolant(
+                        field, field.nfp, *RESOLUTION, vacuum=vacuum, dtype=dtype
+                    )[3]
+                    self.assertEqual(
+                        quad_info.shape, (np.prod(RESOLUTION), ncols, 64)
+                    )
+                    self.assertEqual(quad_info.dtype, dtype)
+                    self.assertTrue(quad_info.flags.c_contiguous)
+                    self.assertTrue(np.all(np.isfinite(quad_info)))
 
 
 class TestCatapultBoozerField(unittest.TestCase):
