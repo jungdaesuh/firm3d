@@ -1,9 +1,13 @@
+import io
+import os
 import os.path
+import pickle
 import warnings
 from typing import Union
 
 import numpy as np
 from booz_xform import Booz_xform
+from scipy import fft
 from scipy.interpolate import CubicSpline, make_interp_spline
 
 import firm3dpp as sopp
@@ -38,6 +42,57 @@ try:
     from mpi4py import MPI
 except ImportError:
     MPI = None
+
+
+def _encode_mpi_error(exc):
+    """Return a plain picklable (type_name, message) tuple for MPI transport."""
+    return (type(exc).__name__, str(exc))
+
+
+def _decode_mpi_error(err_info):
+    """Reconstruct a standard exception from an _encode_mpi_error tuple."""
+    exc_name, msg = err_info
+    exc_cls = {
+        "ValueError": ValueError,
+        "TypeError": TypeError,
+        "MemoryError": MemoryError,
+        "FloatingPointError": FloatingPointError,
+        "RuntimeError": RuntimeError,
+    }.get(exc_name, RuntimeError)
+    if exc_cls is RuntimeError and exc_name != "RuntimeError":
+        return RuntimeError(f"{exc_name}: {msg}")
+    return exc_cls(msg)
+
+
+def _get_fft_workers(comm=None):
+    """Number of FFT worker threads, respecting ``OMP_NUM_THREADS`` and CPU affinity.
+
+    A malformed or non-positive ``OMP_NUM_THREADS`` falls back to a bounded
+    available core count, and requested threads are capped by process CPU
+    affinity when available so pinned processes are not oversubscribed.
+    When running under multi-rank MPI without an explicit ``OMP_NUM_THREADS``,
+    default to 1 worker per rank to avoid thread oversubscription.
+    """
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            avail = len(os.sched_getaffinity(0))
+        except OSError:
+            avail = os.cpu_count() or 1
+    else:
+        avail = os.cpu_count() or 1
+    avail = max(avail, 1)
+
+    raw = os.environ.get("OMP_NUM_THREADS")
+    if raw is not None:
+        try:
+            workers = int(raw.split(",", 1)[0].strip())
+        except (TypeError, ValueError):
+            workers = 0
+        if workers > 0:
+            return min(workers, avail)
+    if comm is not None and comm.size > 1:
+        return 1
+    return min(avail, 16)
 
 
 class BoozerMetric:
@@ -2390,7 +2445,69 @@ class BoozerRadialInterpolant(BoozerMagneticField):
                 s_full[1:-1], dzmncds.T, k=self.order, axis=0
             )
 
-    def compute_K(self):
+    def _fft_mode_indices(self):
+        """Return integer mode data for the FFT path, or ``None`` if unsupported.
+
+        The streaming 2D FFT requires the angular grid
+        ``(ntheta, nzeta) = (4*mpol+2, 4*ntor+2)`` to represent every mode
+        exactly.  Any mode array that cannot be mapped one-to-one onto that
+        grid (non-integer or negative ``xm``, ``xn`` not divisible by ``nfp``,
+        out-of-band or duplicate modes) falls back to the C++ DFT.
+        """
+        mpol = int(self.mpol)
+        ntor = int(self.ntor)
+        nm_b = len(self.xm_b)
+        if nm_b == 0 or mpol < 0 or ntor < 0:
+            return None
+        ntheta = 2 * (2 * mpol + 1)
+        nzeta = 2 * (2 * ntor + 1)
+        nfp = int(self.nfp)
+        if nfp <= 0:
+            return None
+        xm = np.asarray(self.xm_b, dtype=np.float64)
+        xn = np.asarray(self.xn_b, dtype=np.float64)
+        if xm.shape != (nm_b,) or xn.shape != (nm_b,):
+            return None
+        if not (np.all(np.isfinite(xm)) and np.all(np.isfinite(xn))):
+            return None
+        xm_r = np.rint(xm)
+        xn_r = np.rint(xn)
+        if not (np.array_equal(xm_r, xm) and np.array_equal(xn_r, xn)):
+            return None
+        # Check bounds in float64 before int64 conversion so huge finite values
+        # (e.g. 1e20) never wrap during casting.
+        max_m = ntheta // 2
+        max_abs_n = (nzeta // 2) * nfp
+        if np.any(xm_r < 0.0) or np.any(xm_r >= max_m):
+            return None
+        if np.any(np.abs(xn_r) >= max_abs_n):
+            return None
+        xm_i = xm_r.astype(np.int64)
+        xn_i = xn_r.astype(np.int64)
+        if np.any(xn_i % nfp != 0):
+            return None
+        q = xn_i // nfp
+        if np.any(np.abs(q) >= nzeta // 2):
+            return None
+        pairs = np.stack((xm_i, q), axis=1)
+        if len(np.unique(pairs, axis=0)) != nm_b:
+            return None
+        return xm_i, q, ntheta, nzeta
+
+    def _prepare_K_cpp_grid(self):
+        ns_half = len(self.s_half_ext)
+        if ns_half == 0:
+            raise ValueError("s_half_ext must be non-empty when computing K")
+        xm_arr = np.asarray(self.xm_b)
+        xn_arr = np.asarray(self.xn_b)
+        if xm_arr.ndim != 1 or xn_arr.ndim != 1 or xm_arr.shape != xn_arr.shape:
+            raise ValueError(
+                f"xm_b and xn_b must be 1D arrays of equal length, "
+                f"got shapes {xm_arr.shape} and {xn_arr.shape}"
+            )
+        nm_b = len(xm_arr)
+        if nm_b == 0:
+            return ns_half, 0, None, None, 0.0, 0.0
         ntheta = 2 * (2 * self.mpol + 1)
         nzeta = 2 * (2 * self.ntor + 1)
         thetas = np.linspace(0, 2 * np.pi, ntheta, endpoint=False)
@@ -2398,82 +2515,130 @@ class BoozerRadialInterpolant(BoozerMagneticField):
         zetas = np.linspace(0, 2 * np.pi / self.nfp, nzeta, endpoint=False)
         dzeta = zetas[1] - zetas[0]
         thetas, zetas = np.meshgrid(thetas, zetas)
-        thetas = thetas.flatten()
-        zetas = zetas.flatten()
+        return ns_half, nm_b, thetas.flatten(), zetas.flatten(), dtheta, dzeta
 
-        # Cache frequently used sizes
-        ns_half = len(self.s_half_ext)
-        nm_b = len(self.xm_b)
-        array_shape = (ns_half, nm_b)
-
+    def _compute_K_cpp(self):
+        """Reference path: padded DFT in the C++ kernel."""
         if self.comm is not None:
-            size = self.comm.size
-            rank = self.comm.rank
-
-            angle_idxs = np.array([i * len(thetas) // size for i in range(size + 1)])
-            first, last = angle_idxs[rank], angle_idxs[rank + 1]
-
+            local_err = None
+            kmnc = None
+            kmns = None
+            kmnc_buffer = None
+            kmns_buffer = None
+            nm_b = 0
+            try:
+                ns_half, nm_b, thetas, zetas, dtheta, dzeta = self._prepare_K_cpp_grid()
+                if nm_b == 0:
+                    kmns = np.zeros((ns_half, 0), dtype=np.float64)
+                    kmnc = (
+                        np.zeros((ns_half, 0), dtype=np.float64) if self.asym else None
+                    )
+                else:
+                    array_shape = (ns_half, nm_b)
+                    size = self.comm.size
+                    rank = self.comm.rank
+                    first = rank * len(thetas) // size
+                    last = (rank + 1) * len(thetas) // size
+                    if self.asym:
+                        kmnc_buffer = np.empty(array_shape, dtype=np.float64)
+                    kmns_buffer = np.empty(array_shape, dtype=np.float64)
+                    kmns, kmnc = self._run_compute_K_cpp_local(
+                        array_shape,
+                        nm_b,
+                        thetas[first:last],
+                        zetas[first:last],
+                        dtheta,
+                        dzeta,
+                    )
+            except Exception as exc:
+                local_err = _encode_mpi_error(exc)
+            errs = self.comm.allgather(local_err)
+            first_err = next((e for e in errs if e is not None), None)
+            if first_err is not None:
+                raise _decode_mpi_error(first_err)
+            if nm_b == 0:
+                return kmns, kmnc
+            mpi_double = MPI.DOUBLE if MPI is not None else None
+            mpi_sum = MPI.SUM if MPI is not None else None
             if self.asym:
-                kmnc_buffer = allocate_aligned_and_padded_array(array_shape)
-            kmns_buffer = allocate_aligned_and_padded_array(array_shape)
-            thetas = thetas[first:last]
-            zetas = zetas[first:last]
+                self.comm.Allreduce([kmnc, mpi_double], kmnc_buffer, op=mpi_sum)
+                kmnc = kmnc_buffer
+            self.comm.Allreduce([kmns, mpi_double], kmns_buffer, op=mpi_sum)
+            kmns = kmns_buffer
+            return kmns[:, :nm_b], (kmnc[:, :nm_b] if self.asym else None)
 
-        dzmnsds_half = allocate_aligned_and_padded_array(array_shape)
-        drmncds_half = allocate_aligned_and_padded_array(array_shape)
-        dnumnsds_half = allocate_aligned_and_padded_array(array_shape)
-        bmnc_half = allocate_aligned_and_padded_array(array_shape)
-        rmnc_half = allocate_aligned_and_padded_array(array_shape)
-        zmns_half = allocate_aligned_and_padded_array(array_shape)
-        numns_half = allocate_aligned_and_padded_array(array_shape)
-        kmns = allocate_aligned_and_padded_array(array_shape)
+        ns_half, nm_b, thetas, zetas, dtheta, dzeta = self._prepare_K_cpp_grid()
+        if nm_b == 0:
+            kmns = np.zeros((ns_half, 0), dtype=np.float64)
+            kmnc = np.zeros((ns_half, 0), dtype=np.float64) if self.asym else None
+            return kmns, kmnc
+
+        kmns, kmnc = self._run_compute_K_cpp_local(
+            (ns_half, nm_b), nm_b, thetas, zetas, dtheta, dzeta
+        )
+        return kmns[:, :nm_b], (kmnc[:, :nm_b] if self.asym else None)
+
+    def _run_compute_K_cpp_local(self, array_shape, nm_b, thetas, zetas, dtheta, dzeta):
+        s_vals = self.s_half_ext
+        ns_half = array_shape[0]
+        # Prepend a zero-amplitude (0, 0) mode in the asymmetric path so index 0
+        # is guaranteed to be (0, 0) on both master and tiled C++ backends, and
+        # real modes at index 0 or duplicate (0, 0) modes get exact 0.5 scaling.
+        pad0 = 1 if self.asym else 0
+        call_shape = (ns_half, nm_b + pad0)
+        sl = slice(pad0, pad0 + nm_b)
+
+        rmnc_half = allocate_aligned_and_padded_array(call_shape)
+        drmncds_half = allocate_aligned_and_padded_array(call_shape)
+        zmns_half = allocate_aligned_and_padded_array(call_shape)
+        dzmnsds_half = allocate_aligned_and_padded_array(call_shape)
+        numns_half = allocate_aligned_and_padded_array(call_shape)
+        dnumnsds_half = allocate_aligned_and_padded_array(call_shape)
+        bmnc_half = allocate_aligned_and_padded_array(call_shape)
+        kmns = allocate_aligned_and_padded_array(call_shape)
+
+        bmnc_half[:, sl] = self.bmnc_splines(s_vals)
+        rmnc_half[:, sl] = self.rmnc_splines(s_vals)
+        zmns_half[:, sl] = self.zmns_splines(s_vals)
+        numns_half[:, sl] = self.numns_splines(s_vals)
+        dnumnsds_half[:, sl] = self.dnumnsds_splines(s_vals)
+        drmncds_half[:, sl] = self.drmncds_splines(s_vals)
+        dzmnsds_half[:, sl] = self.dzmnsds_splines(s_vals)
+
         if self.asym:
-            dzmncds_half = allocate_aligned_and_padded_array(array_shape)
-            drmnsds_half = allocate_aligned_and_padded_array(array_shape)
-            dnumncds_half = allocate_aligned_and_padded_array(array_shape)
-            bmns_half = allocate_aligned_and_padded_array(array_shape)
-            rmns_half = allocate_aligned_and_padded_array(array_shape)
-            zmnc_half = allocate_aligned_and_padded_array(array_shape)
-            numnc_half = allocate_aligned_and_padded_array(array_shape)
-            kmnc = allocate_aligned_and_padded_array(array_shape)
+            zmnc_half = allocate_aligned_and_padded_array(call_shape)
+            dzmncds_half = allocate_aligned_and_padded_array(call_shape)
+            numnc_half = allocate_aligned_and_padded_array(call_shape)
+            dnumncds_half = allocate_aligned_and_padded_array(call_shape)
+            bmns_half = allocate_aligned_and_padded_array(call_shape)
+            rmns_half = allocate_aligned_and_padded_array(call_shape)
+            drmnsds_half = allocate_aligned_and_padded_array(call_shape)
+            kmnc = allocate_aligned_and_padded_array(call_shape)
 
-        # Fill pre-allocated arrays to maintain alignment
-        # Only fill the actual data portion, not the padding
-        n_modes = len(self.xm_b)
-        bmnc_half[:, :n_modes] = self.bmnc_splines(self.s_half_ext)
-        rmnc_half[:, :n_modes] = self.rmnc_splines(self.s_half_ext)
-        zmns_half[:, :n_modes] = self.zmns_splines(self.s_half_ext)
-        numns_half[:, :n_modes] = self.numns_splines(self.s_half_ext)
+            bmns_half[:, sl] = self.bmns_splines(s_vals)
+            rmns_half[:, sl] = self.rmns_splines(s_vals)
+            zmnc_half[:, sl] = self.zmnc_splines(s_vals)
+            numnc_half[:, sl] = self.numnc_splines(s_vals)
+            dnumncds_half[:, sl] = self.dnumncds_splines(s_vals)
+            drmnsds_half[:, sl] = self.drmnsds_splines(s_vals)
+            dzmncds_half[:, sl] = self.dzmncds_splines(s_vals)
 
-        # For derivatives, use the pre-computed values directly
-        dnumnsds_vals = self.dnumnsds_splines(self.s_half_ext)
-        drmncds_vals = self.drmncds_splines(self.s_half_ext)
-        dzmnsds_vals = self.dzmnsds_splines(self.s_half_ext)
+        G_half = self.G_spline(s_vals)
+        I_half = self.I_spline(s_vals)
+        iota_half = self.iota_spline(s_vals)
 
-        dnumnsds_half[:, :n_modes] = dnumnsds_vals
-        drmncds_half[:, :n_modes] = drmncds_vals
-        dzmnsds_half[:, :n_modes] = dzmnsds_vals
-        if self.asym:
-            bmns_half[:, :n_modes] = self.bmns_splines(self.s_half_ext)
-            rmns_half[:, :n_modes] = self.rmns_splines(self.s_half_ext)
-            zmnc_half[:, :n_modes] = self.zmnc_splines(self.s_half_ext)
-            numnc_half[:, :n_modes] = self.numnc_splines(self.s_half_ext)
-
-            # For derivatives, use the pre-computed values directly
-            dnumncds_vals = self.dnumncds_splines(self.s_half_ext)
-            drmnsds_vals = self.drmnsds_splines(self.s_half_ext)
-            dzmncds_vals = self.dzmncds_splines(self.s_half_ext)
-
-            dnumncds_half[:, :n_modes] = dnumncds_vals
-            drmnsds_half[:, :n_modes] = drmnsds_vals
-            dzmncds_half[:, :n_modes] = dzmncds_vals
-
-        G_half = self.G_spline(self.s_half_ext)
-        I_half = self.I_spline(self.s_half_ext)
-        iota_half = self.iota_spline(self.s_half_ext)
-
-        xm_b = align_and_pad(self.xm_b)
-        xn_b = align_and_pad(self.xn_b)
+        xm_src = (
+            np.concatenate(([0.0], np.asarray(self.xm_b, dtype=np.float64)))
+            if self.asym
+            else self.xm_b
+        )
+        xn_src = (
+            np.concatenate(([0.0], np.asarray(self.xn_b, dtype=np.float64)))
+            if self.asym
+            else self.xn_b
+        )
+        xm_b = align_and_pad(xm_src)
+        xn_b = align_and_pad(xn_src)
 
         if self.asym:
             sopp.compute_kmnc_kmns(
@@ -2501,8 +2666,14 @@ class BoozerRadialInterpolant(BoozerMagneticField):
                 thetas,
                 zetas,
             )
-
-            kmnc = kmnc * dtheta * dzeta * self.nfp / self.psi0
+            kmnc_out = np.ascontiguousarray(kmnc[:, sl])
+            m0_n0 = (np.asarray(self.xm_b) == 0) & (np.asarray(self.xn_b) == 0)
+            if np.any(m0_n0):
+                kmnc_out[:, m0_n0] = kmnc[:, 0:1]
+            kmnc_out *= dtheta
+            kmnc_out *= dzeta
+            kmnc_out *= self.nfp
+            kmnc_out /= self.psi0
         else:
             sopp.compute_kmns(
                 kmns,
@@ -2521,58 +2692,398 @@ class BoozerRadialInterpolant(BoozerMagneticField):
                 thetas,
                 zetas,
             )
-        kmns = kmns * dtheta * dzeta * self.nfp / self.psi0
+            kmnc_out = None
+        kmns_out = np.ascontiguousarray(kmns[:, sl])
+        kmns_out *= dtheta
+        kmns_out *= dzeta
+        kmns_out *= self.nfp
+        kmns_out /= self.psi0
+        return kmns_out, kmnc_out
+
+    def compute_K(self):
+        r"""Compute the Boozer radial interpolant :math:`K` on the half grid.
+
+        When the mode array maps one-to-one onto the uniform
+        ``(4*mpol+2, 4*ntor+2)`` angular grid, ``K`` is computed in small
+        surface batches via real 2D FFTs (``scipy.fft.irfft2`` / ``rfft2``)
+        and cylindrical metric invariance
+        ``dX_a dX_s + dY_a dY_s = dR_a dR_s + R^2 dphi_a dphi_s`` so ``nu``,
+        ``cos(phi)``, and ``sin(phi)`` cancel identically. Non-canonical mode
+        arrays fall back to the C++ DFT.
+        """
+        mode_err = None
+        mode_data = None
+        ns_half = 0
+        nm_b_preflight = 0
+        try:
+            ns_half = len(self.s_half_ext)
+            if ns_half == 0:
+                raise ValueError("s_half_ext must be non-empty when computing K")
+            xm_arr = np.asarray(self.xm_b)
+            xn_arr = np.asarray(self.xn_b)
+            if xm_arr.ndim != 1 or xn_arr.ndim != 1 or xm_arr.shape != xn_arr.shape:
+                raise ValueError(
+                    f"xm_b and xn_b must be 1D arrays of equal length, "
+                    f"got shapes {xm_arr.shape} and {xn_arr.shape}"
+                )
+            nm_b_preflight = int(xm_arr.shape[0])
+            mode_data = self._fft_mode_indices()
+        except Exception as exc:
+            if self.comm is None:
+                raise
+            mode_err = _encode_mpi_error(exc)
         if self.comm is not None:
+            sig = (bool(self.asym), int(ns_half), nm_b_preflight)
+            mode_statuses = self.comm.allgather((mode_err, mode_data is None, sig))
+            first_mode_err = next(
+                (e for e, _, _ in mode_statuses if e is not None), None
+            )
+            if first_mode_err is not None:
+                raise _decode_mpi_error(first_mode_err)
+            sigs = {s for _, _, s in mode_statuses}
+            if len(sigs) > 1:
+                raise ValueError(
+                    "compute_K requires identical (asym, ns_half, nm_b) across "
+                    f"MPI ranks; got {sorted(sigs)}"
+                )
+            use_cpp = any(is_cpp for _, is_cpp, _ in mode_statuses)
+        else:
+            use_cpp = mode_data is None
+        if use_cpp:
+            kmns, kmnc = self._compute_K_cpp()
+            self._store_K_splines(kmns, kmnc)
+            return
+
+        xm, q, ntheta, nzeta = mode_data
+        nm_b = len(xm)
+
+        local_err = None
+        kmns_local = None
+        kmnc_local = None
+        kmns = None
+        kmnc = None
+        counts = None
+        displs = None
+        try:
+            if self.comm is not None:
+                size = self.comm.size
+                rank = self.comm.rank
+                first = rank * ns_half // size
+                last = (rank + 1) * ns_half // size
+                if rank == 0:
+                    kmns = np.empty((ns_half, nm_b), dtype=np.float64)
+                    kmnc = (
+                        np.empty((ns_half, nm_b), dtype=np.float64)
+                        if self.asym
+                        else None
+                    )
+                    counts = [
+                        (((r + 1) * ns_half // size) - (r * ns_half // size)) * nm_b
+                        for r in range(size)
+                    ]
+                    displs = [(r * ns_half // size) * nm_b for r in range(size)]
+            else:
+                first, last = 0, ns_half
+            kmns_local, kmnc_local = self._compute_K_fft_local(
+                xm, q, ntheta, nzeta, first, last
+            )
+        except Exception as exc:
+            if self.comm is None:
+                raise
+            local_err = _encode_mpi_error(exc)
+
+        if self.comm is not None:
+            errs = self.comm.allgather(local_err)
+            first_err = next((e for e in errs if e is not None), None)
+            if first_err is not None:
+                raise _decode_mpi_error(first_err)
+            mpi_double = MPI.DOUBLE if MPI is not None else None
+            recv_s = [kmns, counts, displs, mpi_double] if self.comm.rank == 0 else None
+            self.comm.Gatherv([kmns_local, mpi_double], recv_s, root=0)
             if self.asym:
-                self.comm.Allreduce([kmnc, MPI.DOUBLE], kmnc_buffer, op=MPI.SUM)
-                kmnc = kmnc_buffer
-            self.comm.Allreduce([kmns, MPI.DOUBLE], kmns_buffer, op=MPI.SUM)
-            kmns = kmns_buffer
-        if self.proc0:
-            n_modes_actual = len(self.xm_b)  # Get actual number of modes
-            self.kmns_splines = []
+                recv_c = (
+                    [kmnc, counts, displs, mpi_double] if self.comm.rank == 0 else None
+                )
+                self.comm.Gatherv([kmnc_local, mpi_double], recv_c, root=0)
+        else:
+            kmns = kmns_local
+            kmnc = kmnc_local
+
+        self._store_K_splines(kmns, kmnc)
+
+    def _compute_K_fft_local(self, xm, q, ntheta, nzeta, first, last):
+        nm_b = len(xm)
+        n_local = last - first
+        kmns_local = np.empty((n_local, nm_b), dtype=np.float64)
+        kmnc_local = np.empty((n_local, nm_b), dtype=np.float64) if self.asym else None
+
+        # Half-spectrum irfft2 layout: axis 1 is zeta (length nzeta), axis 2 is
+        # theta (length ntheta, half-length nhalf = ntheta // 2 + 1). Since all
+        # xm >= 0 and xm < ntheta // 2, modes with xm > 0 are conjugated
+        # automatically by irfft2; modes with xm == 0 and q != 0 populate both
+        # p = (-q) % nzeta and p_conj = q % nzeta with conjugate entries.
+        n_pts = ntheta * nzeta
+        nhalf = ntheta // 2 + 1
+        p_idx = np.mod(-q, nzeta)
+        p_conj = np.mod(q, nzeta)
+        mpos = xm > 0
+        m0_n0 = (xm == 0) & (q == 0)
+        m0_nz = (xm == 0) & (q != 0)
+        has_mpos = bool(np.any(mpos))
+        has_m0_n0 = bool(np.any(m0_n0))
+        has_m0_nz = bool(np.any(m0_nz))
+        p_mpos = p_idx[mpos]
+        m_mpos = xm[mpos]
+        p_m0_nz = p_idx[m0_nz]
+        pc_m0_nz = p_conj[m0_nz]
+
+        xmf = xm.astype(np.float64)
+        xnf = (q * int(self.nfp)).astype(np.float64)
+        workers = _get_fft_workers(self.comm)
+
+        # SciPy's ducc0 backend parses raw OMP_NUM_THREADS/DUCC0_NUM_THREADS
+        # strings even when workers is passed explicitly and raises RuntimeError
+        # on valid OpenMP thread lists such as "2,1". Probe once and fall back
+        # to numpy.fft (PocketFFT) without mutating process environment state.
+        try:
+            fft.rfft2(
+                np.zeros((1, 2, 2), dtype=np.float64), axes=(1, 2), workers=workers
+            )
+
+            def irfft2_fn(arr, shape):
+                return fft.irfft2(
+                    arr, s=shape, axes=(1, 2), norm="forward", workers=workers
+                )
+
+            def rfft2_fn(arr):
+                return fft.rfft2(arr, axes=(1, 2), workers=workers)
+        except RuntimeError:
+
+            def irfft2_fn(arr, shape):
+                return np.fft.irfft2(arr, s=shape, axes=(1, 2), norm="forward")
+
+            def rfft2_fn(arr):
+                return np.fft.rfft2(arr, axes=(1, 2))
+
+        chunk = 4
+        half_grid = np.empty((chunk, nzeta, nhalf), dtype=np.complex128)
+        # Normalization: dtheta * dzeta * nfp / (2*pi^2 * psi0) = 2 / (n_pts * psi0),
+        # with half weight 1 / (n_pts * psi0) for the (m=0, n=0) cosine mode.
+        sin_scale = 2.0 / (n_pts * self.psi0)
+        cos_scale = np.where(m0_n0, 1.0, 2.0) / (n_pts * self.psi0)
+
+        def synth(c_coeff, s_coeff):
+            """Synthesize sum (c*cos + s*sin)(m*theta - n*zeta) via irfft2."""
+            nsurf = c_coeff.shape[0] if c_coeff is not None else s_coeff.shape[0]
+            buf = half_grid[:nsurf]
+            buf.fill(0.0)
+            if c_coeff is None:
+                if has_mpos:
+                    buf[:, p_mpos, m_mpos] = -0.5j * s_coeff[:, mpos]
+                if has_m0_nz:
+                    v = -0.5j * s_coeff[:, m0_nz]
+                    buf[:, p_m0_nz, 0] += v
+                    buf[:, pc_m0_nz, 0] -= v
+            elif s_coeff is None:
+                if has_mpos:
+                    buf[:, p_mpos, m_mpos] = 0.5 * c_coeff[:, mpos]
+                if has_m0_nz:
+                    v = 0.5 * c_coeff[:, m0_nz]
+                    buf[:, p_m0_nz, 0] += v
+                    buf[:, pc_m0_nz, 0] += v
+                if has_m0_n0:
+                    buf[:, 0, 0] += c_coeff[:, m0_n0].sum(axis=1)
+            else:
+                if has_mpos:
+                    buf[:, p_mpos, m_mpos] = 0.5 * (
+                        c_coeff[:, mpos] - 1j * s_coeff[:, mpos]
+                    )
+                if has_m0_nz:
+                    v = 0.5 * (c_coeff[:, m0_nz] - 1j * s_coeff[:, m0_nz])
+                    buf[:, p_m0_nz, 0] += v
+                    buf[:, pc_m0_nz, 0] += np.conj(v)
+                if has_m0_n0:
+                    buf[:, 0, 0] += c_coeff[:, m0_n0].sum(axis=1)
+            return irfft2_fn(buf, (nzeta, ntheta))
+
+        for start in range(first, last, chunk):
+            stop = min(start + chunk, last)
+            loc0 = start - first
+            loc1 = stop - first
+            s = self.s_half_ext[start:stop]
+
+            rmnc = self.rmnc_splines(s)
+            zmns = self.zmns_splines(s)
+            numns = self.numns_splines(s)
+            bmnc = self.bmnc_splines(s)
+            if self.asym:
+                rmns = self.rmns_splines(s)
+                zmnc = self.zmnc_splines(s)
+                numnc = self.numnc_splines(s)
+                bmns = self.bmns_splines(s)
+            else:
+                rmns = zmnc = numnc = bmns = None
+
+            # Cylindrical metric invariance:
+            # dX_a dX_s + dY_a dY_s = dR_a dR_s + R^2 dphi_a dphi_s
+            R = synth(rmnc, rmns)
+            dphids = synth(
+                self.dnumncds_splines(s) if self.asym else None,
+                self.dnumnsds_splines(s),
+            )
+            dphids *= -1.0
+            r2_dphids = (R * R) * dphids
+            del R, dphids
+
+            dphidth = synth(xmf * numns, -xmf * numnc if self.asym else None)
+            dphidth *= -1.0
+            gstheta = r2_dphids * dphidth
+            del dphidth
+
+            dphidz = synth(-xnf * numns, xnf * numnc if self.asym else None)
+            dphidz *= -1.0
+            dphidz += 1.0  # 1 - dnudz = dphidz
+            gszeta = r2_dphids * dphidz
+            del dphidz, r2_dphids
+
+            dRds = synth(
+                self.drmncds_splines(s),
+                self.drmnsds_splines(s) if self.asym else None,
+            )
+            dRdth = synth(xmf * rmns if self.asym else None, -xmf * rmnc)
+            gstheta += dRdth * dRds
+            del dRdth
+            dRdz = synth(-xnf * rmns if self.asym else None, xnf * rmnc)
+            gszeta += dRdz * dRds
+            del dRdz, dRds
+
+            dZds = synth(
+                self.dzmncds_splines(s) if self.asym else None,
+                self.dzmnsds_splines(s),
+            )
+            dZdth = synth(xmf * zmns, -xmf * zmnc if self.asym else None)
+            gstheta += dZdth * dZds
+            del dZdth
+            dZdz = synth(-xnf * zmns, xnf * zmnc if self.asym else None)
+            gszeta += dZdz * dZds
+            del dZdz, dZds
+
+            # K = (iota * gstheta + gszeta) / ((G + iota * I) / B^2)
+            iota_1d = self.iota_spline(s)
+            G_1d = self.G_spline(s)
+            I_1d = self.I_spline(s)
+            g_plus_iota_i_1d = G_1d + iota_1d * I_1d
+            gszeta += iota_1d[:, None, None] * gstheta
+            del gstheta
+            B = synth(bmnc, bmns)
+            B *= B
+            sqrtg = g_plus_iota_i_1d[:, None, None] / B
+            del B
+            gszeta /= sqrtg
+            del sqrtg
+
+            F = rfft2_fn(gszeta)
+            del gszeta
+            coeffs = F[:, p_idx, xm]
+            del F
+
+            kmns_local[loc0:loc1] = -coeffs.imag * sin_scale
+            if self.asym:
+                kmnc_local[loc0:loc1] = coeffs.real * cos_scale
+        return kmns_local, kmnc_local
+
+    def _store_K_splines(self, kmns, kmnc):
+        if self.comm is not None and self.comm.rank != 0:
+            ok, info = self.comm.bcast(None, root=0)
+            if not ok:
+                raise _decode_mpi_error(info)
+            nbytes = info
+            alloc_err = None
+            buf = None
+            try:
+                buf = np.empty(nbytes, dtype=np.uint8)
+            except Exception as exc:
+                alloc_err = _encode_mpi_error(exc)
+            alloc_errs = self.comm.allgather(alloc_err)
+            first_alloc_err = next((e for e in alloc_errs if e is not None), None)
+            if first_alloc_err is not None:
+                raise _decode_mpi_error(first_alloc_err)
+            if nbytes > 0:
+                mpi_byte = MPI.BYTE if MPI is not None else None
+                chunk_bytes = 1 << 30
+                for off in range(0, nbytes, chunk_bytes):
+                    end = min(off + chunk_bytes, nbytes)
+                    self.comm.Bcast([buf[off:end], mpi_byte], root=0)
+            payload = pickle.loads(memoryview(buf))
+            if self.asym:
+                self.kmns_splines, self.kmnc_splines = payload
+            else:
+                self.kmns_splines = payload
+            return
+
+        payload_io = None
+        try:
+            n_modes_actual = len(self.xm_b)
             if self.enforce_qs:
-                kmns_filtered = kmns.copy()
-                kmns_filtered[
-                    self.helicity_M * self.xn_b != self.helicity_N * self.xm_b
-                ] = 0
-                self.kmns_splines = make_interp_spline(
-                    self.s_half_ext,
-                    kmns_filtered[:, :n_modes_actual],
-                    k=self.order,
-                    axis=0,
+                mask = self.helicity_M * self.xn_b != self.helicity_N * self.xm_b
+                kmns_filtered = kmns[:, :n_modes_actual].copy()
+                kmns_filtered[:, mask] = 0
+                kmns_splines = make_interp_spline(
+                    self.s_half_ext, kmns_filtered, k=self.order, axis=0
                 )
             else:
-                self.kmns_splines = make_interp_spline(
+                kmns_splines = make_interp_spline(
                     self.s_half_ext,
                     kmns[:, :n_modes_actual],
                     k=self.order,
                     axis=0,
                 )
-
+            kmnc_splines = None
             if self.asym:
                 if self.enforce_qs:
-                    kmnc_filtered = kmnc.copy()
-                    kmnc_filtered[
-                        self.helicity_M * self.xn_b != self.helicity_N * self.xm_b
-                    ] = 0
-                    self.kmnc_splines = make_interp_spline(
-                        self.s_half_ext,
-                        kmnc_filtered[:, :n_modes_actual],
-                        k=self.order,
-                        axis=0,
+                    mask = self.helicity_M * self.xn_b != self.helicity_N * self.xm_b
+                    kmnc_filtered = kmnc[:, :n_modes_actual].copy()
+                    kmnc_filtered[:, mask] = 0
+                    kmnc_splines = make_interp_spline(
+                        self.s_half_ext, kmnc_filtered, k=self.order, axis=0
                     )
                 else:
-                    self.kmnc_splines = make_interp_spline(
+                    kmnc_splines = make_interp_spline(
                         self.s_half_ext,
                         kmnc[:, :n_modes_actual],
                         k=self.order,
                         axis=0,
                     )
+            if self.comm is not None:
+                payload = (kmns_splines, kmnc_splines) if self.asym else kmns_splines
+                payload_io = io.BytesIO()
+                pickle.dump(payload, payload_io, protocol=pickle.HIGHEST_PROTOCOL)
+        except Exception as exc:
+            if self.comm is not None:
+                self.comm.bcast((False, _encode_mpi_error(exc)), root=0)
+            raise
+        self.kmns_splines = kmns_splines
+        if self.asym:
+            self.kmnc_splines = kmnc_splines
         if self.comm is not None:
-            self.kmns_splines = self.comm.bcast(self.kmns_splines, root=0)
-            if self.asym:
-                self.kmnc_splines = self.comm.bcast(self.kmnc_splines, root=0)
+            view = payload_io.getbuffer()
+            nbytes = len(view)
+            self.comm.bcast((True, nbytes), root=0)
+            alloc_errs = self.comm.allgather(None)
+            first_alloc_err = next((e for e in alloc_errs if e is not None), None)
+            if first_alloc_err is not None:
+                view.release()
+                raise _decode_mpi_error(first_alloc_err)
+            try:
+                if nbytes > 0:
+                    buf = np.frombuffer(view, dtype=np.uint8)
+                    mpi_byte = MPI.BYTE if MPI is not None else None
+                    chunk_bytes = 1 << 30
+                    for off in range(0, nbytes, chunk_bytes):
+                        end = min(off + chunk_bytes, nbytes)
+                        self.comm.Bcast([buf[off:end], mpi_byte], root=0)
+            finally:
+                view.release()
 
     def _K_impl(self, K):
         K[:, 0] = 0.0

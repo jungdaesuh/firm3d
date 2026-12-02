@@ -1,12 +1,14 @@
 import functools
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from scipy.interpolate import InterpolatedUnivariateSpline
 from scipy.io import netcdf_file
 from scipy.optimize import minimize
 
+import firm3dpp as sopp
 from firm3d._core.util import align_and_pad, allocate_aligned_and_padded_array
 from firm3d.field.boozermagneticfield import (
     BoozerAnalytic,
@@ -1445,6 +1447,168 @@ class TestingBoozerRadialInterpolantSums(unittest.TestCase):
                 assert np.allclose(
                     modB, self._modB_directly(bri, points), rtol=1e-12, atol=1e-11
                 )
+
+
+class TestingBoozerRadialInterpolantComputeK(unittest.TestCase):
+    """
+    compute_K against the C++ DFT kernels on a shipped equilibrium.  The MPI
+    test only exercises multiple ranks under, e.g.,
+    mpirun -n 2 python -m pytest tests/field/test_boozermagneticfields.py
+    """
+
+    # Synthetic asymmetric harmonics: (new spline, symmetric spline it scales)
+    ASYM_SPLINES = (
+        ("rmns_splines", "rmnc_splines"),
+        ("zmnc_splines", "zmns_splines"),
+        ("numnc_splines", "numns_splines"),
+        ("bmns_splines", "bmnc_splines"),
+        ("drmnsds_splines", "drmncds_splines"),
+        ("dzmncds_splines", "dzmnsds_splines"),
+        ("dnumncds_splines", "dnumnsds_splines"),
+    )
+    SYM_SPLINES = tuple(base for _, base in ASYM_SPLINES)
+
+    @staticmethod
+    def _load(asym, comm=None):
+        path = TEST_DIR / ".." / ".." / "examples" / "inputs"
+        bri = BoozerRadialInterpolant(
+            str((path / "boozmn_aten_rescaled_low_res.nc").resolve()),
+            order=3,
+            no_K=True,
+            comm=comm,
+        )
+        # A few surfaces, including both ends, keep the C++ reference cheap
+        index = np.linspace(0, len(bri.s_half_ext) - 1, 6).astype(int)
+        bri.s_half_ext = bri.s_half_ext[index]
+        if asym:
+            rng = np.random.default_rng(3)
+            for name, base in TestingBoozerRadialInterpolantComputeK.ASYM_SPLINES:
+                weights = 0.02 * rng.uniform(-1, 1, len(bri.xm_b))
+                spline = getattr(bri, base)
+                setattr(bri, name, lambda s, f=spline, w=weights: f(s) * w)
+            bri.asym = True
+        return bri
+
+    @classmethod
+    def _select_modes(cls, bri, index):
+        """Restrict, repeat, or reorder the Fourier modes of ``bri``."""
+        names = list(cls.SYM_SPLINES)
+        if bri.asym:
+            names += [name for name, _ in cls.ASYM_SPLINES]
+        for name in names:
+            spline = getattr(bri, name)
+            setattr(bri, name, lambda s, f=spline: f(s)[:, index])
+        bri.xm_b = np.asarray(bri.xm_b)[index]
+        bri.xn_b = np.asarray(bri.xn_b)[index]
+
+    @staticmethod
+    def _values(bri):
+        """K harmonics on the half grid as (kmns,) or (kmns, kmnc)."""
+        splines = [bri.kmns_splines]
+        if bri.asym:
+            splines.append(bri.kmnc_splines)
+        return [spline(bri.s_half_ext) for spline in splines]
+
+    def _compute(self, bri, expect_cpp):
+        """Run compute_K, checking whether the C++ kernel was used."""
+        name = "compute_kmnc_kmns" if bri.asym else "compute_kmns"
+        with mock.patch.object(sopp, name, wraps=getattr(sopp, name)) as spy:
+            bri.compute_K()
+        self.assertEqual(spy.called, expect_cpp)
+        return self._values(bri)
+
+    def _assert_close(self, actual, expected):
+        self.assertEqual(len(actual), len(expected))
+        for a, e in zip(actual, expected):
+            self.assertEqual(a.shape, e.shape)
+            scale = max(1.0, np.max(np.abs(e)))
+            np.testing.assert_allclose(a, e, rtol=0, atol=1e-13 * scale)
+
+    @staticmethod
+    def _reference(bri):
+        kmns, kmnc = bri._compute_K_cpp()
+        return [kmns, kmnc] if bri.asym else [kmns]
+
+    def test_fft_matches_cpp(self):
+        for asym in [False, True]:
+            with self.subTest(asym=asym):
+                bri = self._load(asym)
+                self.assertEqual((bri.xm_b[0], bri.xn_b[0]), (0, 0))
+                expected = self._reference(bri)
+                self.assertGreater(np.max(np.abs(expected[0])), 0)
+                self._assert_close(self._compute(bri, expect_cpp=False), expected)
+
+    def test_axisymmetric_and_enforce_qs(self):
+        """enforce_qs zeroes non-symmetric modes (columns), not surfaces."""
+        # (axisymmetric, helicity_M, helicity_N in units of nfp)
+        cases = [(False, 1, 0), (True, 1, 0), (True, 0, 1)]
+        for asym in [False, True]:
+            for axisymmetric, helicity_M, n_periods in cases:
+                with self.subTest(
+                    asym=asym, axisymmetric=axisymmetric, M=helicity_M, N=n_periods
+                ):
+                    bri = self._load(asym)
+                    if axisymmetric:
+                        self._select_modes(bri, np.flatnonzero(bri.xn_b == 0))
+                        bri.ntor = 0
+                    unfiltered = self._reference(bri)
+                    self._assert_close(self._compute(bri, expect_cpp=False), unfiltered)
+
+                    bri.enforce_qs = True
+                    bri.helicity_M = helicity_M
+                    bri.helicity_N = n_periods * bri.nfp
+                    removed = helicity_M * bri.xn_b != bri.helicity_N * bri.xm_b
+                    expected = [np.where(removed, 0, k) for k in unfiltered]
+                    self._assert_close(self._compute(bri, expect_cpp=False), expected)
+
+    def test_reordered_modes(self):
+        """Moving (m=0, n=0) away from index 0 only permutes the result."""
+        for asym in [False, True]:
+            with self.subTest(asym=asym):
+                bri = self._load(asym)
+                expected = self._reference(bri)
+                order = np.random.default_rng(5).permutation(len(bri.xm_b))
+                self.assertNotEqual(order[0], 0)
+                self._select_modes(bri, order)
+                self._assert_close(
+                    self._compute(bri, expect_cpp=False),
+                    [k[:, order] for k in expected],
+                )
+
+    def test_non_canonical_modes_fall_back_to_cpp(self):
+        for asym in [False, True]:
+            for case in ["duplicate", "out_of_band"]:
+                with self.subTest(asym=asym, case=case):
+                    bri = self._load(asym)
+                    if case == "duplicate":
+                        nmodes = len(bri.xm_b)
+                        self._select_modes(bri, np.r_[np.arange(nmodes), 1])
+                    else:
+                        # The angular grid can no longer resolve the largest m
+                        bri.mpol = (int(np.max(bri.xm_b)) - 1) // 2
+                    expected = self._reference(bri)
+                    self._assert_close(self._compute(bri, expect_cpp=True), expected)
+
+    @unittest.skipIf(comm is None, "mpi4py is not available")
+    def test_mpi_matches_serial_on_every_rank(self):
+        for asym in [False, True]:
+            with self.subTest(asym=asym):
+                bri = self._load(asym, comm=comm)
+                bri.comm = None
+                serial = self._compute(bri, expect_cpp=False)
+                bri.comm = comm
+                bri.kmns_splines = bri.kmnc_splines = None
+                self._assert_close(self._compute(bri, expect_cpp=False), serial)
+
+    @unittest.skipIf(comm is None, "mpi4py is not available")
+    def test_mpi_error_on_one_rank_raises_on_all(self):
+        bri = self._load(False, comm=comm)
+        if comm.rank == comm.size - 1:
+            bri.bmnc_splines = mock.Mock(side_effect=ValueError("bad surface"))
+        with self.assertRaisesRegex(ValueError, "bad surface"):
+            bri.compute_K()
+        # The communicator is still usable: no rank was left in a collective
+        self.assertEqual(comm.allreduce(1), comm.size)
 
 
 class TestingBoozerSplineField(unittest.TestCase):
