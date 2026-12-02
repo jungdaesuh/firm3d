@@ -5,6 +5,8 @@ __all__ = [
     "trace_particles_boozer_with_collisions_gpu",
     "trace_particles_cartesian_gpu",
     "trace_particles_cartesian_with_collisions_gpu",
+    "trace_poincare_boozer_gpu",
+    "trace_poincare_boozer_perturbed_gpu",
     "save_trajectories_boozer_gpu",
     "save_trajectories_cartesian_gpu",
 ]
@@ -782,14 +784,353 @@ def _prepare_backgrounds(backgrounds, mass, charge, collisionless_entry_point):
     if isinstance(backgrounds, ThermalBackground):
         backgrounds = [backgrounds]
     if len(backgrounds) == 0:
-        raise ValueError(
-            f"backgrounds is empty; use {collisionless_entry_point} for a "
-            "collisionless trace"
+        hint = (
+            "pass backgrounds=None"
+            if collisionless_entry_point is None
+            else f"use {collisionless_entry_point}"
         )
+        raise ValueError(f"backgrounds is empty; {hint} for a collisionless trace")
     _validate_species_count(backgrounds)
     cpp_backgrounds = [b._to_cpp() for b in backgrounds]
     _validate_coulomb_log(cpp_backgrounds, float(mass), float(charge))
     return cpp_backgrounds
+
+
+def _check_poincare_inputs(
+    stz_inits, parallel_speeds, tmax, mass, charge, tol, max_hits
+):
+    """Validate the arguments shared by the batched Poincare helpers."""
+    stz = np.ascontiguousarray(stz_inits, dtype=np.float64)
+    if stz.ndim != 2 or stz.shape[1] != 3:
+        raise ValueError(
+            f"initial positions must have shape (nparticles, 3), got {stz.shape}"
+        )
+    if stz.size > 0 and not np.all(np.isfinite(stz)):
+        raise ValueError("initial positions contain NaN or infinite values")
+    nparticles = stz.shape[0]
+    if nparticles > 0 and np.any(stz[:, 0] < 0.0):
+        raise ValueError("initial s coordinates must be non-negative")
+    vpar = np.ascontiguousarray(parallel_speeds, dtype=np.float64)
+    if vpar.shape != (nparticles,):
+        raise ValueError(
+            f"parallel_speeds must have shape ({nparticles},), got {vpar.shape}"
+        )
+    if vpar.size > 0 and not np.all(np.isfinite(vpar)):
+        raise ValueError("parallel_speeds contains NaN or infinite values")
+    if np.ndim(tmax) == 0:
+        tmax_scalar = float(tmax)
+        if not np.isfinite(tmax_scalar) or tmax_scalar < 0.0:
+            raise ValueError(f"tmax must be finite and non-negative, got {tmax}")
+    tmax_arr = np.ascontiguousarray(
+        _per_particle(tmax, nparticles, np.float64, None), dtype=np.float64
+    )
+    if tmax_arr.shape != (nparticles,):
+        raise ValueError(
+            f"tmax must be a scalar or have shape ({nparticles},), "
+            f"got {tmax_arr.shape}"
+        )
+    if nparticles > 0 and (
+        not np.all(np.isfinite(tmax_arr)) or np.any(tmax_arr < 0.0)
+    ):
+        raise ValueError("tmax must contain finite non-negative values")
+    _check_finite_scalar("mass", mass)
+    if not np.isfinite(charge) or charge == 0.0:
+        raise ValueError(f"charge must be finite and non-zero, got {charge}")
+    _check_finite_scalar("tol", tol)
+    if isinstance(max_hits, bool) or not isinstance(max_hits, (int, np.integer)):
+        raise TypeError(f"max_hits must be an integer, got {type(max_hits).__name__}")
+    max_hits = int(max_hits)
+    if max_hits < 0:
+        raise ValueError(f"max_hits must be non-negative, got {max_hits}")
+    return stz, vpar, tmax_arr, nparticles, max_hits
+
+
+def _launch_poincare(
+    cfield,
+    x_inits,
+    parallel_speeds,
+    tmax,
+    mass,
+    charge,
+    vtotal,
+    tol,
+    phases,
+    n_zetas,
+    m_thetas,
+    omegas,
+    vpars,
+    max_hits,
+    s_min,
+    s_max,
+    phases_stop,
+    vpars_stop,
+    mu_in,
+    backgrounds,
+    rng_seed,
+):
+    """
+    One batched Poincare launch in an equilibrium or perturbed field, from
+    pseudo-Cartesian initial conditions. Returns the kernel's
+    (endpoints, hits, hit_counts) as numpy arrays; the batch is passed through
+    even when empty so the C++ side still validates the crossing configuration.
+    """
+    _check_finite_scalar("vtotal", vtotal)
+    nparticles = x_inits.shape[0]
+    kwargs = {
+        "quad_pts": None,
+        "srange": cfield.srange,
+        "trange": cfield.trange,
+        "zrange": cfield.zrange,
+        "stz_init": x_inits,
+        "m": mass,
+        "q": charge,
+        "vtotal": vtotal,
+        "vtang": parallel_speeds,
+        "tmax": tmax,
+        "tol": tol,
+        "dt_in": _per_particle(None, nparticles, np.float64, -1.0),
+        "psi0": cfield.psi0,
+        "nparticles": nparticles,
+        "phases": [float(p) for p in phases],
+        "n_zetas": [float(v) for v in n_zetas],
+        "m_thetas": [float(v) for v in m_thetas],
+        "omegas": [float(v) for v in omegas],
+        "vpars": [float(v) for v in vpars],
+        "max_hits": int(max_hits),
+        "s_min": float(s_min),
+        "s_max": float(s_max),
+        "phases_stop": bool(phases_stop),
+        "vpars_stop": bool(vpars_stop),
+    }
+    if isinstance(cfield, CatapultPerturbedBoozerField):
+        kwargs.update(
+            saw_omega=cfield.saw_omega,
+            saw_srange=cfield.saw_srange,
+            saw_m=cfield.saw_m,
+            saw_n=cfield.saw_n,
+            saw_phihats=cfield.saw_phihats,
+            saw_nharmonics=cfield.saw_nharmonics,
+            mu_in=mu_in,
+        )
+        if backgrounds is None:
+            trace = (
+                firm3dpp.boozer_saw_poincare_gpu_tracing
+                if cfield.vacuum
+                else firm3dpp.boozer_saw_nok_poincare_gpu_tracing
+            )
+        else:
+            kwargs["backgrounds"] = backgrounds
+            kwargs["rng_seed"] = int(rng_seed)
+            trace = (
+                firm3dpp.boozer_saw_collision_poincare_gpu_tracing
+                if cfield.vacuum
+                else firm3dpp.boozer_saw_nok_collision_poincare_gpu_tracing
+            )
+    elif backgrounds is None:
+        kwargs["mu_in"] = mu_in
+        kwargs["vacuum"] = cfield.vacuum
+        trace = firm3dpp.boozer_poincare_gpu_tracing
+    else:
+        kwargs["backgrounds"] = backgrounds
+        kwargs["vacuum"] = cfield.vacuum
+        kwargs["rng_seed"] = int(rng_seed)
+        trace = firm3dpp.boozer_collision_poincare_gpu_tracing
+    mark_cuda_initialized()
+    with cfield._launch_quad_pts() as quad_pts:
+        kwargs["quad_pts"] = quad_pts
+        endpoints, hits, counts = trace(**kwargs)
+    return (
+        _to_boozer(np.array(endpoints, dtype=np.float64, copy=True)),
+        np.asarray(hits, dtype=np.float64),
+        np.asarray(counts, dtype=np.int32),
+    )
+
+
+def trace_poincare_boozer_gpu(
+    field,
+    stz_inits,
+    parallel_speeds,
+    *,
+    tmax=1e-2,
+    mass=ALPHA_PARTICLE_MASS,
+    charge=ALPHA_PARTICLE_CHARGE,
+    Ekin=FUSION_ALPHA_PARTICLE_ENERGY,
+    tol=1e-9,
+    phases=(),
+    n_zetas=(),
+    m_thetas=(),
+    omegas=(),
+    vpars=(),
+    max_hits=500,
+    s_min=0.0,
+    s_max=1.0,
+    phases_stop=False,
+    vpars_stop=False,
+    backgrounds=None,
+    rng_seed=0,
+):
+    """
+    Record Poincare crossings in an equilibrium field in one batched launch.
+
+    Returns (endpoints, hits, hit_counts): endpoints has seven Boozer columns
+    [t, s, theta, zeta, v_par, dt, mu] (eight with collisions, appending v)
+    matching trace_particles_boozer_gpu (theta is wrapped to [-pi, pi] and
+    zeta is wrapped after any accepted step, while zero-duration particles
+    retain their input zeta); hits is (nparticles, max_hits, 7) with rows
+    [t_hit, hit_idx, s, theta, zeta, v_par, mu] holding continuous unwrapped
+    theta and zeta; hit_counts holds the number of rows written per particle.
+    An empty batch is passed through so the crossing configuration is still
+    validated.
+    """
+    if not isinstance(field, CatapultBoozerField):
+        raise TypeError(
+            f"field must be a CatapultBoozerField, got {type(field).__name__}"
+        )
+    if field.dtype != np.float64:
+        raise ValueError(
+            "Poincare tracing runs in double precision; build the field with "
+            "precision='double'"
+        )
+    stz, vpar, tmax_arr, nparticles, max_hits = _check_poincare_inputs(
+        stz_inits, parallel_speeds, tmax, mass, charge, tol, max_hits
+    )
+    _check_finite_scalar("Ekin", Ekin)
+    vtotal = _vtotal(Ekin, mass)
+    if nparticles > 0:
+        _validate_parallel_speeds(vpar, vtotal)
+    cpp_backgrounds = (
+        None
+        if backgrounds is None
+        else _prepare_backgrounds(backgrounds, mass, charge, None)
+    )
+    return _launch_poincare(
+        field,
+        _to_pseudo_cartesian(stz, np.float64),
+        vpar,
+        tmax_arr,
+        mass,
+        charge,
+        vtotal,
+        tol,
+        phases,
+        n_zetas,
+        m_thetas,
+        omegas,
+        vpars,
+        max_hits,
+        s_min,
+        s_max,
+        phases_stop,
+        vpars_stop,
+        _per_particle(None, nparticles, np.float64, -1.0),
+        cpp_backgrounds,
+        rng_seed,
+    )
+
+
+def trace_poincare_boozer_perturbed_gpu(
+    perturbed_field,
+    stz_inits,
+    parallel_speeds,
+    mus,
+    *,
+    tmax=1e-2,
+    mass=ALPHA_PARTICLE_MASS,
+    charge=ALPHA_PARTICLE_CHARGE,
+    Ekin=None,
+    tol=1e-9,
+    phases=(),
+    n_zetas=(),
+    m_thetas=(),
+    omegas=(),
+    vpars=(),
+    max_hits=500,
+    s_min=0.0,
+    s_max=1.0,
+    phases_stop=False,
+    vpars_stop=False,
+    backgrounds=None,
+    rng_seed=0,
+):
+    """
+    Record Poincare crossings in a shear Alfven wave field in one batched call.
+
+    The arguments and return value follow trace_poincare_boozer_gpu, with mu
+    given per particle because the wave does work on the particles. Ekin only
+    sets the speed scale for the adaptive step; when None it is derived from
+    the first active particle with a positive birth speed, as in
+    trace_particles_boozer_perturbed_with_collisions_gpu.
+    """
+    if not isinstance(perturbed_field, CatapultPerturbedBoozerField):
+        raise TypeError(
+            "perturbed_field must be a CatapultPerturbedBoozerField, got "
+            f"{type(perturbed_field).__name__}"
+        )
+    if perturbed_field.dtype != np.float64:
+        raise ValueError(
+            "Poincare tracing runs in double precision; build the field with "
+            "precision='double'"
+        )
+    stz, vpar, tmax_arr, nparticles, max_hits = _check_poincare_inputs(
+        stz_inits, parallel_speeds, tmax, mass, charge, tol, max_hits
+    )
+    mus_arr = np.ascontiguousarray(mus, dtype=np.float64)
+    if mus_arr.shape != (nparticles,):
+        raise ValueError(f"mus must have shape ({nparticles},), got {mus_arr.shape}")
+    if nparticles > 0 and (
+        not np.all(np.isfinite(mus_arr)) or np.any(mus_arr < 0.0)
+    ):
+        raise ValueError("mus must contain finite non-negative values")
+    if Ekin is not None:
+        _check_finite_scalar("Ekin", Ekin)
+        vtotal = _vtotal(Ekin, mass)
+    elif nparticles == 0:
+        vtotal = 1.0
+    else:
+        active = tmax_arr > 0.0
+        if not np.any(active):
+            vtotal = 1.0
+        else:
+            perturbed_field.B0.set_points(stz)
+            B0 = np.abs(
+                np.asarray(perturbed_field.B0.modB(), dtype=np.float64).reshape(-1)
+            )
+            v0 = np.sqrt(vpar**2 + 2.0 * mus_arr * B0)
+            positive = np.flatnonzero(active & np.isfinite(v0) & (v0 > 0.0))
+            if len(positive) == 0:
+                raise ValueError(
+                    "could not derive a positive speed from the active particles' "
+                    "vpar, mu and |B|; pass Ekin"
+                )
+            vtotal = float(v0[int(positive[0])])
+    cpp_backgrounds = (
+        None
+        if backgrounds is None
+        else _prepare_backgrounds(backgrounds, mass, charge, None)
+    )
+    return _launch_poincare(
+        perturbed_field,
+        _to_pseudo_cartesian(stz, np.float64),
+        vpar,
+        tmax_arr,
+        mass,
+        charge,
+        vtotal,
+        tol,
+        phases,
+        n_zetas,
+        m_thetas,
+        omegas,
+        vpars,
+        max_hits,
+        s_min,
+        s_max,
+        phases_stop,
+        vpars_stop,
+        mus_arr,
+        cpp_backgrounds,
+        rng_seed,
+    )
 
 
 def _launch_boozer_collision(
