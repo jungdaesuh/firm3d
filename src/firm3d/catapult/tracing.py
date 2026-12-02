@@ -1,6 +1,7 @@
 __all__ = [
     "trace_particles_boozer_gpu",
     "trace_particles_boozer_perturbed_gpu",
+    "trace_particles_boozer_perturbed_with_collisions_gpu",
     "trace_particles_boozer_with_collisions_gpu",
     "trace_particles_cartesian_gpu",
     "trace_particles_cartesian_with_collisions_gpu",
@@ -224,6 +225,27 @@ def _collision_columns(result):
     column before dt as it does for the CPU entry point.
     """
     return np.column_stack((result[:, :5], result[:, 7], result[:, 5]))
+
+
+def _perturbed_collision_format(stz_inits, parallel_speeds, v0, final, tmax):
+    """The CPU perturbed-collision (res_tys, res_hits) layout from a GPU run."""
+    final = _collision_columns(_to_boozer(final))
+    res_tys = []
+    res_hits = []
+    for j in range(final.shape[0]):
+        init = np.array(
+            [[0.0, *stz_inits[j], parallel_speeds[j], v0[j]]],
+            dtype=np.float64,
+        )
+        res_tys.append(np.vstack((init, final[j : j + 1, :6])))
+        lost = final[j, 0] < tmax[j] * (1.0 - 1e-6) or final[j, 1] >= 1.0
+        if lost:
+            res_hits.append(
+                np.array([[final[j, 0], -1.0, *final[j, 1:6]]], dtype=np.float64)
+            )
+        else:
+            res_hits.append(np.asarray([]))
+    return res_tys, res_hits
 
 
 def _save_trajectories(
@@ -830,6 +852,65 @@ def _launch_boozer_collision(
         return np.asarray(out, dtype=np.float64).reshape(nparticles, 8)
 
 
+def _launch_boozer_saw_collision(
+    cfield, x_inits, parallel_speeds, mus, tmax, dt, mass, charge, vtotal, tol,
+    backgrounds, rng_seed,
+):
+    """
+    One collisional CATAPULT launch in a CatapultPerturbedBoozerField. The
+    wave makes mu an input; initial positions are (s, theta, zeta).
+    """
+    if cfield.dtype != np.float64:
+        raise ValueError(
+            "collisional tracing runs in double precision; build the field "
+            "with precision='double'"
+        )
+    x_inits = _to_pseudo_cartesian(x_inits, np.float64)
+    if x_inits.ndim != 2 or x_inits.shape[1] != 3:
+        raise ValueError(
+            f"initial positions must have shape (nparticles, 3), got {x_inits.shape}"
+        )
+    if not np.all(np.isfinite(x_inits)):
+        raise ValueError("initial positions contain NaN or infinite values")
+    _check_finite_scalar("vtotal", vtotal)
+    _check_finite_scalar("tol", tol)
+    nparticles = x_inits.shape[0]
+    parallel_speeds = np.ascontiguousarray(parallel_speeds, dtype=np.float64)
+    mus = np.ascontiguousarray(mus, dtype=np.float64)
+    tmax = np.ascontiguousarray(tmax, dtype=np.float64)
+    dt = np.ascontiguousarray(dt, dtype=np.float64)
+    _check_per_particle(
+        nparticles,
+        parallel_speeds=parallel_speeds,
+        mus=mus,
+        tmax=tmax,
+        dt=dt,
+    )
+    if np.any(mus < 0):
+        raise ValueError("mus must contain non-negative values")
+    if np.any(tmax < 0):
+        raise ValueError("tmax must be non-negative")
+    mark_cuda_initialized()
+    trace = (
+        firm3dpp.boozer_saw_collision_gpu_tracing
+        if cfield.vacuum
+        else firm3dpp.boozer_saw_nok_collision_gpu_tracing
+    )
+    with cfield._launch_quad_pts() as quad_pts:
+        out = trace(
+            quad_pts=quad_pts, srange=cfield.srange, trange=cfield.trange,
+            zrange=cfield.zrange, saw_omega=cfield.saw_omega,
+            saw_srange=cfield.saw_srange, saw_m=cfield.saw_m, saw_n=cfield.saw_n,
+            saw_phihats=cfield.saw_phihats,
+            saw_nharmonics=cfield.saw_nharmonics, stz_init=x_inits,
+            m=mass, q=charge, vtotal=vtotal, vtang=parallel_speeds,
+            tmax=tmax, tol=tol, dt_in=dt, mu_in=mus, psi0=cfield.psi0,
+            nparticles=nparticles, backgrounds=backgrounds,
+            rng_seed=int(rng_seed),
+        )
+        return np.asarray(out, dtype=np.float64).reshape(nparticles, 8)
+
+
 def _launch_cartesian_collision(
     cfield,
     xyz_inits,
@@ -986,6 +1067,135 @@ def trace_particles_boozer_with_collisions_gpu(
         rng_seed,
     )
     return _collision_columns(_to_boozer(out))
+
+
+def trace_particles_boozer_perturbed_with_collisions_gpu(
+    perturbed_field,
+    stz_inits,
+    parallel_speeds,
+    mus,
+    backgrounds,
+    tmax=1e-4,
+    mass=ALPHA_PARTICLE_MASS,
+    charge=ALPHA_PARTICLE_CHARGE,
+    Ekin=None,
+    tol=1e-9,
+    dt=None,
+    rng_seed=0,
+):
+    """
+    GPU perturbed tracing with Coulomb collisions; returns the CPU layout
+    (res_tys, res_hits), with (2, 6) trajectories and (1, 7) hits.
+    """
+    if not isinstance(perturbed_field, CatapultPerturbedBoozerField):
+        raise TypeError(
+            "perturbed_field must be a CatapultPerturbedBoozerField, got "
+            f"{type(perturbed_field).__name__}"
+        )
+    if perturbed_field.dtype != np.float64:
+        raise ValueError(
+            "collisional tracing runs in double precision; build the field "
+            "with precision='double'"
+        )
+    nparticles = stz_inits.shape[0]
+    if nparticles == 0:
+        return [], []
+    stz = np.ascontiguousarray(stz_inits, dtype=np.float64)
+    if stz.ndim != 2 or stz.shape[1] != 3:
+        raise ValueError(
+            f"initial positions must have shape (nparticles, 3), got {stz.shape}"
+        )
+    if not np.all(np.isfinite(stz)):
+        raise ValueError("initial positions contain NaN or infinite values")
+    vpar = np.ascontiguousarray(parallel_speeds, dtype=np.float64)
+    mus_arr = np.ascontiguousarray(mus, dtype=np.float64)
+    tmax_arr = _per_particle(tmax, nparticles, np.float64, None)
+    dt_arr = _per_particle(dt, nparticles, np.float64, -1.0)
+    _check_per_particle(
+        nparticles,
+        parallel_speeds=vpar,
+        mus=mus_arr,
+        tmax=tmax_arr,
+        dt=dt_arr,
+    )
+    if np.any(mus_arr < 0):
+        raise ValueError("mus must contain non-negative values")
+    if np.any(tmax_arr < 0):
+        raise ValueError("tmax must be non-negative")
+    _check_finite_scalar("tol", tol)
+
+    cpp_backgrounds = _prepare_backgrounds(
+        backgrounds, mass, charge, "trace_particles_boozer_perturbed_gpu"
+    )
+    # the initial speed of each particle sets the first trajectory row
+    perturbed_field.B0.set_points(stz)
+    B0 = np.asarray(perturbed_field.B0.modB(), dtype=np.float64).reshape(-1)
+    v0 = np.sqrt(vpar**2 + 2.0 * mus_arr * np.abs(B0))
+    active = tmax_arr > 0.0
+    if not np.any(active):
+        tys = [
+            np.array([[0.0, *stz[j], vpar[j], v0[j]]] * 2, dtype=np.float64)
+            for j in range(nparticles)
+        ]
+        hits = [np.asarray([]) for _ in range(nparticles)]
+        return tys, hits
+
+    if Ekin is None:
+        # Normalize by the first active particle with positive birth speed so
+        # a zero-duration stationary particle does not block active ones.
+        pos_active = np.flatnonzero(active & np.isfinite(v0) & (v0 > 0.0))
+        if len(pos_active) == 0:
+            raise ValueError(
+                "could not derive a positive speed from active particles' "
+                "vpar, mu and |B|; pass Ekin"
+            )
+        vtotal = float(v0[int(pos_active[0])])
+    else:
+        vtotal = _vtotal(Ekin, mass)
+
+    if np.all(active):
+        final = _launch_boozer_saw_collision(
+            perturbed_field,
+            stz,
+            vpar,
+            mus_arr,
+            tmax_arr,
+            dt_arr,
+            mass,
+            charge,
+            vtotal,
+            tol,
+            cpp_backgrounds,
+            rng_seed,
+        )
+        return _perturbed_collision_format(stz, vpar, v0, final, tmax_arr)
+
+    tys = [None] * nparticles
+    hits = [np.asarray([]) for _ in range(nparticles)]
+    act_final = _launch_boozer_saw_collision(
+        perturbed_field,
+        stz[active],
+        vpar[active],
+        mus_arr[active],
+        tmax_arr[active],
+        dt_arr[active],
+        mass,
+        charge,
+        vtotal,
+        tol,
+        cpp_backgrounds,
+        rng_seed,
+    )
+    act_tys, act_hits = _perturbed_collision_format(
+        stz[active], vpar[active], v0[active], act_final, tmax_arr[active]
+    )
+    for idx, ty, hit in zip(np.flatnonzero(active), act_tys, act_hits):
+        tys[int(idx)] = ty
+        hits[int(idx)] = hit
+    for j in np.flatnonzero(~active):
+        j = int(j)
+        tys[j] = np.array([[0.0, *stz[j], vpar[j], v0[j]]] * 2, dtype=np.float64)
+    return tys, hits
 
 
 def trace_particles_cartesian_with_collisions_gpu(

@@ -170,11 +170,13 @@ def _resolve_gpu_mode(field, mode, *, is_catapult, warn_fn=warn):
     if is_catapult:
         expected_mode = field.mode
     else:
-        field_type = (
-            field.B0.field_type
-            if isinstance(field, (ShearAlfvenWave, sopp.ShearAlfvenWave))
-            else field.field_type
-        )
+        if isinstance(field, (ShearAlfvenWave, sopp.ShearAlfvenWave)):
+            equilibrium = field.B0
+            field_type = getattr(equilibrium, "field_type", None)
+            if field_type is None:
+                field_type = equilibrium.get_field_type()
+        else:
+            field_type = field.field_type
         expected_mode = "gc" if field_type == "" else "gc_" + field_type
     if mode is None:
         return expected_mode

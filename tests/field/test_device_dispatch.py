@@ -146,10 +146,6 @@ class TestDispatchWithoutCuda(DispatchTestCase):
         for run, kwargs, error in cases:
             with self.subTest(run=run.__name__, **kwargs), self.assertRaises(error):
                 run(field, **kwargs)
-        with self.assertRaises(NotImplementedError):
-            collisions.trace_particles_boozer_perturbed_with_collisions(
-                wave(field), STZ, VPAR, moments(field), background(1e20)
-            )
         firm3d.set_device("gpu", precision="single")
         with self.assertRaisesRegex(ValueError, "double precision"):
             run_collisions(field)
