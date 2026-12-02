@@ -4,6 +4,13 @@ import numpy as np
 
 import firm3dpp as sopp
 
+from .._core.device import (
+    get_catapult_boozer_field,
+    get_catapult_perturbed_field,
+    get_gpu_backend,
+    is_gpu,
+    require_cuda_available,
+)
 from .._core.types import RealArray
 from .._core.util import parallel_loop_bounds
 from ..field.boozermagneticfield import BoozerMagneticField, ShearAlfvenWave
@@ -22,6 +29,254 @@ __all__ = [
     "StepSizeStoppingCriterion",
     "trace_particles_boozer",
 ]
+
+
+_GPU_BOUNDARY_STOPPING_MESSAGE = (
+    "GPU tracing only supports stopping at the plasma boundary s = 1.0 "
+    "(stopping_criteria=None or [MaxToroidalFluxStoppingCriterion(1.0)])."
+)
+
+
+def _has_gpu_event_options(
+    phases, n_zetas, m_thetas, omegas, vpars, phases_stop, vpars_stop
+):
+    """Return True if any phase-plane or vpar event option was supplied."""
+    if bool(phases_stop) or bool(vpars_stop):
+        return True
+    for seq in (phases, n_zetas, m_thetas, omegas, vpars):
+        if seq is not None and len(seq) > 0:
+            return True
+    return False
+
+
+def _validate_gpu_stopping_criteria(stopping_criteria):
+    """Refuse every stopping criterion the GPU kernel cannot apply."""
+    if stopping_criteria is None:
+        return
+    if not isinstance(stopping_criteria, (list, tuple)):
+        raise NotImplementedError(_GPU_BOUNDARY_STOPPING_MESSAGE)
+    if len(stopping_criteria) == 0:
+        return
+    if len(stopping_criteria) == 1:
+        criterion = stopping_criteria[0]
+        if isinstance(criterion, MaxToroidalFluxStoppingCriterion) and np.isclose(
+            criterion.max_s, 1.0, rtol=0.0, atol=1e-12
+        ):
+            return
+    raise NotImplementedError(_GPU_BOUNDARY_STOPPING_MESSAGE)
+
+
+def _validate_gpu_tol(tol, abstol, reltol):
+    """Return the single tolerance the GPU kernels use for both tolerances."""
+    eff_rel = float(tol if reltol is None else reltol)
+    eff_abs = float(tol if abstol is None else abstol)
+    if not (np.isfinite(eff_rel) and eff_rel > 0) or not (
+        np.isfinite(eff_abs) and eff_abs > 0
+    ):
+        raise ValueError("tol, abstol, and reltol must be finite and positive.")
+    if eff_abs != eff_rel:
+        raise NotImplementedError(
+            "GPU tracing uses a single tolerance for both abstol and reltol; "
+            "pass equal abstol and reltol, or set tol only."
+        )
+    return eff_rel
+
+
+def _validate_gpu_scalar_ekin(Ekin, nparticles):
+    """Return the one kinetic energy the GPU kernel applies to all particles."""
+    arr = np.asarray(Ekin, dtype=np.float64)
+    if arr.ndim == 0:
+        val = float(arr)
+        if not np.isfinite(val) or val <= 0.0:
+            raise ValueError(f"Ekin must be finite and positive, got {val}")
+        return val
+    if arr.shape != (nparticles,):
+        raise ValueError(
+            f"Ekin must be a scalar or have shape ({nparticles},), got {arr.shape}"
+        )
+    if nparticles == 0:
+        return float(FUSION_ALPHA_PARTICLE_ENERGY)
+    if not np.all(np.isfinite(arr)) or np.any(arr <= 0.0):
+        raise ValueError("Ekin must contain finite positive values.")
+    if np.all(arr == arr[0]):
+        return float(arr[0])
+    raise NotImplementedError(
+        "GPU tracing requires a single kinetic energy Ekin for all particles; "
+        "per-particle Ekin arrays are CPU-only."
+    )
+
+
+def _validate_gpu_tmax(tmax, nparticles, *, require_uniform=False):
+    """Normalize ``tmax`` to a 1D non-negative float64 array of shape (nparticles,)."""
+    arr = np.asarray(tmax, dtype=np.float64)
+    if arr.ndim == 0:
+        val = float(arr)
+        if not np.isfinite(val) or val < 0.0:
+            raise ValueError(f"tmax must be finite and non-negative, got {val}")
+        return np.full(nparticles, val, dtype=np.float64)
+    if arr.shape != (nparticles,):
+        raise ValueError(
+            f"tmax must be a scalar or have shape ({nparticles},), got {arr.shape}"
+        )
+    if nparticles > 0 and (not np.all(np.isfinite(arr)) or np.any(arr < 0.0)):
+        raise ValueError("tmax must contain finite non-negative values.")
+    if require_uniform and nparticles > 0 and np.ptp(arr) != 0.0:
+        raise NotImplementedError(
+            "trajectories are saved to one tmax for all particles; pass a scalar "
+            "tmax, or forget_exact_path=True for per-particle values"
+        )
+    return np.ascontiguousarray(arr, dtype=np.float64)
+
+
+def _validate_gpu_axis(axis):
+    """The GPU kernels integrate in (s cos theta, s sin theta, zeta)."""
+    if axis is None or axis == 2:
+        return
+    raise NotImplementedError(
+        "GPU Boozer tracing only supports axis=2 (pseudo-Cartesian coordinates)."
+    )
+
+
+def _validate_gpu_ode_solver(solver, allowed=("boost", "dormand_prince")):
+    """Refuse ODE solvers the GPU kernels do not implement."""
+    if solver in allowed:
+        return
+    raise NotImplementedError(
+        f"GPU tracing does not support ODE_solver={solver!r}; "
+        "use firm3d.set_device('cpu')."
+    )
+
+
+def _validate_gpu_particle_arrays(stz_inits, parallel_speeds):
+    """Normalize and validate particle position and parallel-speed arrays."""
+    stz = np.asarray(stz_inits, dtype=np.float64)
+    if stz.ndim != 2 or stz.shape[1] != 3:
+        raise ValueError(
+            f"stz_inits must have shape (nparticles, 3), got {stz.shape}"
+        )
+    if stz.size > 0 and not np.all(np.isfinite(stz)):
+        raise ValueError("stz_inits contains NaN or infinite values.")
+    nparticles = stz.shape[0]
+    vpar = np.asarray(parallel_speeds, dtype=np.float64)
+    if vpar.ndim != 1 or vpar.shape != (nparticles,):
+        raise ValueError(
+            f"parallel_speeds must have shape ({nparticles},), got {vpar.shape}"
+        )
+    if vpar.size > 0 and not np.all(np.isfinite(vpar)):
+        raise ValueError("parallel_speeds contains NaN or infinite values.")
+    return stz, vpar, nparticles
+
+
+def _resolve_gpu_mode(field, mode, *, is_catapult, warn_fn=warn):
+    """Resolve and validate the guiding-center mode for GPU dispatch."""
+    if is_catapult:
+        expected_mode = field.mode
+    else:
+        field_type = (
+            field.B0.field_type
+            if isinstance(field, ShearAlfvenWave)
+            else field.field_type
+        )
+        expected_mode = "gc" if field_type == "" else "gc_" + field_type
+    if mode is None:
+        return expected_mode
+    mode = mode.lower()
+    if mode not in ("gc", "gc_vac", "gc_nok"):
+        raise ValueError(f"mode must be 'gc', 'gc_vac' or 'gc_nok', got {mode!r}")
+    if not is_catapult and expected_mode != mode:
+        warn_fn(
+            f"Prescribed mode is inconsistent with field_type. "
+            f"Proceeding with mode={mode}.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+    return mode
+
+
+def _mpi_checked(comm, fn, *, label):
+    """Run setup ``fn()`` symmetrically across ranks without hanging on error."""
+    failure = None
+    failure_exc = None
+    result = None
+    try:
+        result = fn()
+    except Exception as exc:
+        failure = f"{type(exc).__name__}: {exc}"
+        failure_exc = exc
+
+    if comm is not None:
+        failures = comm.allgather(failure)
+        failed = [(r, msg) for r, msg in enumerate(failures) if msg is not None]
+        if failed:
+            rank, msg = failed[0]
+            raise RuntimeError(
+                f"{label} failed on {len(failed)} of {comm.size} "
+                f"rank(s); first failure on rank {rank} -- {msg}"
+            )
+        return result
+    if failure_exc is not None:
+        raise failure_exc
+    return result
+
+
+def _run_active_gpu_slice(tmax_slice, launch_active, make_zero_row):
+    """Run ``launch_active(mask)`` only on ``tmax > 0`` particles."""
+    active = tmax_slice > 0.0
+    if np.all(active):
+        return launch_active(active)
+    m = len(tmax_slice)
+    tys = [None] * m
+    hits = [np.asarray([]) for _ in range(m)]
+    if np.any(active):
+        act_tys, act_hits = launch_active(active)
+        for idx, ty, hit in zip(np.flatnonzero(active), act_tys, act_hits):
+            tys[int(idx)] = ty
+            hits[int(idx)] = hit
+    for j in np.flatnonzero(~active):
+        tys[int(j)] = make_zero_row(int(j))
+    return tys, hits
+
+
+def _mpi_gpu_dispatch(comm, nparticles, launch_slice, *, label):
+    """Run ``launch_slice(first, last)`` on this rank without MPI hang on error."""
+    first, last = parallel_loop_bounds(comm, nparticles)
+    local_tys = []
+    local_hits = []
+    failure = None
+    failure_exc = None
+    if first < last:
+        try:
+            local_tys, local_hits = launch_slice(first, last)
+        except Exception as exc:
+            failure = f"{type(exc).__name__}: {exc}"
+            failure_exc = exc
+
+    if comm is not None:
+        failures = comm.allgather(failure)
+        failed = [(r, msg) for r, msg in enumerate(failures) if msg is not None]
+        if failed:
+            rank, msg = failed[0]
+            raise RuntimeError(
+                f"{label} failed on {len(failed)} of {comm.size} "
+                f"rank(s); first failure on rank {rank} -- {msg}"
+            )
+        res_tys = [i for o in comm.allgather(local_tys) for i in o]
+        res_hits = [i for o in comm.allgather(local_hits) for i in o]
+        return res_tys, res_hits
+    if failure_exc is not None:
+        raise failure_exc
+    return local_tys, local_hits
+
+
+def _append_perturbed_time_column(res_tys, res_hits):
+    """Append the 5th state component ``t`` to match CPU perturbed tracing layout."""
+    out_tys = [
+        np.column_stack((ty, ty[:, 0])) if ty.size else ty for ty in res_tys
+    ]
+    out_hits = [
+        np.column_stack((hit, hit[:, 0])) if hit.size else hit for hit in res_hits
+    ]
+    return out_tys, out_hits
 
 
 def trace_particles_boozer_perturbed(
@@ -199,6 +454,111 @@ def trace_particles_boozer_perturbed(
             If `idx<0`, then `stopping_criteria[int(-idx)-1]` was hit. The
             state vector is `[s, theta, zeta, v_par, t]`.
     """
+    backend = get_gpu_backend()
+    is_catapult_perturbed = backend.is_catapult_perturbed_field(perturbed_field)
+    if is_catapult_perturbed or is_gpu():
+        require_cuda_available()
+        if _has_gpu_event_options(
+            phases, n_zetas, m_thetas, omegas, vpars, phases_stop, vpars_stop
+        ):
+            raise NotImplementedError(
+                "GPU tracing does not support phase-plane or vpar hit detection "
+                "(phases/vpars)."
+            )
+        if not forget_exact_path:
+            raise NotImplementedError(
+                "GPU perturbed tracing requires forget_exact_path=True because "
+                "the CUDA kernel cannot save chunked wave-phase trajectories."
+            )
+        if dt_max is not None:
+            raise NotImplementedError(
+                "GPU perturbed tracing does not support custom dt_max."
+            )
+        if DP_hmin != 0.0:
+            raise NotImplementedError(
+                "GPU tracing does not support non-zero DP_hmin."
+            )
+        _validate_gpu_stopping_criteria(stopping_criteria)
+        _validate_gpu_ode_solver(ODE_solver)
+        _validate_gpu_axis(axis)
+        gpu_tol = _validate_gpu_tol(tol, abstol, reltol)
+        if dt_save <= 0:
+            raise ValueError("dt_save must be positive.")
+
+        stz_arr, vpar_arr, nparticles = _validate_gpu_particle_arrays(
+            stz_inits, parallel_speeds
+        )
+        mus_arr = np.asarray(mus, dtype=np.float64)
+        if mus_arr.ndim != 1 or mus_arr.shape != (nparticles,):
+            raise ValueError(
+                f"mus must have shape ({nparticles},), got {mus_arr.shape}"
+            )
+        if mus_arr.size > 0 and (
+            not np.all(np.isfinite(mus_arr)) or np.any(mus_arr < 0.0)
+        ):
+            raise ValueError("mus must contain finite non-negative values.")
+        tmax_arr = _validate_gpu_tmax(tmax, nparticles)
+        ekin_scalar = (
+            _validate_gpu_scalar_ekin(Ekin, nparticles) if Ekin is not None else None
+        )
+        mode = _resolve_gpu_mode(
+            perturbed_field, mode, is_catapult=is_catapult_perturbed
+        )
+        cfield = _mpi_checked(
+            comm,
+            lambda: get_catapult_perturbed_field(perturbed_field, mode=mode),
+            label="GPU perturbed field setup",
+        )
+        if nparticles == 0:
+            return [], []
+
+        if ekin_scalar is None:
+            # Normalize by the global particle 0, before MPI sharding, so that
+            # every rank uses the same speed (as the CPU tracer does).
+            cfield.B0.set_points(stz_arr[:1])
+            B0 = cfield.B0.modB()[0, 0]
+            v2 = vpar_arr[0] ** 2 + 2 * mus_arr[0] * B0
+            if not np.isfinite(v2) or v2 <= 0:
+                raise ValueError(
+                    "could not derive a speed from the first particle's vpar, "
+                    f"mu and |B| = {B0}; pass Ekin"
+                )
+            ekin_scalar = 0.5 * mass * float(v2)
+
+        def _launch_perturbed_slice(first, last):
+            stz_s = stz_arr[first:last]
+            vpar_s = vpar_arr[first:last]
+            mus_s = mus_arr[first:last]
+            tmax_s = tmax_arr[first:last]
+            return _run_active_gpu_slice(
+                tmax_s,
+                lambda mask: _append_perturbed_time_column(
+                    *backend.trace_particles_boozer_perturbed_gpu(
+                        cfield,
+                        stz_s[mask],
+                        vpar_s[mask],
+                        mus_s[mask],
+                        tmax=tmax_s[mask],
+                        mass=mass,
+                        charge=charge,
+                        Ekin=ekin_scalar,
+                        tol=gpu_tol,
+                        forget_exact_path=forget_exact_path,
+                    )
+                ),
+                lambda j: np.array(
+                    [[0.0, stz_s[j, 0], stz_s[j, 1], stz_s[j, 2], vpar_s[j], 0.0]],
+                    dtype=np.float64,
+                ),
+            )
+
+        return _mpi_gpu_dispatch(
+            comm,
+            nparticles,
+            _launch_perturbed_slice,
+            label="GPU perturbed tracing",
+        )
+
     if stopping_criteria is None:
         stopping_criteria = []
     phases = [float(p) for p in (phases or [])]
@@ -447,6 +807,81 @@ def trace_particles_boozer(
             "trace_particles_boozer traces equilibrium fields; use "
             "trace_particles_boozer_perturbed for a field with shear Alfven waves"
         )
+    backend = get_gpu_backend()
+    is_catapult_boozer = backend.is_catapult_boozer_field(field)
+    if is_catapult_boozer or is_gpu():
+        require_cuda_available()
+        if _has_gpu_event_options(
+            phases, n_zetas, m_thetas, omegas, vpars, phases_stop, vpars_stop
+        ):
+            raise NotImplementedError(
+                "GPU tracing does not support phase-plane or vpar hit detection "
+                "(phases/vpars)."
+            )
+        _validate_gpu_stopping_criteria(stopping_criteria)
+        _validate_gpu_ode_solver(ODE_solver)
+        if dt is not None or roottol is not None or predictor_step is not None:
+            raise NotImplementedError(
+                "GPU tracing does not support symplectic solver parameters "
+                "(dt, roottol, predictor_step)."
+            )
+        if DP_hmin != 0.0:
+            raise NotImplementedError(
+                "GPU tracing does not support non-zero DP_hmin."
+            )
+        _validate_gpu_axis(axis)
+        gpu_tol = _validate_gpu_tol(tol, abstol, reltol)
+        if dt_save <= 0:
+            raise ValueError("dt_save must be positive.")
+
+        stz_arr, vpar_arr, nparticles = _validate_gpu_particle_arrays(
+            stz_inits, parallel_speeds
+        )
+        tmax_arr = _validate_gpu_tmax(
+            tmax, nparticles, require_uniform=not forget_exact_path
+        )
+        ekin_scalar = _validate_gpu_scalar_ekin(Ekin, nparticles)
+        mode = _resolve_gpu_mode(field, mode, is_catapult=is_catapult_boozer)
+        cfield = _mpi_checked(
+            comm,
+            lambda: get_catapult_boozer_field(field, mode=mode),
+            label="GPU Boozer field setup",
+        )
+        if nparticles == 0:
+            return [], []
+        _validate_parallel_speeds(vpar_arr, float(np.sqrt(2.0 * ekin_scalar / mass)))
+
+        def _launch_boozer_slice(first, last):
+            stz_s = stz_arr[first:last]
+            vpar_s = vpar_arr[first:last]
+            tmax_s = tmax_arr[first:last]
+            return _run_active_gpu_slice(
+                tmax_s,
+                lambda mask: backend.trace_particles_boozer_gpu(
+                    cfield,
+                    stz_s[mask],
+                    vpar_s[mask],
+                    tmax=tmax_s[mask] if forget_exact_path else float(tmax_s[0]),
+                    mass=mass,
+                    charge=charge,
+                    Ekin=ekin_scalar,
+                    tol=gpu_tol,
+                    dt_save=dt_save,
+                    forget_exact_path=forget_exact_path,
+                ),
+                lambda j: np.array(
+                    [[0.0, stz_s[j, 0], stz_s[j, 1], stz_s[j, 2], vpar_s[j]]],
+                    dtype=np.float64,
+                ),
+            )
+
+        return _mpi_gpu_dispatch(
+            comm,
+            nparticles,
+            _launch_boozer_slice,
+            label="GPU Boozer tracing",
+        )
+
     if stopping_criteria is None:
         stopping_criteria = []
     if vpars is None:
@@ -610,7 +1045,9 @@ class MaxToroidalFluxStoppingCriterion(sopp.MaxToroidalFluxStoppingCriterion):
     where ``s`` is the value of the maximum normalized toroidal flux.
     """
 
-    pass
+    def __init__(self, max_s):
+        self.max_s = float(max_s)
+        super().__init__(self.max_s)
 
 
 class ToroidalTransitStoppingCriterion(sopp.ToroidalTransitStoppingCriterion):

@@ -11,6 +11,7 @@ __all__ = [
 import numpy as np
 
 import firm3dpp
+from firm3d._core.device import mark_cuda_initialized
 from firm3d.catapult.field import (
     CatapultBoozerField,
     CatapultCartesianField,
@@ -114,6 +115,7 @@ def _launch_boozer(
     else:
         kwargs["vacuum"] = cfield.vacuum
         trace = firm3dpp.boozer_gpu_tracing
+    mark_cuda_initialized()
     return np.asarray(trace(**kwargs), dtype=dtype).reshape(nparticles, 7)
 
 
@@ -152,6 +154,7 @@ def _launch_cartesian(
     # parallel speed, where |vpar| > vtotal would make it negative
     if np.any(mu < 0):
         _validate_parallel_speeds(parallel_speeds, vtotal)
+    mark_cuda_initialized()
     out = firm3dpp.cartesian_gpu_tracing(
         quad_pts=cfield.quad_info,
         rrange=cfield.rrange,
@@ -214,7 +217,14 @@ def _collision_columns(result):
 
 
 def _save_trajectories(
-    trace_chunk, inits, parallel_speeds, tmax, dt_save, dt=None, mu=None
+    trace_chunk,
+    inits,
+    parallel_speeds,
+    tmax,
+    dt_save,
+    dt=None,
+    mu=None,
+    is_lost=None,
 ):
     """
     Trace particles in chunks of dt_save, recording the state at the end of
@@ -238,6 +248,8 @@ def _save_trajectories(
     """
     nparticles = inits.shape[0]
     dtype = inits.dtype
+    if tmax <= 0.0:
+        return [np.empty((0, 7), dtype=dtype) for _ in range(nparticles)]
     trajectories = [[] for _ in range(nparticles)]
     ids = np.arange(nparticles)
     current_time = np.zeros(nparticles)
@@ -263,8 +275,10 @@ def _save_trajectories(
             if local_tmax[i] > 0.0:
                 trajectories[idx].append(step_data[i, :])
 
-        # a particle whose chunk ended early was lost
+        # a particle whose chunk ended early (or crossed the boundary) was lost
         keep = current_time >= 0.999 * chunk_end
+        if is_lost is not None:
+            keep = keep & (~is_lost(step_data))
         inits = np.ascontiguousarray(step_data[keep, 1:4], dtype=dtype)
         parallel_speeds = np.ascontiguousarray(step_data[keep, 4], dtype=dtype)
         dt = np.ascontiguousarray(step_data[keep, 5], dtype=dtype)
@@ -274,7 +288,10 @@ def _save_trajectories(
         if ids.size == 0:
             break
 
-    return [np.array(traj) for traj in trajectories]
+    return [
+        np.array(traj, dtype=dtype) if traj else np.empty((0, 7), dtype=dtype)
+        for traj in trajectories
+    ]
 
 
 def save_trajectories_boozer_gpu(
@@ -341,7 +358,14 @@ def save_trajectories_boozer_gpu(
         )
 
     trajectories = _save_trajectories(
-        trace_chunk, inits, parallel_speeds, tmax, dt_save, dt, mu
+        trace_chunk,
+        inits,
+        parallel_speeds,
+        tmax,
+        dt_save,
+        dt,
+        mu,
+        is_lost=lambda step_data: np.hypot(step_data[:, 1], step_data[:, 2]) >= 1.0,
     )
     return [_to_boozer(traj) for traj in trajectories]
 
@@ -424,7 +448,7 @@ def _vtotal(Ekin, mass):
     return float(np.sqrt(2 * Ekin / mass))
 
 
-def _cpu_format(inits, parallel_speeds, bodies, tmax):
+def _cpu_format(inits, parallel_speeds, bodies, tmax, *, boozer=False):
     """
     Assemble the CPU tracers' (res_tys, res_hits) from GPU results.
 
@@ -446,11 +470,17 @@ def _cpu_format(inits, parallel_speeds, bodies, tmax):
     res_tys = []
     res_hits = []
     for i in range(nparticles):
-        body = np.asarray(bodies[i], dtype=np.float64)[:, :5]
+        body = np.asarray(bodies[i], dtype=np.float64).reshape(-1, 7)[:, :5]
+        if body.shape[0] == 0:
+            res_tys.append(first[i : i + 1].copy())
+            res_hits.append(np.asarray([]))
+            continue
         res_tys.append(np.vstack((first[i], body)))
         # the kernel stops at t >= tmax in the field's precision, so allow
-        # for tmax's own rounding to float32 before calling a particle lost
-        if body[-1, 0] < tmax[i] * (1 - 1e-6):
+        # for tmax's own rounding to float32 before calling a particle lost;
+        # in Boozer coordinates, also detect boundary crossings on the last step
+        lost = body[-1, 0] < tmax[i] * (1 - 1e-6) or (boozer and body[-1, 1] >= 1.0)
+        if lost:
             res_hits.append(np.array([[body[-1, 0], -1.0, *body[-1, 1:5]]]))
         else:
             res_hits.append(np.asarray([]))
@@ -544,7 +574,7 @@ def trace_particles_boozer_gpu(
         bodies = save_trajectories_boozer_gpu(
             field, stz_inits, parallel_speeds, _one_tmax(tmax), dt_save, **kwargs
         )
-    return _cpu_format(stz_inits, parallel_speeds, bodies, tmax)
+    return _cpu_format(stz_inits, parallel_speeds, bodies, tmax, boozer=True)
 
 
 def trace_particles_boozer_perturbed_gpu(
@@ -635,7 +665,9 @@ def trace_particles_boozer_perturbed_gpu(
         vtotal,
         tol,
     )
-    return _cpu_format(stz_inits, parallel_speeds, _to_boozer(final)[:, None, :], tmax)
+    return _cpu_format(
+        stz_inits, parallel_speeds, _to_boozer(final)[:, None, :], tmax, boozer=True
+    )
 
 
 def trace_particles_cartesian_gpu(
@@ -770,6 +802,7 @@ def _launch_boozer_collision(
     dt = np.ascontiguousarray(dt, dtype=np.float64)
     _check_per_particle(nparticles, parallel_speeds=parallel_speeds, tmax=tmax, dt=dt)
     _validate_parallel_speeds(parallel_speeds, vtotal)
+    mark_cuda_initialized()
     out = firm3dpp.boozer_collision_gpu_tracing(
         quad_pts=cfield.quad_info,
         srange=cfield.srange,
@@ -823,6 +856,7 @@ def _launch_cartesian_collision(
     dt = np.ascontiguousarray(dt, dtype=np.float64)
     _check_per_particle(nparticles, parallel_speeds=parallel_speeds, tmax=tmax, dt=dt)
     _validate_parallel_speeds(parallel_speeds, vtotal)
+    mark_cuda_initialized()
     out = firm3dpp.cartesian_collision_gpu_tracing(
         quad_pts=cfield.quad_info,
         rrange=cfield.rrange,

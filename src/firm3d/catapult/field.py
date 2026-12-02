@@ -12,6 +12,7 @@ from firm3d.catapult.utils import (
     cartesian_interpolant,
 )
 from firm3d.field.boozermagneticfield import (
+    InterpolatedBoozerField,
     ShearAlfvenWave,
     ShearAlfvenWavesSuperposition,
 )
@@ -32,6 +33,77 @@ def _dtype_from_precision(precision):
     return dtype
 
 
+def _normalize_mode(mode):
+    if not isinstance(mode, str):
+        raise ValueError(
+            f"mode must be 'gc', 'gc_vac', or 'gc_nok', got {mode!r}"
+        )
+    mode = mode.lower()
+    if mode not in ("gc", "gc_vac", "gc_nok"):
+        raise ValueError(
+            f"mode must be 'gc', 'gc_vac', or 'gc_nok', got {mode!r}"
+        )
+    return mode
+
+
+def _check_stellarator_symmetry(field):
+    stellsym = (
+        field.get_stellsym()
+        if hasattr(field, "get_stellsym")
+        else getattr(field, "stellsym", True)
+    )
+    if not stellsym or bool(getattr(field, "asym", False)):
+        raise NotImplementedError(
+            "GPU Boozer tracing currently requires a stellarator-symmetric field "
+            "(stellsym=True, asym=False)."
+        )
+
+
+def _validate_perturbed_waves(waves):
+    if len(waves) == 0:
+        raise ValueError("GPU SAW tracing requires at least one harmonic.")
+
+    for wave in waves:
+        if float(wave.phase) != 0.0:
+            raise NotImplementedError(
+                "GPU SAW tracing requires phase == 0 for all harmonics."
+            )
+
+    omega = float(waves[0].omega)
+    for wave in waves[1:]:
+        if float(wave.omega) != omega:
+            raise NotImplementedError(
+                "GPU SAW tracing requires all harmonics to share a single "
+                "frequency omega."
+            )
+
+    s_basis = np.asarray(waves[0].phihat.get_s_basis(), dtype=np.float64)
+    if s_basis.ndim != 1 or len(s_basis) < 2:
+        raise NotImplementedError(
+            "GPU SAW tracing requires a radial s grid with at least two points."
+        )
+    if float(s_basis[0]) > 0.0 or float(s_basis[-1]) <= float(s_basis[0]):
+        raise NotImplementedError(
+            "GPU SAW tracing requires a radial s grid starting at s = 0 with "
+            "positive span."
+        )
+    for wave in waves[1:]:
+        other = np.asarray(wave.phihat.get_s_basis(), dtype=np.float64)
+        if other.shape != s_basis.shape or not np.allclose(
+            other, s_basis, rtol=1e-12, atol=1e-15
+        ):
+            raise NotImplementedError(
+                "GPU SAW tracing requires all harmonics to share the same "
+                "radial s basis."
+            )
+    if not np.allclose(
+        np.diff(s_basis), s_basis[1] - s_basis[0], rtol=1e-6, atol=1e-12
+    ):
+        raise NotImplementedError(
+            "GPU SAW tracing requires a uniform radial s grid."
+        )
+
+
 class _CatapultBoozerTable:
     """What the Boozer field objects share: the precision and the equilibrium."""
 
@@ -43,6 +115,11 @@ class _CatapultBoozerTable:
                 f"Unsupported field type {B0.field_type!r}, expected one of "
                 f"{field_types}"
             )
+        _check_stellarator_symmetry(B0)
+        if isinstance(B0, InterpolatedBoozerField):
+            s_range = B0.s_range
+            if float(s_range[0]) != 0.0 or float(s_range[1]) != 1.0:
+                raise NotImplementedError("GPU tracing requires s_range=(0, 1, ns).")
         self.field_type = B0.field_type
         self.vacuum = B0.field_type == "vac"
         self.nfp = B0.nfp
@@ -67,7 +144,8 @@ class CatapultBoozerField(_CatapultBoozerTable):
     :class:`CatapultPerturbedBoozerField`.
 
     Args:
-        field: A :class:`BoozerMagneticField` of type ``"vac"`` or ``""``.
+        field: A :class:`BoozerMagneticField` of type ``"vac"``, ``"nok"``, or
+            ``""``.
         ns, ntheta, nzeta: The number of interpolation cells in each
             coordinate.
         precision: ``"double"`` (the default) or ``"single"``: the precision
@@ -78,6 +156,9 @@ class CatapultBoozerField(_CatapultBoozerTable):
             by about as much as they do under a tenfold change of the
             solver tolerance. Use it for statistics over an ensemble, not
             for following a particular particle.
+        mode: Optional guiding-center mode, one of ``"gc"``, ``"gc_vac"``, or
+            ``"gc_nok"``. It selects the vacuum/no-K equations independently
+            of the field type; by default they follow the field type.
 
     Attributes:
         dtype: The numpy dtype matching ``precision``.
@@ -86,17 +167,24 @@ class CatapultBoozerField(_CatapultBoozerTable):
         quad_info: The tabulated field, in ``dtype``.
         maxJ: The largest Jacobian seen on the grid, for rejection sampling
             of positions.
-        field_type, vacuum, nfp, psi0: Taken from the field.
+        field_type, vacuum, no_K, nfp, psi0: Taken from the field and mode.
     """
 
-    def __init__(self, field, ns, ntheta, nzeta, precision="double"):
+    def __init__(self, field, ns, ntheta, nzeta, precision="double", mode=None):
         if isinstance(field, ShearAlfvenWave):
             raise TypeError(
                 "CatapultBoozerField tabulates equilibrium fields; use "
                 "CatapultPerturbedBoozerField for a ShearAlfvenWavesSuperposition"
             )
-        super().__init__(field, ns, ntheta, nzeta, precision, ("vac", ""))
+        super().__init__(field, ns, ntheta, nzeta, precision, ("vac", "nok", ""))
         self.field = field
+        if mode is not None:
+            mode = _normalize_mode(mode)
+            self.vacuum = mode == "gc_vac"
+            self.no_K = mode == "gc_nok"
+        else:
+            self.vacuum = field.field_type == "vac"
+            self.no_K = field.field_type == "nok"
         self.srange, self.trange, self.zrange, self.quad_info, self.maxJ = (
             boozer_interpolant(
                 field,
@@ -106,8 +194,17 @@ class CatapultBoozerField(_CatapultBoozerTable):
                 nzeta,
                 vacuum=self.vacuum,
                 dtype=self.dtype,
+                no_K=self.no_K,
             )
         )
+
+    @property
+    def mode(self):
+        if self.vacuum:
+            return "gc_vac"
+        if self.no_K:
+            return "gc_nok"
+        return "gc"
 
 
 class CatapultPerturbedBoozerField(_CatapultBoozerTable):
@@ -122,7 +219,8 @@ class CatapultPerturbedBoozerField(_CatapultBoozerTable):
 
     Args:
         perturbed_field: A :class:`ShearAlfvenWavesSuperposition` whose
-            equilibrium is of type ``"vac"`` or ``"nok"``.
+            equilibrium is of type ``"vac"`` or ``"nok"`` (or ``""`` when a
+            mode is given explicitly).
         ns, ntheta, nzeta: The number of interpolation cells in each
             coordinate.
         precision: ``"double"`` (the default) or ``"single"``: the precision
@@ -133,6 +231,9 @@ class CatapultPerturbedBoozerField(_CatapultBoozerTable):
             by about as much as they do under a tenfold change of the
             solver tolerance. Use it for statistics over an ensemble, not
             for following a particular particle.
+        mode: Optional guiding-center mode, one of ``"gc"``, ``"gc_vac"``, or
+            ``"gc_nok"``. An explicit mode also permits an equilibrium of type
+            ``""``; by default the mode follows the equilibrium type.
 
     Attributes:
         dtype: The numpy dtype matching ``precision``.
@@ -146,20 +247,32 @@ class CatapultPerturbedBoozerField(_CatapultBoozerTable):
             waves, as the kernels take them.
     """
 
-    def __init__(self, perturbed_field, ns, ntheta, nzeta, precision="double"):
+    def __init__(
+        self, perturbed_field, ns, ntheta, nzeta, precision="double", mode=None
+    ):
         if not isinstance(perturbed_field, ShearAlfvenWavesSuperposition):
             raise TypeError(
                 "CatapultPerturbedBoozerField needs a ShearAlfvenWavesSuperposition; "
                 "use CatapultBoozerField for an equilibrium field"
             )
+        if mode is not None:
+            mode = _normalize_mode(mode)
+            field_types = ("vac", "nok", "")
+        else:
+            field_types = ("vac", "nok")
         B0 = perturbed_field.B0
-        super().__init__(B0, ns, ntheta, nzeta, precision, ("vac", "nok"))
+        super().__init__(B0, ns, ntheta, nzeta, precision, field_types)
+        waves = [perturbed_field.get_wave(i) for i in range(len(perturbed_field))]
+        _validate_perturbed_waves(waves)
         self.perturbed_field = perturbed_field
         self.B0 = B0
+        if mode is not None:
+            self.vacuum = mode == "gc_vac"
+        else:
+            self.vacuum = B0.field_type == "vac"
         self.srange, self.trange, self.zrange, self.quad_info, self.maxJ = (
             boozer_saw_interpolant(B0, B0.nfp, ns, ntheta, nzeta, dtype=self.dtype)
         )
-        waves = [perturbed_field.get_wave(i) for i in range(len(perturbed_field))]
         self.saw_nharmonics = len(waves)
         self.saw_omega = waves[0].omega
         saw_s = waves[0].phihat.get_s_basis()
@@ -172,6 +285,10 @@ class CatapultPerturbedBoozerField(_CatapultBoozerTable):
             ),
             dtype=self.dtype,
         )
+
+    @property
+    def mode(self):
+        return "gc_vac" if self.vacuum else "gc_nok"
 
 
 class CatapultCartesianField:
