@@ -1,5 +1,6 @@
 #pragma once
 
+#include "interpolant_core.h"
 #include "simdhelpers.h"
 #include <map>
 #include <algorithm>
@@ -93,6 +94,10 @@ class RegularGridInterpolant3D {
         const int value_size; // number of output dimensions of the interpolant, i.e. space that is mapped into
         const InterpolationRule rule; // the interpolation rule to use on each cell in the grid
         const bool out_of_bounds_ok; // whether to do nothing or throw an error when the interpolant is queried at an out-of-bounds point
+        // A degree-3 rule with the uniform nodes 0,1/3,2/3,1 is evaluated
+        // through the shared interpolant_core.h cubic kernels; anything else
+        // (Chebyshev, higher degree) keeps the generic Lagrange path.
+        const bool uniform_cubic;
 
         // location of the mesh nodes in [xmin, xmax], [ymin, ymax], and [zmin, zmax]
         // has size nx+1, ny+1, nz+1 respectively
@@ -124,6 +129,16 @@ class RegularGridInterpolant3D {
 
         static const int MAX_NODES = 16; // upper bound on degree+1, so basis function values fit in stack buffers
 
+        static bool is_uniform_cubic_rule(const InterpolationRule& r) {
+            if (r.degree != 3)
+                return false;
+            const double uniform_nodes[4] = {0., 1. / 3., 2. / 3., 1.};
+            for (int i = 0; i < 4; ++i)
+                if (r.nodes[i] != uniform_nodes[i])
+                    return false;
+            return true;
+        }
+
         inline int idx_dof(int i, int j, int k) const {
             int degree = rule.degree;
             return i*(ny*degree+1)*(nz*degree+1) + j*(nz*degree+1) + k;
@@ -144,6 +159,7 @@ class RegularGridInterpolant3D {
 
         void evaluate_inplace(double x, double y, double z, double* res);
         void evaluate_local(double x, double y, double z, int cell_idx, double *res);
+        void evaluate_local_cubic(double ux, double uy, double uz, int cell_idx, double *res);
         void build_local_vals(); // build local_vals_flat/cell_offsets from vals, then free vals
         Vec reconstruct_vals() const; // rebuild the dof-ordered vals array from local_vals_flat
 
@@ -171,7 +187,8 @@ class RegularGridInterpolant3D {
             xmin(std::get<0>(xrange)), xmax(std::get<1>(xrange)), nx(std::get<2>(xrange)),
             ymin(std::get<0>(yrange)), ymax(std::get<1>(yrange)), ny(std::get<2>(yrange)),
             zmin(std::get<0>(zrange)), zmax(std::get<1>(zrange)), nz(std::get<2>(zrange)),
-            value_size(value_size), out_of_bounds_ok(out_of_bounds_ok)
+            value_size(value_size), out_of_bounds_ok(out_of_bounds_ok),
+            uniform_cubic(is_uniform_cubic_rule(rule))
         {
             int degree = rule.degree;
             if(degree + 1 > MAX_NODES)

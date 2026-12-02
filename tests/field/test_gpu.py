@@ -306,6 +306,57 @@ class CATAPULTField:
 
         return cpu_interpolation
 
+    def interpolant_parity_points(self, n=1000):
+        """
+        Interior points away from the axis and the symmetry planes (where the
+        pseudo-Cartesian round trip is well conditioned), the eight exact
+        corners of the tabulated box, and points just outside it in s.
+        """
+        period = 2 * np.pi / self.nfp
+        rng = np.random.default_rng(7)
+        pts = np.column_stack(
+            (
+                rng.uniform(0.05, 0.95, n),
+                rng.uniform(0.05 * np.pi, 0.95 * np.pi, n),
+                rng.uniform(0.05 * period, 0.95 * period, n),
+            )
+        )
+        corners = [
+            [s, theta, zeta]
+            for s in (0.0, 1.0)
+            for theta in (0.0, np.pi)
+            for zeta in (0.0, period)
+        ]
+        outside = [
+            [s, theta, zeta]
+            for s in (1.001, 1.05)
+            for theta in (0.0, np.pi / 3, np.pi)
+            for zeta in (0.0, period)
+        ]
+        return np.vstack((pts, corners, outside))
+
+    def test_interpolant_parity(self, tol64=1e-12, tol32=1e-5):
+        stz = self.interpolant_parity_points()
+        cpu_interpolation = self.compute_cpu_interpolant(stz)
+        ok = True
+        for dtype, tol in ((np.float64, tol64), (np.float32, tol32)):
+            gpu_interpolation = self.compute_gpu_interpolant(stz, dtype=dtype)
+            if gpu_interpolation.dtype != dtype:
+                print(f"parity: {dtype} call returned {gpu_interpolation.dtype}")
+                ok = False
+            if not np.allclose(
+                gpu_interpolation, cpu_interpolation, rtol=tol, atol=tol
+            ):
+                error = np.abs(cpu_interpolation - gpu_interpolation) / (
+                    np.abs(cpu_interpolation) + 1
+                )
+                row_idx = np.unravel_index(np.argmax(error), error.shape)[0]
+                print(f"parity failed at {tol}: stz={stz[row_idx]}")
+                print("cpu:", cpu_interpolation[row_idx])
+                print("gpu:", gpu_interpolation[row_idx])
+                ok = False
+        return ok
+
     def test_interpolant(self, stz, tol):
         gpu_interpolation = self.compute_gpu_interpolant(stz)
         cpu_interpolation = self.compute_cpu_interpolant(stz)
@@ -417,6 +468,105 @@ class CATAPULTField:
             )
 
         return gpu_derivs_dbl.reshape((stz.shape[0], 4))
+
+    def compute_gpu_derivatives_custom_saw(
+        self, stz, vpar, vtotal, time, saw_srange, saw_phihats, dtype=np.float64
+    ):
+        """SAW RHS with caller-supplied radial samples, to probe index edges."""
+        quad_info = self.quad_info.astype(dtype)
+        stz = np.array(stz, dtype=dtype, order="C")
+        vpar = np.ascontiguousarray(vpar, dtype=dtype)
+        time = np.ascontiguousarray(time, dtype=dtype)
+        saw_phihats = np.ascontiguousarray(saw_phihats, dtype=dtype)
+        args = (
+            quad_info,
+            self.range0,
+            self.range1,
+            self.range2,
+            self.saw_omega,
+            tuple(float(x) for x in saw_srange),
+            self.saw_m,
+            self.saw_n,
+            saw_phihats,
+            self.saw_nharmonics,
+            stz,
+            vpar,
+            time,
+            vtotal,
+            MASS,
+            CHARGE,
+            self.psi0,
+            stz.shape[0],
+        )
+        if self.field_type == "boozer_saw_vacuum":
+            out = firm3dpp.test_derivatives_saw(*args)
+        elif self.field_type == "boozer_saw_nok":
+            out = firm3dpp.test_derivatives_saw_nok(*args)
+        else:
+            raise ValueError(f"not a SAW field: {self.field_type}")
+        return out.reshape((stz.shape[0], 4))
+
+    def test_saw_range_single_precision(self):
+        """
+        Probe radial-index regressions:
+        - (0.1, 1.0, 13) at s=0.025 (negative-index OOB if rounded in float),
+        - (0, 1, 11) at s=float32(0.7) with a nonlinear profile so selecting
+          interval 6 vs 7 produces a distinct radial slope,
+        - (0, 0.5, 94) at exact upper endpoint s=0.5 (must clamp to zero slope),
+        - (0, 1e-46, 2) narrow spacing at s=0.3 (must stay finite, no 0/0 NaN).
+        """
+        stz = np.array(
+            [
+                [0.025, 0.0, 0.0],
+                [0.7, 0.0, 0.0],
+                [0.5, np.pi / 3, 0.1],
+                [0.3, np.pi / 4, 0.2],
+            ]
+        )
+        velocity = np.sqrt(2 * ENERGY / MASS)
+        vpar = np.full(stz.shape[0], 0.3 * velocity)
+        time = np.array([0.0, 1e-5, 2e-5, 3e-5])
+        nh = self.saw_nharmonics
+        harm = np.arange(1, nh + 1, dtype=float)
+        s11 = np.linspace(0.0, 1.0, 11)
+        # Piecewise-kinked profile around s=0.7 so row 6 and row 7 have
+        # opposite slopes (selecting the wrong interval fails loudly).
+        prof11 = np.where(s11 <= 0.7, (s11 - 0.5) ** 2, 0.04 - 5.0 * (s11 - 0.7))
+        cases = [
+            ((0.1, 1.0, 13), np.linspace(0.1, 1.0, 13)[:, None] * harm),
+            ((0.0, 1.0, 11), prof11[:, None] * harm),
+            ((0.0, 0.5, 94), np.linspace(0.0, 1.0, 94)[:, None] * harm),
+            ((0.0, 1e-46, 2), np.ones((2, nh), dtype=float)),
+        ]
+        for srange, phihats in cases:
+            f64 = self.compute_gpu_derivatives_custom_saw(
+                stz, vpar, velocity, time, srange, phihats
+            )
+            f32 = self.compute_gpu_derivatives_custom_saw(
+                stz, vpar, velocity, time, srange, phihats, dtype=np.float32
+            )
+            assert f32.dtype == np.float32
+            assert np.all(np.isfinite(f64)), f"non-finite f64 for srange={srange}"
+            assert np.all(np.isfinite(f32)), f"non-finite f32 for srange={srange}"
+            scale = np.max(np.abs(f64), axis=0) + 1e-16
+            error = np.abs(f64 - f32) / scale
+            assert error.max() < 1e-3, f"srange={srange}, max_err={error.max()}"
+
+        # Verify exact upper endpoint s=0.5 on 94-sample [0, 0.5] clamps to
+        # zero radial slope (matches a constant profile equal to the last row).
+        s_ep = np.array([[0.5, np.pi / 3, 0.1]])
+        v_ep = np.array([0.3 * velocity])
+        t_ep = np.array([2e-5])
+        ramp94 = np.linspace(0.0, 1.0, 94)[:, None] * harm
+        const94 = np.ones((94, 1)) * ramp94[-1:, :]
+        for dt in (np.float64, np.float32):
+            d_ramp = self.compute_gpu_derivatives_custom_saw(
+                s_ep, v_ep, velocity, t_ep, (0.0, 0.5, 94), ramp94, dtype=dt
+            )
+            d_const = self.compute_gpu_derivatives_custom_saw(
+                s_ep, v_ep, velocity, t_ep, (0.0, 0.5, 94), const94, dtype=dt
+            )
+            np.testing.assert_allclose(d_ramp, d_const, rtol=1e-6, atol=1e-12)
 
     def compute_cpu_derivatives(self, stz, vpar, vtotal, time=None):
         if self.field_type == "boozer_vacuum" or self.field_type == "boozer":
@@ -821,6 +971,9 @@ class TestGPUTracingBoozerVacuum(unittest.TestCase):
         is_small = self.field.test_interpolant(self.stz, 1e-8)
         self.assertTrue(is_small)
 
+    def test_interpolant_parity(self):
+        self.assertTrue(self.field.test_interpolant_parity())
+
     def test_derivatives(self):
         is_small = self.field.test_derivatives(
             self.stz, self.vpar_init, self.VELOCITY, 1e-8
@@ -846,6 +999,50 @@ class TestGPUTracingBoozerVacuum(unittest.TestCase):
             self.stz, self.vpar_init, self.VELOCITY, tmax, dt_save, self.field.psi0
         )
         self.assertTrue(is_small)
+
+    def test_one_particle_batch(self):
+        # A one-particle launch leaves the other seven slots of the block
+        # invalid; interpolate() must not read their unwritten indices/weights.
+        field = self.field.field
+        res = self.n_metagrid_pts
+        stz = np.array([[0.3, 0.2, 0.1]])
+        vpar = np.array([0.1 * self.VELOCITY])
+        for precision in ("double", "single"):
+            cfield = CatapultBoozerField(field, res, res, res, precision=precision)
+            res_tys, _ = trace_particles_boozer_gpu(
+                cfield,
+                stz,
+                vpar,
+                tmax=1e-7,
+                mass=MASS,
+                charge=CHARGE,
+                Ekin=ENERGY,
+                tol=1e-8,
+                forget_exact_path=True,
+            )
+            self.assertEqual(len(res_tys), 1)
+            self.assertTrue(np.all(np.isfinite(res_tys[0])))
+
+    def test_single_precision_deadline(self):
+        # tmax=0.01 must not round down to 0.009999999776 in float and stop
+        # one accepted step before the requested deadline.
+        field = self.field.field
+        res = self.n_metagrid_pts
+        cfield = CatapultBoozerField(field, res, res, res, precision="single")
+        stz = np.array([[0.3, 0.2, 0.1]])
+        vpar = np.array([0.1 * self.VELOCITY])
+        res_tys, _ = trace_particles_boozer_gpu(
+            cfield,
+            stz,
+            vpar,
+            tmax=0.01,
+            mass=MASS,
+            charge=CHARGE,
+            Ekin=ENERGY,
+            tol=1e-8,
+            forget_exact_path=True,
+        )
+        self.assertGreaterEqual(res_tys[0][-1, 0], 0.01)
 
     def test_single_precision_tracing(self):
         field = self.field.field
@@ -962,6 +1159,9 @@ class TestGPUTracingBoozerFiniteBeta(unittest.TestCase):
         is_small = self.field.test_interpolant(self.stz, 1e-8)
         self.assertTrue(is_small)
 
+    def test_interpolant_parity(self):
+        self.assertTrue(self.field.test_interpolant_parity())
+
     def test_derivatives(self):
         is_small = self.field.test_derivatives(
             self.stz, self.vpar_init, self.VELOCITY, 1e-8
@@ -1059,6 +1259,9 @@ class TestGPUTracingBoozerVacuumSAW(unittest.TestCase):
                 self.stz, self.vpar_init, self.VELOCITY, time=self.time
             )
         )
+
+    def test_saw_range_single_precision(self):
+        self.field.test_saw_range_single_precision()
 
     def test_timestep(self):
         is_small = self.field.test_timestep(
@@ -1161,6 +1364,9 @@ class TestGPUTracingBoozerNoKSAW(unittest.TestCase):
                 self.stz, self.vpar_init, self.VELOCITY, time=self.time
             )
         )
+
+    def test_saw_range_single_precision(self):
+        self.field.test_saw_range_single_precision()
 
     def test_timestep(self):
         is_small = self.field.test_timestep(
