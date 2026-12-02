@@ -41,6 +41,34 @@ static void bind_device_table(py::module_ &m, const char* name, const char* doc)
 // Overloads of the tracing entry points that read a DeviceInterpolantTable in
 // place of quad_pts. They are registered after the array overloads, so an
 // array keeps resolving to the upload-per-call entry point.
+template <typename Fn>
+static void bind_saw_collision(py::module_ &m, const char* name, Fn fn){
+    m.def(name, fn,
+        py::arg("quad_pts").noconvert(),
+        py::arg("srange"),
+        py::arg("trange"),
+        py::arg("zrange"),
+        py::arg("saw_omega"),
+        py::arg("saw_srange"),
+        py::arg("saw_m"),
+        py::arg("saw_n"),
+        py::arg("saw_phihats").noconvert(),
+        py::arg("saw_nharmonics"),
+        py::arg("stz_init").noconvert(),
+        py::arg("m"),
+        py::arg("q"),
+        py::arg("vtotal"),
+        py::arg("vtang").noconvert(),
+        py::arg("tmax"),
+        py::arg("tol"),
+        py::arg("dt_in").noconvert(),
+        py::arg("mu_in").noconvert(),
+        py::arg("psi0"),
+        py::arg("nparticles"),
+        py::arg("backgrounds"),
+        py::arg("rng_seed") = (unsigned long long)0);
+}
+
 template <typename T>
 static void bind_table_tracing(py::module_ &m){
     m.def("cartesian_gpu_tracing", &cartesian_gpu_tracing_with_table<T>,
@@ -60,6 +88,10 @@ static void bind_table_tracing(py::module_ &m){
             "quad_pts"_a, "rrange"_a, "phirange"_a, "zrange"_a, "xyz_init"_a.noconvert(), "m"_a, "q"_a,
             "vtotal"_a, "vtang"_a.noconvert(), "tmax"_a, "tol"_a, "dt_in"_a.noconvert(), "nparticles"_a,
             "backgrounds"_a, "rng_seed"_a = (unsigned long long)0);
+        bind_saw_collision(m, "boozer_saw_collision_gpu_tracing",
+            &boozer_saw_collision_gpu_tracing_with_table);
+        bind_saw_collision(m, "boozer_saw_nok_collision_gpu_tracing",
+            &boozer_saw_nok_collision_gpu_tracing_with_table);
     }
     using SawFn = decltype(&boozer_saw_gpu_tracing_with_table<T>);
     const std::pair<const char*, SawFn> saw_entry_points[] = {
@@ -450,6 +482,11 @@ void init_tracing(py::module_ &m){
         py::arg("psi0"),
         py::arg("nparticles")
         );
+
+    bind_saw_collision(m, "boozer_saw_collision_gpu_tracing",
+        &boozer_saw_collision_gpu_tracing);
+    bind_saw_collision(m, "boozer_saw_nok_collision_gpu_tracing",
+        &boozer_saw_nok_collision_gpu_tracing);
 
     bind_device_table<double>(m, "DeviceInterpolantTable",
         "A persistent device copy of a CATAPULT interpolant table, in double precision.");

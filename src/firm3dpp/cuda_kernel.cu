@@ -1364,7 +1364,7 @@ __device__ void calc_max_timestep_size(T* dtmax, T* loc, T* interpolants){
 // use the derivatives function to calculate mu, max step size
 // store these values for the remainder of tracing
 template<typename T, RHS id, bool coll, typename... Args>
-__device__ void setup_particle(T* mu, T* t, T* dt, T* dtmax, T* x_temp, bool* symmetry_exploited, int* cell_index_start,
+__device__ void setup_particle(T* mu, T* t, T* dt, T* dtmax, T* v_init, T* x_temp, bool* symmetry_exploited, int* cell_index_start,
                             const T* __restrict__ quad_pts, T* shape_fun_vals, T* state, T* derivs,
                             bool* is_valid, Args... args){
     const int lane = warp_lane();
@@ -1408,6 +1408,16 @@ __device__ void setup_particle(T* mu, T* t, T* dt, T* dtmax, T* x_temp, bool* sy
         if(mu[lane] == T(-1)){ // dummy value from python when mu needs to be computed
             mu[lane] = v_perp2 / (T(2)*modB);
         }
+        if constexpr (coll){
+            if (v_init != nullptr) {
+                const double vpar_d = static_cast<double>(v_par);
+                const double B_d = static_cast<double>(modB);
+                const double v2 = vpar_d * vpar_d + 2.0 * static_cast<double>(mu[lane]) * B_d;
+                v_init[lane] = (isfinite(B_d) && isfinite(v2) && v2 >= 0.0)
+                    ? static_cast<T>(sqrt(v2))
+                    : static_cast<T>(NAN);
+            }
+        }
 
         calc_max_timestep_size<T, coord>(dtmax, x_temp, block_interpolants);
 
@@ -1420,7 +1430,7 @@ __device__ void setup_particle(T* mu, T* t, T* dt, T* dtmax, T* x_temp, bool* sy
 // a kernel to calculate dt, dtmax, t, mu in global memory
 template<typename T, RHS id, bool coll, typename... Args>
 __global__ void setup_kernel(T* init_pos, const T* __restrict__ quadpts_arr, T* mu, T* dt, T* dtmax,
-                                T* t, T* derivs, int nparticles, Args... args){
+                                T* t, T* v_init, T* derivs, int nparticles, Args... args){
 
     int idx = threadIdx.x + blockIdx.x*PARTICLES_PER_BLOCK;
     __shared__ T x_temp[5*PARTICLES_PER_BLOCK];
@@ -1434,6 +1444,7 @@ __global__ void setup_kernel(T* init_pos, const T* __restrict__ quadpts_arr, T* 
     T* block_t = t + blockIdx.x*PARTICLES_PER_BLOCK;
     T* block_mu = mu + blockIdx.x*PARTICLES_PER_BLOCK;
     T* block_dtmax = dtmax + blockIdx.x*PARTICLES_PER_BLOCK;
+    T* block_v_init = (v_init != nullptr) ? (v_init + blockIdx.x*PARTICLES_PER_BLOCK) : nullptr;
 
     bool is_valid = idx < nparticles && threadIdx.x < PARTICLES_PER_BLOCK;
     __shared__ bool is_valid_arr[PARTICLES_PER_BLOCK];
@@ -1447,7 +1458,7 @@ __global__ void setup_kernel(T* init_pos, const T* __restrict__ quadpts_arr, T* 
     }
     warp_sync();
 
-    setup_particle<T, id, coll>(block_mu, block_t, block_dt, block_dtmax, x_temp, symmetry_exploited, cell_index_start,
+    setup_particle<T, id, coll>(block_mu, block_t, block_dt, block_dtmax, block_v_init, x_temp, symmetry_exploited, cell_index_start,
                             quadpts_arr, shape_fun_vals, state, block_derivs, is_valid_arr, args...);
 
 
@@ -1504,8 +1515,6 @@ __device__ void collision_kick(T* state, T* mu, const T* __restrict__ derivs,
                                curandStatePhilox4_32_10_t* rng,
                                T* v_out)
 {
-    if (coll_n_backgrounds_d <= 0) return;
-
     const int p = warp_lane();
     constexpr int nout = map_rhs_to_n_deriv_outputs<id, true>();
     constexpr int modB_slot = map_rhs_to_n_deriv_outputs<id, false>(); // first element added for collisions
@@ -1513,7 +1522,19 @@ __device__ void collision_kick(T* state, T* mu, const T* __restrict__ derivs,
     double v_par = (double)state[3*PARTICLES_PER_BLOCK + p];
     double B     = (double)derivs[(nout*6 + modB_slot)*PARTICLES_PER_BLOCK + p];
 
-    double v = sqrt(v_par*v_par + 2.0 * (double)mu[p] * B);
+    // The wave changes the energy, so refresh the speed before either early
+    // return: a zero-density or undefined-log run must still report it.
+    double v2 = v_par * v_par + 2.0 * (double)mu[p] * B;
+    if (!isfinite(B) || !isfinite(v2) || v2 <= 0.0) {
+        v_out[p] = (isfinite(B) && isfinite(v2) && v2 == 0.0)
+            ? static_cast<T>(0)
+            : static_cast<T>(NAN);
+        return;
+    }
+    double v = sqrt(v2);
+    v_out[p] = (T)v;
+    if (coll_n_backgrounds_d <= 0) return;
+
     double xi = v_par / v;
 
     CollisionCoefficients c;
@@ -1723,7 +1744,7 @@ struct WarpShared {
  */
 template<typename T, RHS id, bool coll, bool use_1d_flux, typename... Args>
 __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict__ quadpts_arr, T* derivs, T* mu,
-                                            double* tmax,T* t, T* dt, T* dtmax, Args... args){
+                                            double* tmax,T* t, T* dt, T* dtmax, const T* __restrict__ v_init, Args... args){
     constexpr int W = TRACE_WARPS_PER_BLOCK;
     constexpr int nout = map_rhs_to_n_deriv_outputs<id, coll>();
     constexpr int ncols = coll ? 8 : 7;
@@ -1755,7 +1776,7 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
         ws.block_dtmax[lane] = dtmax[idx];
         if constexpr (coll){
             curand_init(coll_seed_d, (unsigned long long)idx, 0ULL, &ws.rng_state[lane]);
-            ws.v_tot[lane] = T(v_total_d);
+            ws.v_tot[lane] = (v_init != nullptr) ? v_init[idx] : T(v_total_d);
             // setup_kernel sized this step from the orbit alone, so the first
             // one can already reach past tmax; adjust_time only bounds the
             // steps after it. Clamp it here so the kick never covers an
@@ -1792,7 +1813,7 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
                 ws.symmetry_exploited[lane] = false;
                 if constexpr (coll){
                     curand_init(coll_seed_d, (unsigned long long)idx, 0ULL, &ws.rng_state[lane]);
-                    ws.v_tot[lane] = T(v_total_d);
+                    ws.v_tot[lane] = (v_init != nullptr) ? v_init[idx] : T(v_total_d);
                     if(ws.block_t[lane] < ws.block_tmax[lane]){
                         ws.block_dt[lane] = min(ws.block_dt[lane],
                             T(ws.block_tmax[lane] - ws.block_t[lane]));
@@ -1867,7 +1888,7 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
 
                     if constexpr (coll){
                         curand_init(coll_seed_d, (unsigned long long)idx, 0ULL, &ws.rng_state[lane]);
-                        ws.v_tot[lane] = T(v_total_d);
+                        ws.v_tot[lane] = (v_init != nullptr) ? v_init[idx] : T(v_total_d);
                         if(ws.block_t[lane] < ws.block_tmax[lane]){
                             ws.block_dt[lane] = min(ws.block_dt[lane],
                                 T(ws.block_tmax[lane] - ws.block_t[lane]));
@@ -2492,7 +2513,7 @@ static vector<T> gpu_tracing(DeviceInterpolantTable<T> const& table,
         std::memcpy(&init_pos[4u*i + 3u], vtang_bytes + i * sizeof(T), sizeof(T));
     }
 
-    LaunchDeviceBuffer<T> init_pos_d, dt_d, mu_d, t_d, dtmax_d, out_d, derivs_d;
+    LaunchDeviceBuffer<T> init_pos_d, dt_d, mu_d, t_d, dtmax_d, v_init_d, out_d, derivs_d;
     LaunchDeviceBuffer<double> tmax_d;
     init_pos_d.upload(init_pos.data(), 4u * npart_sz, "uploading init_pos_d");
     dt_d.upload(dt_in_arr, npart_sz, "uploading dt_d");
@@ -2501,6 +2522,9 @@ static vector<T> gpu_tracing(DeviceInterpolantTable<T> const& table,
     t_d.allocate(npart_sz, "cudaMalloc(t_d)");
     cuda_throw(cudaMemset(t_d.get(), 0, npart_sz * sizeof(T)), "cudaMemset(t_d)");
     dtmax_d.allocate(npart_sz, "cudaMalloc(dtmax_d)");
+    if constexpr (coll) {
+        v_init_d.allocate(npart_sz, "cudaMalloc(v_init_d)");
+    }
 
     // a collisional launch appends the total speed, which the kick changes
     constexpr size_t ncols = coll ? 8u : 7u;
@@ -2549,14 +2573,14 @@ static vector<T> gpu_tracing(DeviceInterpolantTable<T> const& table,
     }
 
     setup_kernel<T, id, coll><<<setup_nblks, nthreads>>>(init_pos_d.get(), quadpts_d, mu_d.get(), dt_d.get(), dtmax_d.get(),
-                                            t_d.get(), derivs_d.get(), nparticles, args...);
+                                            t_d.get(), v_init_d.get(), derivs_d.get(), nparticles, args...);
     cuda_throw(cudaPeekAtLastError(), "setup_kernel launch");
 
     // initialize global counter
     int n_total_threads = nblks*trace_particles_per_block;
     cuda_throw(cudaMemcpyToSymbol(next_particle_d, &n_total_threads, sizeof(int)), "cudaMemcpyToSymbol(next_particle_d)");
     trace_kernel<<<nblks, trace_threads>>>(out_d.get(), init_pos_d.get(), quadpts_d, derivs_d.get(),
-        mu_d.get(), tmax_d.get(), t_d.get(), dt_d.get(), dtmax_d.get(), args...);
+        mu_d.get(), tmax_d.get(), t_d.get(), dt_d.get(), dtmax_d.get(), v_init_d.get(), args...);
     cuda_throw(cudaPeekAtLastError(), "particle_trace_kernel launch");
 
     vector<T> particle_output(ncols * npart_sz);
@@ -2702,12 +2726,14 @@ vector<double> boozer_collision_gpu_tracing(py::array_t<double> quad_pts, py::ar
         srange, trange, zrange, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, psi0, nparticles, backgrounds, vacuum, rng_seed);
 }
 
-// The shear Alfvén wave launches, vacuum (GC_BoozerVacuumSAW) or not (GC_BoozerNoKSAW).
-template<typename T, RHS id>
+// The shear Alfvén wave launches, vacuum (GC_BoozerVacuumSAW) or not
+// (GC_BoozerNoKSAW), with the collision kick optionally enabled.
+template<typename T, RHS id, bool coll = false>
 static vector<T> saw_gpu_tracing(DeviceInterpolantTable<T> const& table, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
         double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
-        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles){
-    if (!launch_needed(table, srange, trange, zrange, map_rhs_to_n_interpolants<id, false>(), nparticles)) {
+        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles,
+        const vector<ThermalBackground>* backgrounds = nullptr, unsigned long long rng_seed = 0){
+    if (!launch_needed(table, srange, trange, zrange, map_rhs_to_n_interpolants<id, coll>(), nparticles)) {
         return {};
     }
     validate_particle_buffers(stz_init, vtang, tmax, dt_in, mu_in, nparticles, "stz_init");
@@ -2725,10 +2751,20 @@ static vector<T> saw_gpu_tracing(DeviceInterpolantTable<T> const& table, py::arr
     // copy the validated saw s_range to constant memory
     saw_srange_ext[3] = (saw_ns >= 2) ? (saw_srange_ext[1] - saw_srange_ext[0]) / (saw_srange_ext[2] - 1) : 0.0;
     cuda_throw(cudaMemcpyToSymbol(saw_srange_d, saw_srange_ext, 4*sizeof(double)), "cudaMemcpyToSymbol(saw_srange_d)");
-    upload_psi0(psi0, q, false);
 
-    return gpu_tracing<T, id, false>(table, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles,
-        saw_omega, saw_m_d.get(), saw_n_d.get(), saw_phihats_d.get(), saw_nharmonics);
+    if constexpr (coll) {
+        if (backgrounds == nullptr) {
+            throw std::invalid_argument("collisional SAW tracing requires collision backgrounds");
+        }
+        upload_psi0(psi0, q, true);
+        CollisionBackgroundsGuard bg_guard(*backgrounds, rng_seed);
+        return gpu_tracing<T, id, true>(table, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles,
+            saw_omega, saw_m_d.get(), saw_n_d.get(), saw_phihats_d.get(), saw_nharmonics);
+    } else {
+        upload_psi0(psi0, q, false);
+        return gpu_tracing<T, id, false>(table, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles,
+            saw_omega, saw_m_d.get(), saw_n_d.get(), saw_phihats_d.get(), saw_nharmonics);
+    }
 }
 
 template<typename T>
@@ -2796,6 +2832,39 @@ template vector<double> boozer_saw_nok_gpu_tracing<double>(py::array_t<double> q
 template vector<float> boozer_saw_nok_gpu_tracing<float>(py::array_t<float> quad_pts, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
         double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<float> saw_phihats, int saw_nharmonics,
         py::array_t<float> stz_init, double m, double q, double vtotal, py::array_t<float> vtang, py::array_t<double> tmax, double tol, py::array_t<float> dt_in, py::array_t<float> mu_in, double psi0, int nparticles);
+
+// Collisional SAW tracing: the wave changes the energy, so mu is an input and
+// the kick refreshes the reported speed. Each pair of entry points (table and
+// array, the latter constructing a table for the call) comes from one macro.
+#define SAW_COLLISION_ENTRY_POINTS(name, rhs) \
+vector<double> name##_with_table(DeviceInterpolantTable<double> const& table, \
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange, \
+        double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, \
+        py::array_t<int> saw_n, py::array_t<double> saw_phihats, int saw_nharmonics, \
+        py::array_t<double> stz_init, double m, double q, double vtotal, \
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol, \
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles, \
+        const vector<ThermalBackground>& backgrounds, unsigned long long rng_seed){ \
+    return saw_gpu_tracing<double, RHS::rhs, true>(table, srange, trange, zrange, \
+        saw_omega, saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics, stz_init, \
+        m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, psi0, nparticles, \
+        &backgrounds, rng_seed); \
+} \
+vector<double> name(py::array_t<double> quad_pts, py::array_t<double> srange, \
+        py::array_t<double> trange, py::array_t<double> zrange, double saw_omega, \
+        py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, \
+        py::array_t<double> saw_phihats, int saw_nharmonics, py::array_t<double> stz_init, \
+        double m, double q, double vtotal, py::array_t<double> vtang, py::array_t<double> tmax, \
+        double tol, py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles, \
+        const vector<ThermalBackground>& backgrounds, unsigned long long rng_seed){ \
+    return name##_with_table(DeviceInterpolantTable<double>(quad_pts, srange, trange, zrange), \
+        srange, trange, zrange, saw_omega, saw_srange, saw_m, saw_n, saw_phihats, \
+        saw_nharmonics, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, psi0, \
+        nparticles, backgrounds, rng_seed); \
+}
+SAW_COLLISION_ENTRY_POINTS(boozer_saw_collision_gpu_tracing, GC_BoozerVacuumSAW)
+SAW_COLLISION_ENTRY_POINTS(boozer_saw_nok_collision_gpu_tracing, GC_BoozerNoKSAW)
+#undef SAW_COLLISION_ENTRY_POINTS
 
 /*
  * This function accounts for exploiting stellarator symmetry
@@ -3192,7 +3261,7 @@ py::array_t<T> test_gpu_derivatives(py::array_t<T> quad_pts, py::array_t<double>
     }
 
     setup_kernel<T, id, false><<<nblks, nthreads>>>(init_pos_d, quadpts_d, mu_d, dt_d, dtmax_d,
-                                                time_d, derivs_d, n_points, args...);
+                                                time_d, static_cast<T*>(nullptr), derivs_d, n_points, args...);
     derivs_kernel<<<nblks, nthreads>>>(quadpts_d, init_pos_d, time_d, out_d, derivs_d, mu_d,
                                        dt_d, dtmax_d, n_points, args...);
 
@@ -3542,7 +3611,7 @@ vector<double> test_gpu_timestep(py::array_t<double> quad_pts, py::array_t<doubl
 
 
     setup_kernel<double, id, false><<<setup_nblks, nthreads>>>(init_pos_d, quadpts_d, mu_d, dt_d, dtmax_d,
-                                            t_d, derivs_d, nparticles, args...);
+                                            t_d, static_cast<double*>(nullptr), derivs_d, nparticles, args...);
 
     // initialize global counter
     int n_total_threads = nblks*PARTICLES_PER_BLOCK;
