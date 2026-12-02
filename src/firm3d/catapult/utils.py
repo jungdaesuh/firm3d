@@ -51,7 +51,9 @@ def _repack_cells(quad_info, n1, n2, n3, dtype):
     return np.ascontiguousarray(cells, dtype=np.float64).astype(dtype)
 
 
-def boozer_interpolant(field, nfp, ns, ntheta, nzeta, vacuum=False, dtype=np.float64):
+def boozer_interpolant(
+    field, nfp, ns, ntheta, nzeta, vacuum=False, dtype=np.float64, no_K=False
+):
     r"""
     Set up a Boozer vacuum interpolant for tracing.
 
@@ -60,6 +62,10 @@ def boozer_interpolant(field, nfp, ns, ntheta, nzeta, vacuum=False, dtype=np.flo
         nfp: Integer, number of field periods in the device
         ns, ntheta, nzeta: Integer, number of cells in s, theta, zeta
             to use for interpolation
+        vacuum: Whether to use the vacuum approximation (G=const, I=0, K=0).
+        dtype: Numpy dtype of the returned table.
+        no_K: Whether to set K and its derivatives to zero instead of evaluating
+            them, as required for ``field_type == "nok"`` equilibria.
 
     Returns:
         srange : (s_start, s_end, number of grid points in s for interpolation)
@@ -86,22 +92,42 @@ def boozer_interpolant(field, nfp, ns, ntheta, nzeta, vacuum=False, dtype=np.flo
 
     # Quantities to interpolate
     G = field.G()
-    I = field.I()
     iota = field.iota()
     modB = field.modB()
     modB_derivs = field.modB_derivs()
 
     if vacuum:
-        # Vacuum approximation: G=const, I=0, K=0
+        # Vacuum approximation: G=const, I=0, K=0. Avoid querying field.I(),
+        # which is uninitialized on vacuum fields reloaded from JSON.
+        I = np.zeros_like(G)
         quad_info = np.hstack((modB, modB_derivs, G, iota))
+
+    elif no_K:
+        # No-K approximation: keep G and I, but do not evaluate K, which may
+        # not even be available for a "nok" equilibrium.
+        I = field.I()
+        dGds = field.dGds()
+        dIds = field.dIds()
+        K = np.zeros_like(modB)
+        K_derivs = np.zeros((modB.shape[0], 2), dtype=modB.dtype)
+        quad_info = np.hstack(
+            (modB, modB_derivs, G, dGds, I, dIds, iota, K, K_derivs)
+        )
 
     else:
         # Full guiding center equations: include I and K
+        I = field.I()
         dGds = field.dGds()
         dIds = field.dIds()
         K = field.K()
         K_derivs = field.K_derivs()
         quad_info = np.hstack((modB, modB_derivs, G, dGds, I, dIds, iota, K, K_derivs))
+
+    if not np.all(np.isfinite(quad_info)):
+        raise ValueError(
+            "Tabulated GPU Boozer field contains NaN or infinite values; "
+            "check the source field for singularities (e.g., s = 0) or invalid bounds."
+        )
 
     # calculate max J for sampling
     J = (G + iota * I) / (modB**2)
@@ -113,6 +139,11 @@ def boozer_interpolant(field, nfp, ns, ntheta, nzeta, vacuum=False, dtype=np.flo
     z_ncells = int((zrange[2] - 1) / 3)
 
     cell_quad_pts = _repack_cells(quad_info, s_ncells, t_ncells, z_ncells, dtype)
+    if not np.all(np.isfinite(cell_quad_pts)):
+        raise ValueError(
+            "Tabulated GPU Boozer field contains NaN or infinite values in "
+            f"{np.dtype(dtype).name}; check field magnitude or precision."
+        )
     return srange, trange, zrange, cell_quad_pts, np.max(J)
 
 
@@ -160,8 +191,13 @@ def boozer_saw_interpolant(field, nfp, ns, ntheta, nzeta, dtype=np.float64):
     diotads = field.diotads()
     quad_info = np.hstack((modB, modB_derivs, G, dGds, I, dIds, iota, diotads))
 
+    if not np.all(np.isfinite(quad_info)):
+        raise ValueError(
+            "Tabulated GPU SAW equilibrium field contains NaN or infinite values; "
+            "check the source field for singularities or invalid bounds."
+        )
+
     # calculate max J for sampling
-    I = field.I()
     J = (G + iota * I) / (modB**2)
 
     # reorder for device memory acceesses
@@ -171,6 +207,11 @@ def boozer_saw_interpolant(field, nfp, ns, ntheta, nzeta, dtype=np.float64):
     z_ncells = int((zrange[2] - 1) / 3)
 
     cell_quad_pts = _repack_cells(quad_info, s_ncells, t_ncells, z_ncells, dtype)
+    if not np.all(np.isfinite(cell_quad_pts)):
+        raise ValueError(
+            "Tabulated GPU Boozer field contains NaN or infinite values in "
+            f"{np.dtype(dtype).name}; check field magnitude or precision."
+        )
     return srange, trange, zrange, cell_quad_pts, np.max(J)
 
 
