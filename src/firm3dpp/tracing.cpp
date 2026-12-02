@@ -980,7 +980,14 @@ solve_sde(
     double tnorm,
     string ode_solver,
     double DP_hmin,
-    uint64_t rng_seed)
+    uint64_t rng_seed,
+    vector<double> phases = {},
+    vector<double> n_zetas = {},
+    vector<double> m_thetas = {},
+    vector<double> omegas = {},
+    vector<double> vpars = {},
+    bool phases_stop = false,
+    bool vpars_stop = false)
 {
     // 4 for a static field, [s, theta, zeta, v_par]; 5 for a perturbed one,
     // which carries t as a fifth component.  stzvt_to_y/y_to_stzvt handle both,
@@ -995,6 +1002,33 @@ solve_sde(
         throw std::invalid_argument(
             "solve_sde: initial state width does not match the right-hand side"
         );
+    if (phases.size() != n_zetas.size() || phases.size() != m_thetas.size()
+        || phases.size() != omegas.size())
+        throw std::invalid_argument(
+            "phases, n_zetas, m_thetas, and omegas need to have matching length."
+        );
+    auto check_finite_vec = [](const vector<double>& vals, const char* name) {
+        for (double v : vals) {
+            if (!std::isfinite(v)) {
+                throw std::invalid_argument(
+                    std::string(name) + " must hold finite values.");
+            }
+        }
+    };
+    check_finite_vec(phases, "phases");
+    check_finite_vec(n_zetas, "n_zetas");
+    check_finite_vec(m_thetas, "m_thetas");
+    check_finite_vec(omegas, "omegas");
+    check_finite_vec(vpars, "vpars");
+    if (axis != 0) {
+        for (double mt : m_thetas) {
+            if (mt != 0.0) {
+                throw std::invalid_argument(
+                    "solve_sde: non-zero m_thetas requires axis=0 to avoid "
+                    "atan2 branch-cut crossings at theta = +-pi.");
+            }
+        }
+    }
 
     // Set up RNG
     std::mt19937_64 rng(rng_seed);
@@ -1068,6 +1102,60 @@ solve_sde(
         double h_taken = tau_current - tau_last;  // normalized step
         tau = tau_current;
         y_to_stzvt(y_now, stzv, axis, vnorm, tnorm);
+
+        // ---- Plane crossings on the pre-kick orbit of this step ----
+        // The dense output still spans [tau_last, tau_current] and mu is the
+        // value the orbit was advanced with, so the recorded roots do not
+        // depend on the kick that follows.
+        if (!phases.empty() || !vpars.empty()) {
+            const size_t hits_before = res_hits.size();
+            // Collect all crossings in this step without early index-order
+            // breaks so we can sort chronologically and stop on the earliest
+            // triggering event.
+            check_stopping_criteria(
+                state_size, iter, res_hits, *solver, tau_last, tau_current,
+                h_taken, abstol, phases, n_zetas, m_thetas, omegas,
+                vector<shared_ptr<StoppingCriterion>>{}, vpars,
+                false, false, axis, vnorm, tnorm);
+            // Normalize every row to [t_hit, hit_idx, s, theta, zeta, v_par, v].
+            for (size_t k = hits_before; k < res_hits.size(); ++k) {
+                vector<double>& h = res_hits[k];
+                const double v_hit = speed_at({h[2], h[3], h[4], h[5]}, mu);
+                if (h.size() == 7) h[6] = v_hit;
+                else h.push_back(v_hit);
+            }
+            if (res_hits.size() > hits_before + 1) {
+                std::stable_sort(
+                    res_hits.begin() + static_cast<std::ptrdiff_t>(hits_before),
+                    res_hits.end(),
+                    [](const vector<double>& a, const vector<double>& b) {
+                        if (a[0] != b[0]) return a[0] < b[0];
+                        return a[1] < b[1];
+                    });
+            }
+            const double n_ph = static_cast<double>(phases.size());
+            size_t stop_k = res_hits.size();
+            for (size_t k = hits_before; k < res_hits.size(); ++k) {
+                const double idx = res_hits[k][1];
+                const bool is_phase = idx >= 0.0 && idx < n_ph;
+                const bool is_vpar = idx >= n_ph;
+                if ((is_phase && phases_stop) || (is_vpar && vpars_stop)) {
+                    stop_k = k;
+                    break;
+                }
+            }
+            if (stop_k < res_hits.size()) {
+                // Drop crossings after the earliest stop event and terminate
+                // solve_sde at the stopping hit (skipping the post-step kick).
+                res_hits.resize(stop_k + 1);
+                const vector<double>& sh = res_hits[stop_k];
+                stop = true;
+                tau = sh[0] / tnorm;
+                for (int j = 0; j < 4; ++j) stzv[j] = sh[2 + j];
+                if (state_size == 5) stzv[4] = sh[0];
+                break;
+            }
+        }
 
         // ---- Collision kick applied to (v, xi) at tau_current ----
         if (!backgrounds.empty()) {
@@ -1165,7 +1253,14 @@ particle_guiding_center_boozer_perturbed_collision_tracing(
     double reltol,
     string ode_solver,
     double DP_hmin,
-    uint64_t rng_seed)
+    uint64_t rng_seed,
+    vector<double> phases,
+    vector<double> n_zetas,
+    vector<double> m_thetas,
+    vector<double> omegas,
+    vector<double> vpars,
+    bool phases_stop,
+    bool vpars_stop)
 {
     Array2 stzt({{stz_init[0], stz_init[1], stz_init[2], 0.0}});
     perturbed_field->set_points(stzt);
@@ -1221,7 +1316,14 @@ particle_guiding_center_boozer_perturbed_collision_tracing(
         tnorm,
         ode_solver,
         DP_hmin,
-        rng_seed
+        rng_seed,
+        phases,
+        n_zetas,
+        m_thetas,
+        omegas,
+        vpars,
+        phases_stop,
+        vpars_stop
     );
 }
 
@@ -1246,7 +1348,14 @@ particle_guiding_center_boozer_collision_tracing(
     double reltol,
     string ode_solver,
     double DP_hmin,
-    uint64_t rng_seed)
+    uint64_t rng_seed,
+    vector<double> phases,
+    vector<double> n_zetas,
+    vector<double> m_thetas,
+    vector<double> omegas,
+    vector<double> vpars,
+    bool phases_stop,
+    bool vpars_stop)
 {
     Array2 stz({{stz_init[0], stz_init[1], stz_init[2]}});
     field->set_points(stz);
@@ -1300,7 +1409,14 @@ particle_guiding_center_boozer_collision_tracing(
         tnorm,
         ode_solver,
         DP_hmin,
-        rng_seed
+        rng_seed,
+        phases,
+        n_zetas,
+        m_thetas,
+        omegas,
+        vpars,
+        phases_stop,
+        vpars_stop
     );
 }
 

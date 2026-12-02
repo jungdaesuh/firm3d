@@ -109,7 +109,14 @@ particle_guiding_center_boozer_collision_tracing(
         double reltol=1e-9,
         string ode_solver="dormand_prince",
         double DP_hmin=0.0,
-        uint64_t rng_seed=0
+        uint64_t rng_seed=0,
+        vector<double> phases={},
+        vector<double> n_zetas={},
+        vector<double> m_thetas={},
+        vector<double> omegas={},
+        vector<double> vpars={},
+        bool phases_stop=false,
+        bool vpars_stop=false
 );
 
 tuple<vector<vector<double>>, vector<vector<double>>>
@@ -130,7 +137,14 @@ particle_guiding_center_boozer_perturbed_collision_tracing(
         double reltol=1e-9,
         string ode_solver="dormand_prince",
         double DP_hmin=0.0,
-        uint64_t rng_seed=0
+        uint64_t rng_seed=0,
+        vector<double> phases={},
+        vector<double> n_zetas={},
+        vector<double> m_thetas={},
+        vector<double> omegas={},
+        vector<double> vpars={},
+        bool phases_stop=false,
+        bool vpars_stop=false
 );
 
 tuple<vector<vector<double>>, vector<vector<double>>>
@@ -304,6 +318,99 @@ vector<double> name(py::array_t<double> quad_pts, py::array_t<double> srange, py
 SAW_COLLISION_DECL(boozer_saw_collision_gpu_tracing)
 SAW_COLLISION_DECL(boozer_saw_nok_collision_gpu_tracing)
 #undef SAW_COLLISION_DECL
+
+// Poincare crossing launches: returns (endpoints, hits, hit_counts).
+// - endpoints: (nparticles, 7 or 8) end-of-step states committed at the
+//   stopping or final accepted step (not interpolated back to an interior hit).
+// - hits: (nparticles, max_hits, 7) = [t_hit, hit_idx, s, theta_unwrapped,
+//   zeta_unwrapped, v_par, mu], where theta and zeta are continuous unwrapped
+//   angles starting from atan2(x2, x1) in (-pi, pi] and the initial zeta, and
+//   column 6 is magnetic moment mu (CPU collisional hits store total speed v).
+// - hit_counts: (nparticles,) number of valid rows written per particle.
+//   Setting max_hits == 0 records no rows while still honoring stop flags.
+//   s_max <= 0 defaults to the domain boundary 1.0; s_max > 1.0 is rejected.
+using PoincareArrays = std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<int>>;
+
+#define POINCARE_DECL_TAIL \
+    const vector<double>& phases, const vector<double>& n_zetas, \
+    const vector<double>& m_thetas, const vector<double>& omegas, \
+    const vector<double>& vpars, int max_hits, double s_min=0.0, \
+    double s_max=1.0, bool phases_stop=false, bool vpars_stop=false
+
+PoincareArrays boozer_poincare_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table, py::array_t<double> srange,
+        py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0,
+        int nparticles, POINCARE_DECL_TAIL, bool vacuum=false);
+
+PoincareArrays boozer_poincare_gpu_tracing(
+        py::array_t<double> quad_pts, py::array_t<double> srange,
+        py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0,
+        int nparticles, POINCARE_DECL_TAIL, bool vacuum=false);
+
+PoincareArrays boozer_collision_poincare_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table, py::array_t<double> srange,
+        py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, double psi0, int nparticles,
+        const vector<ThermalBackground>& backgrounds, POINCARE_DECL_TAIL,
+        bool vacuum=false, unsigned long long rng_seed=0);
+
+PoincareArrays boozer_collision_poincare_gpu_tracing(
+        py::array_t<double> quad_pts, py::array_t<double> srange,
+        py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, double psi0, int nparticles,
+        const vector<ThermalBackground>& backgrounds, POINCARE_DECL_TAIL,
+        bool vacuum=false, unsigned long long rng_seed=0);
+
+#define SAW_POINCARE_DECL_PREFIX \
+    py::array_t<double> srange, py::array_t<double> trange, \
+    py::array_t<double> zrange, double saw_omega, py::array_t<double> saw_srange, \
+    py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats, \
+    int saw_nharmonics, py::array_t<double> stz_init, double m, double q, \
+    double vtotal, py::array_t<double> vtang, py::array_t<double> tmax, double tol, \
+    py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles
+
+PoincareArrays boozer_saw_poincare_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table, SAW_POINCARE_DECL_PREFIX,
+        POINCARE_DECL_TAIL);
+PoincareArrays boozer_saw_poincare_gpu_tracing(
+        py::array_t<double> quad_pts, SAW_POINCARE_DECL_PREFIX, POINCARE_DECL_TAIL);
+
+PoincareArrays boozer_saw_nok_poincare_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table, SAW_POINCARE_DECL_PREFIX,
+        POINCARE_DECL_TAIL);
+PoincareArrays boozer_saw_nok_poincare_gpu_tracing(
+        py::array_t<double> quad_pts, SAW_POINCARE_DECL_PREFIX, POINCARE_DECL_TAIL);
+
+PoincareArrays boozer_saw_collision_poincare_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table, SAW_POINCARE_DECL_PREFIX,
+        const vector<ThermalBackground>& backgrounds, POINCARE_DECL_TAIL,
+        unsigned long long rng_seed=0);
+PoincareArrays boozer_saw_collision_poincare_gpu_tracing(
+        py::array_t<double> quad_pts, SAW_POINCARE_DECL_PREFIX,
+        const vector<ThermalBackground>& backgrounds, POINCARE_DECL_TAIL,
+        unsigned long long rng_seed=0);
+
+PoincareArrays boozer_saw_nok_collision_poincare_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table, SAW_POINCARE_DECL_PREFIX,
+        const vector<ThermalBackground>& backgrounds, POINCARE_DECL_TAIL,
+        unsigned long long rng_seed=0);
+PoincareArrays boozer_saw_nok_collision_poincare_gpu_tracing(
+        py::array_t<double> quad_pts, SAW_POINCARE_DECL_PREFIX,
+        const vector<ThermalBackground>& backgrounds, POINCARE_DECL_TAIL,
+        unsigned long long rng_seed=0);
+
+#undef POINCARE_DECL_TAIL
+#undef SAW_POINCARE_DECL_PREFIX
 
 template<typename T>
 py::array_t<T> test_gpu_interpolation(py::array_t<T> quad_pts, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange, py::array_t<T> loc, std::string coordinates, int n_points);

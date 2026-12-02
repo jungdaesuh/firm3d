@@ -237,34 +237,36 @@ bool check_stopping_criteria(
     double zeta_current = stzvt_current[2];
     double vpar_current = stzvt_current[3];
 
+    const size_t hits_before = res_hits.size();
     // Now check whether we have hit any of the vpar planes
     for (int i = 0; i < vpars.size(); ++i) {
         double vpar = vpars[i];
-        if((vpar_last-vpar != 0) && (vpar_current-vpar != 0) && (((vpar_last-vpar > 0) ? 1 : ((vpar_last-vpar < 0) ? -1 : 0)) != ((vpar_current-vpar > 0) ? 1 : ((vpar_current-vpar < 0) ? -1 : 0)))){ // check whether vpar = vpars[i] was crossed
-            std::function<double(double)> rootfun = [&dense, &y, &vpar_last, &vpar, &stzvt, &axis, &vnorm, &tnorm](double tau){
-                dense.calc_state(tau, y);
-                y_to_stzvt(y, stzvt, axis, vnorm, tnorm);
-                if (vpar == 0) {
-                    return (stzvt[3]-vpar);
-                } else {
-                    // Normalize by vpar since it can be large in magnitude
-                    return (stzvt[3]-vpar)/vpar;
-                }
-            };
-            auto root = toms748_solve(rootfun, tau_last, tau_current, vpar_last-vpar, vpar_current-vpar, roottol, rootmaxit);
-            double f0 = rootfun(root.first);
-            double f1 = rootfun(root.second);
-            double tau_root = std::abs(f0) < std::abs(f1) ? root.first : root.second;
+        const double dv0 = vpar_last - vpar;
+        const double dv1 = vpar_current - vpar;
+        if ((dv0 > 0.0 && dv1 <= 0.0) || (dv0 < 0.0 && dv1 >= 0.0)) {
+            double tau_root;
+            if (dv1 == 0.0) {
+                tau_root = tau_current;
+            } else {
+                // Scale by |vpar| (always positive) so endpoint values match
+                // rootfun's sign for both positive and negative targets.
+                const double scale = (vpar == 0.0) ? 1.0 : std::abs(vpar);
+                std::function<double(double)> rootfun = [&dense, &y, vpar, scale, &stzvt, &axis, &vnorm, &tnorm](double tau){
+                    dense.calc_state(tau, y);
+                    y_to_stzvt(y, stzvt, axis, vnorm, tnorm);
+                    return (stzvt[3] - vpar) / scale;
+                };
+                auto root = toms748_solve(rootfun, tau_last, tau_current, dv0 / scale, dv1 / scale, roottol, rootmaxit);
+                double f0 = rootfun(root.first);
+                double f1 = rootfun(root.second);
+                tau_root = std::abs(f0) < std::abs(f1) ? root.first : root.second;
+            }
             double t_root = tau_root * tnorm;
             dense.calc_state(tau_root, y);
             y_to_stzvt(y, stzvt, axis, vnorm, tnorm);
             vector<double> hit_state = {t_root, double(i) + n_zetas.size()};
             hit_state.insert(hit_state.end(), stzvt.begin(), stzvt.end());
             res_hits.push_back(hit_state);
-            if (vpars_stop) {
-                stop = true;
-                break;
-            }
         }
     }
 
@@ -273,7 +275,9 @@ bool check_stopping_criteria(
     assert(n_zetas.size() == phases.size());
 
     /// Now check whether we have hit any of the phase planes:
-    //  n*zeta + m*theta - omega*t = consts
+    //  n*zeta + m*theta - omega*t = consts (mod 2*pi), enumerating every
+    //  integer crossing on the half-open step interval in chronological order.
+    const double two_pi = 2.0 * M_PI;
     for (int i = 0; i < n_zetas.size(); ++i) {
         double phase = phases[i];
         double nz = n_zetas[i];
@@ -281,29 +285,70 @@ bool check_stopping_criteria(
         double omega = omegas[i];
         double phase_last = nz * zeta_last + mt * theta_last - omega*t_last;
         double phase_current = nz * zeta_current + mt * theta_current - omega*t_current;
+        if (phase_current == phase_last) continue;
+        const double q0 = (phase_last - phase) / two_pi;
+        const double q1 = (phase_current - phase) / two_pi;
 
-        if((std::floor((phase_last-phase)/(2*M_PI)) != std::floor((phase_current-phase)/(2*M_PI))) && (phase_current != phase) && (phase_last != phase)) { // check whether phase+k*2pi for some k was crossed
-            int fak = std::round(((phase_last+phase_current)/2-phase)/(2*M_PI));
-            double phase_shift = fak*2*M_PI + phase;
-            assert((phase_last <= phase_shift && phase_shift <= phase_current) || (phase_current <= phase_shift && phase_shift <= phase_last));
-
-            std::function<double(double)> rootfun = [&phase_shift, &nz, &mt, &omega, &dense, &y, &stzvt, &axis, &vnorm, &tnorm](double tau){
-                dense.calc_state(tau, y);
-                double t = tau * tnorm;
-                y_to_stzvt(y, stzvt, axis, vnorm, tnorm);
-                return nz * stzvt[2] + mt * stzvt[1] - omega*t - phase_shift;
-            };
-            auto root = toms748_solve(rootfun, tau_last, tau_current, phase_last - phase_shift, phase_current - phase_shift, roottol, rootmaxit);
-            double f0 = rootfun(root.first);
-            double f1 = rootfun(root.second);
-            double tau_root = std::abs(f0) < std::abs(f1) ? root.first : root.second;
+        long long k_start, k_end;
+        int k_step;
+        if (phase_current > phase_last) {
+            k_start = static_cast<long long>(std::floor(q0));
+            k_end = static_cast<long long>(std::floor(q1)) + 1;
+            k_step = 1;
+        } else {
+            k_start = static_cast<long long>(std::ceil(q0));
+            k_end = static_cast<long long>(std::ceil(q1)) - 1;
+            k_step = -1;
+        }
+        for (long long k = k_start; (k_step > 0) ? (k <= k_end) : (k >= k_end); k += k_step) {
+            double phase_shift = static_cast<double>(k) * two_pi + phase;
+            const double f_last = phase_last - phase_shift;
+            const double f_curr = phase_current - phase_shift;
+            if (f_last == 0.0) continue;
+            if (f_curr != 0.0 && ((f_last > 0.0) == (f_curr > 0.0))) continue;
+            double tau_root;
+            if (f_curr == 0.0) {
+                tau_root = tau_current;
+            } else {
+                std::function<double(double)> rootfun = [phase_shift, nz, mt, omega, &dense, &y, &stzvt, &axis, &vnorm, &tnorm](double tau){
+                    dense.calc_state(tau, y);
+                    double t = tau * tnorm;
+                    y_to_stzvt(y, stzvt, axis, vnorm, tnorm);
+                    return nz * stzvt[2] + mt * stzvt[1] - omega*t - phase_shift;
+                };
+                auto root = toms748_solve(rootfun, tau_last, tau_current, f_last, f_curr, roottol, rootmaxit);
+                double f0 = rootfun(root.first);
+                double f1 = rootfun(root.second);
+                tau_root = std::abs(f0) < std::abs(f1) ? root.first : root.second;
+            }
             double t_root = tau_root * tnorm;
             dense.calc_state(tau_root, y);
             y_to_stzvt(y, stzvt, axis, vnorm, tnorm);
             vector<double> hit_state = {t_root, double(i)};
             hit_state.insert(hit_state.end(), stzvt.begin(), stzvt.end());
             res_hits.push_back(hit_state);
-            if (phases_stop && !stop) {
+        }
+    }
+
+    // Order all plane crossings chronologically and stop at the earliest
+    // triggering event, dropping any crossings after it.
+    if (res_hits.size() > hits_before + 1) {
+        std::stable_sort(
+            res_hits.begin() + static_cast<std::ptrdiff_t>(hits_before),
+            res_hits.end(),
+            [](const vector<double>& a, const vector<double>& b) {
+                if (a[0] != b[0]) return a[0] < b[0];
+                return a[1] < b[1];
+            });
+    }
+    if (phases_stop || vpars_stop) {
+        const double n_ph = static_cast<double>(n_zetas.size());
+        for (size_t k = hits_before; k < res_hits.size(); ++k) {
+            const double idx = res_hits[k][1];
+            const bool is_phase = idx >= 0.0 && idx < n_ph;
+            const bool is_vpar = idx >= n_ph;
+            if ((is_phase && phases_stop) || (is_vpar && vpars_stop)) {
+                res_hits.resize(k + 1);
                 stop = true;
                 break;
             }
