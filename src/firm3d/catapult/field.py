@@ -390,25 +390,57 @@ def _check_stellarator_symmetry(field):
         )
 
 
-def _validate_perturbed_waves(waves):
+def _snapshot_perturbed_waves(waves, dtype=np.float64):
+    """Validate and capture an immutable snapshot of SAW harmonic parameters."""
     if len(waves) == 0:
         raise ValueError("GPU SAW tracing requires at least one harmonic.")
 
+    records = []
+    omegas = []
+    phases = []
+    ms = []
+    ns = []
     for wave in waves:
-        if float(wave.phase) != 0.0:
-            raise NotImplementedError(
-                "GPU SAW tracing requires phase == 0 for all harmonics."
+        omega = float(wave.omega)
+        if not np.isfinite(omega) or omega == 0.0:
+            raise ValueError(
+                "GPU SAW tracing requires finite non-zero omega for all harmonics."
             )
-
-    omega = float(waves[0].omega)
-    for wave in waves[1:]:
-        if float(wave.omega) != omega:
-            raise NotImplementedError(
-                "GPU SAW tracing requires all harmonics to share a single "
-                "frequency omega."
+        phase = float(wave.phase)
+        if not np.isfinite(phase):
+            raise ValueError(
+                "GPU SAW tracing requires finite phase for all harmonics."
             )
+        phim = int(wave.Phim)
+        phin = int(wave.Phin)
+        s_basis_tuple = tuple(float(s) for s in wave.phihat.get_s_basis())
+        phihat_tuple = tuple(float(wave.phihat(s)) for s in s_basis_tuple)
+        omegas.append(omega)
+        phases.append(phase)
+        ms.append(phim)
+        ns.append(phin)
+        records.append((phim, phin, omega, phase, s_basis_tuple, phihat_tuple))
 
-    s_basis = np.asarray(waves[0].phihat.get_s_basis(), dtype=np.float64)
+    dt = np.dtype(dtype).type
+    omegas_arr = np.asarray(omegas, dtype=np.float64)
+    phases_arr = np.asarray(phases, dtype=np.float64)
+    with np.errstate(all="ignore"):
+        omegas_t = omegas_arr.astype(dt)
+        inv_t = dt(1.0) / omegas_t
+    if (
+        not np.all(np.isfinite(omegas_t))
+        or not np.all(omegas_t != dt(0.0))
+        or not np.all(np.isfinite(inv_t))
+        or not np.all(inv_t != dt(0.0))
+        or not np.all(np.isfinite(phases_arr))
+    ):
+        prec_name = "single" if np.dtype(dtype) == np.float32 else "double"
+        raise ValueError(
+            f"GPU SAW tracing in {prec_name} precision requires finite, "
+            "non-zero and invertible omega values and finite phases."
+        )
+
+    s_basis = np.asarray(records[0][4], dtype=np.float64)
     if s_basis.ndim != 1 or len(s_basis) < 2:
         raise NotImplementedError(
             "GPU SAW tracing requires a radial s grid with at least two points."
@@ -422,8 +454,8 @@ def _validate_perturbed_waves(waves):
             "GPU SAW tracing requires a finite radial s grid starting at "
             "s = 0 with positive span."
         )
-    for wave in waves[1:]:
-        other = np.asarray(wave.phihat.get_s_basis(), dtype=np.float64)
+    for rec in records[1:]:
+        other = np.asarray(rec[4], dtype=np.float64)
         if other.shape != s_basis.shape or not np.allclose(
             other, s_basis, rtol=1e-12, atol=1e-15
         ):
@@ -437,6 +469,25 @@ def _validate_perturbed_waves(waves):
         raise NotImplementedError(
             "GPU SAW tracing requires a uniform radial s grid."
         )
+
+    saw_phihats = np.ascontiguousarray(
+        np.column_stack([np.asarray(rec[5], dtype=np.float64) for rec in records]),
+        dtype=dtype,
+    )
+    return {
+        "fingerprint": tuple(records),
+        "nharmonics": len(records),
+        "omegas": np.ascontiguousarray(omegas_arr, dtype=np.float64),
+        "phases": np.ascontiguousarray(phases_arr, dtype=np.float64),
+        "srange": (float(s_basis[0]), float(s_basis[-1]), len(s_basis)),
+        "m": tuple(ms),
+        "n": tuple(ns),
+        "phihats": saw_phihats,
+    }
+
+
+def _validate_perturbed_waves(waves, dtype=np.float64):
+    _snapshot_perturbed_waves(waves, dtype=dtype)
 
 
 class _CatapultBoozerTable(_CatapultTable):
@@ -601,14 +652,32 @@ class CatapultPerturbedBoozerField(_CatapultBoozerTable):
         maxJ: The largest Jacobian seen on the grid, for rejection sampling
             of positions.
         field_type, vacuum, nfp, psi0: Taken from the equilibrium.
-        saw_omega, saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics: The
-            waves, as the kernels take them.
+        saw_omega, saw_omegas, saw_phases, saw_srange, saw_m, saw_n, saw_phihats,
+        saw_nharmonics: The waves, as the kernels take them. ``saw_omega`` is the
+            shared frequency and raises ``ValueError`` for a multi-frequency
+            superposition; use ``saw_omegas`` (one frequency per harmonic) and
+            ``saw_phases`` instead.
     """
 
     def __init__(
-        self, perturbed_field, ns, ntheta, nzeta, precision="double", mode=None
+        self,
+        perturbed_field,
+        ns,
+        ntheta,
+        nzeta,
+        precision="double",
+        mode=None,
+        *,
+        _wave_snapshot=None,
+        _B0=None,
     ):
-        if not isinstance(perturbed_field, ShearAlfvenWavesSuperposition):
+        if not isinstance(perturbed_field, ShearAlfvenWavesSuperposition) and not (
+            _wave_snapshot is not None
+            and _B0 is not None
+            and isinstance(
+                perturbed_field, (ShearAlfvenWave, firm3dpp.ShearAlfvenWave)
+            )
+        ):
             raise TypeError(
                 "CatapultPerturbedBoozerField needs a ShearAlfvenWavesSuperposition; "
                 "use CatapultBoozerField for an equilibrium field"
@@ -618,10 +687,14 @@ class CatapultPerturbedBoozerField(_CatapultBoozerTable):
             field_types = ("vac", "nok", "")
         else:
             field_types = ("vac", "nok")
-        B0 = perturbed_field.B0
+        B0 = _B0 if _B0 is not None else perturbed_field.B0
         super().__init__(B0, ns, ntheta, nzeta, precision, field_types)
-        waves = [perturbed_field.get_wave(i) for i in range(len(perturbed_field))]
-        _validate_perturbed_waves(waves)
+        if _wave_snapshot is None:
+            wave_getter = getattr(
+                perturbed_field, "peek_wave", perturbed_field.get_wave
+            )
+            waves = [wave_getter(i) for i in range(len(perturbed_field))]
+            _wave_snapshot = _snapshot_perturbed_waves(waves, dtype=self.dtype)
         self.perturbed_field = perturbed_field
         self.B0 = B0
         if mode is not None:
@@ -633,21 +706,68 @@ class CatapultPerturbedBoozerField(_CatapultBoozerTable):
         )
         self._set_table(quad_info, (srange, trange, zrange))
         self.maxJ = maxJ
-        self.saw_nharmonics = len(waves)
-        self.saw_omega = waves[0].omega
-        saw_s = waves[0].phihat.get_s_basis()
-        self.saw_srange = (saw_s[0], saw_s[-1], len(saw_s))
-        self.saw_m = [wave.Phim for wave in waves]
-        self.saw_n = [wave.Phin for wave in waves]
-        self.saw_phihats = np.ascontiguousarray(
-            np.column_stack(
-                [np.array([wave.phihat(s_val) for s_val in saw_s]) for wave in waves]
-            ),
-            dtype=self.dtype,
-        )
+        self._saw_nharmonics = int(_wave_snapshot["nharmonics"])
+        self.saw_omegas = _wave_snapshot["omegas"].copy()
+        self.saw_omegas.flags.writeable = False
+        self.saw_phases = _wave_snapshot["phases"].copy()
+        self.saw_phases.flags.writeable = False
+        self._saw_srange = tuple(_wave_snapshot["srange"])
+        self.saw_m = list(_wave_snapshot["m"])
+        self.saw_n = list(_wave_snapshot["n"])
+        self.saw_phihats = _wave_snapshot["phihats"].copy()
+        self.saw_phihats.flags.writeable = False
+
+    @property
+    def saw_nharmonics(self):
+        return self._saw_nharmonics
+
+    @property
+    def saw_srange(self):
+        return self._saw_srange
+
+    def __setstate__(self, state):
+        state = dict(state)
+        legacy_omega = state.pop("saw_omega", None)
+        legacy_nh = state.pop("saw_nharmonics", None)
+        legacy_srange = state.pop("saw_srange", None)
+        super().__setstate__(state)
+        if "_saw_nharmonics" not in self.__dict__:
+            self._saw_nharmonics = int(legacy_nh) if legacy_nh is not None else 0
+        if "_saw_srange" not in self.__dict__ and legacy_srange is not None:
+            self._saw_srange = tuple(legacy_srange)
+        nh = int(self._saw_nharmonics)
+        if "saw_omegas" not in self.__dict__:
+            if legacy_omega is not None:
+                omegas = np.full(nh, float(legacy_omega), dtype=np.float64)
+            else:
+                omegas = np.empty(0, dtype=np.float64)
+            omegas.flags.writeable = False
+            self.saw_omegas = omegas
+        elif isinstance(self.saw_omegas, np.ndarray):
+            self.saw_omegas = np.ascontiguousarray(self.saw_omegas, dtype=np.float64)
+            self.saw_omegas.flags.writeable = False
+        if "saw_phases" not in self.__dict__:
+            phases = np.zeros(nh, dtype=np.float64)
+            phases.flags.writeable = False
+            self.saw_phases = phases
+        elif isinstance(self.saw_phases, np.ndarray):
+            self.saw_phases = np.ascontiguousarray(self.saw_phases, dtype=np.float64)
+            self.saw_phases.flags.writeable = False
+        if isinstance(getattr(self, "saw_phihats", None), np.ndarray):
+            self.saw_phihats = self.saw_phihats.copy()
+            self.saw_phihats.flags.writeable = False
 
     def _expected_ncols(self):
         return 10
+
+    @property
+    def saw_omega(self):
+        """The single shared frequency, or ``ValueError`` if they differ."""
+        if len(self.saw_omegas) > 0 and np.all(self.saw_omegas == self.saw_omegas[0]):
+            return float(self.saw_omegas[0])
+        raise ValueError(
+            "Perturbed field has multiple wave frequencies; use saw_omegas."
+        )
 
     @property
     def mode(self):

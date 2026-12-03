@@ -257,9 +257,13 @@ def get_catapult_boozer_field(field, *, mode=None, precision=None, resolution=No
 
 
 def get_catapult_perturbed_field(
-    perturbed_field, *, mode=None, precision=None, resolution=None
+    perturbed_field, *, mode=None, precision=None, resolution=None, comm=None
 ):
     """Return the cached :class:`CatapultPerturbedBoozerField` for a SAW."""
     return get_gpu_backend().get_catapult_perturbed_field(
-        perturbed_field, mode=mode, precision=precision, resolution=resolution
+        perturbed_field,
+        mode=mode,
+        precision=precision,
+        resolution=resolution,
+        comm=comm,
     )

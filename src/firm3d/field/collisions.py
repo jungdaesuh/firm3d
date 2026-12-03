@@ -818,12 +818,13 @@ def trace_particles_boozer_perturbed_with_collisions(
 
         def _build_perturbed_collision_field():
             cf = get_catapult_perturbed_field(
-                perturbed_field, mode=resolved_mode, precision="double"
+                perturbed_field, mode=resolved_mode, precision="double", comm=comm
             )
             vtotal, v0 = 0.0, np.empty(0, dtype=np.float64)
             if nparticles > 0:
-                cf.B0.set_points(stz_arr)
-                B = np.asarray(cf.B0.modB(), dtype=np.float64).reshape(-1)
+                with backend.field_eval_lock(cf.B0):
+                    cf.B0.set_points(stz_arr)
+                    B = np.asarray(cf.B0.modB(), dtype=np.float64).reshape(-1)
                 v0 = np.sqrt(vpar_arr**2 + 2.0 * mus_arr * np.abs(B))
                 active = tmax_arr > 0.0
                 if np.any(active):

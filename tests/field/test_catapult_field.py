@@ -24,6 +24,7 @@ from firm3d.catapult.utils import (
 )
 from firm3d.field.boozermagneticfield import (
     BoozerRadialInterpolant,
+    ShearAlfvenHarmonic,
     ShearAlfvenWavesSuperposition,
 )
 from firm3d.field.tracing import trace_particles_boozer
@@ -227,6 +228,83 @@ class TestCatapultPerturbedBoozerField(unittest.TestCase):
         # an equilibrium belongs to CatapultBoozerField
         with self.assertRaises(TypeError):
             CatapultPerturbedBoozerField(self.field, *RESOLUTION)
+
+    def _wave(self, base, omega, phase):
+        s = [float(x) for x in base.phihat.get_s_basis()]
+        phihat = [float(base.phihat(x)) for x in s]
+        return ShearAlfvenHarmonic((s, phihat), base.Phim, base.Phin, omega, phase,
+                                   self.field)
+
+    def test_multi_frequency_nonzero_phase(self):
+        base = self.saw.get_wave(0)
+        waves = ShearAlfvenWavesSuperposition(
+            [self._wave(base, 1.2e5, 0.4), self._wave(base, 2.7e5, -1.1)]
+        )
+        cfield = CatapultPerturbedBoozerField(waves, *RESOLUTION)
+        np.testing.assert_array_equal(cfield.saw_omegas, [1.2e5, 2.7e5])
+        np.testing.assert_array_equal(cfield.saw_phases, [0.4, -1.1])
+        with self.assertRaisesRegex(ValueError, "multiple wave frequencies"):
+            _ = cfield.saw_omega
+
+    def test_single_frequency_saw_omega_is_scalar(self):
+        cfield = CatapultPerturbedBoozerField(self.saw, *RESOLUTION)
+        self.assertEqual(cfield.saw_omega, float(cfield.saw_omegas[0]))
+        self.assertIsInstance(cfield.saw_omega, float)
+        np.testing.assert_array_equal(
+            cfield.saw_phases,
+            [float(self.saw.get_wave(i).phase) for i in range(len(self.saw))],
+        )
+
+    def test_bad_wave_values_fail_closed(self):
+        base = self.saw.get_wave(0)
+        cases = {
+            "zero omega": (self._wave(base, 0.0, 0.0), "double"),
+            "nan omega": (self._wave(base, np.nan, 0.0), "double"),
+            "inf omega": (self._wave(base, np.inf, 0.0), "double"),
+            "nan phase": (self._wave(base, 1e5, np.nan), "double"),
+            "inf phase": (self._wave(base, 1e5, np.inf), "double"),
+            "f64 reciprocal overflow": (self._wave(base, 1e-310, 0.0), "double"),
+            "f32 reciprocal overflow": (self._wave(base, 1e-45, 0.0), "single"),
+            "f32 rounded-omega reciprocal overflow": (
+                self._wave(base, (2.0**-128) * (1.0 + 1e-7), 0.0),
+                "single",
+            ),
+            "f32 underflow to zero": (self._wave(base, 1e-46, 0.0), "single"),
+            "f32 omega overflow": (self._wave(base, 1e39, 0.0), "single"),
+        }
+        for name, (wave, precision) in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                CatapultPerturbedBoozerField(
+                    ShearAlfvenWavesSuperposition([wave]), *RESOLUTION,
+                    precision=precision,
+                )
+
+        # Finite float64 phases larger than FLT_MAX reduce mod 2*pi in double
+        # on the host before casting to float32, so single precision accepts them.
+        large_phase_wave = self._wave(base, 1e5, 1e40)
+        single_large = CatapultPerturbedBoozerField(
+            ShearAlfvenWavesSuperposition([large_phase_wave]),
+            *RESOLUTION,
+            precision="single",
+        )
+        np.testing.assert_array_equal(single_large.saw_phases, [1e40])
+        self.assertFalse(single_large.saw_phases.flags.writeable)
+        self.assertFalse(single_large.saw_omegas.flags.writeable)
+        self.assertFalse(single_large.saw_phihats.flags.writeable)
+        with self.assertRaises(ValueError):
+            single_large.saw_phases[0] = 0.0
+
+        # Legacy scalar-saw_omega pickle state restores saw_omegas and saw_phases.
+        state = single_large.__getstate__()
+        state.pop("saw_omegas", None)
+        state.pop("saw_phases", None)
+        state["saw_omega"] = 1e5
+        restored = CatapultPerturbedBoozerField.__new__(CatapultPerturbedBoozerField)
+        restored.__setstate__(state)
+        self.assertEqual(restored.saw_omega, 1e5)
+        np.testing.assert_array_equal(restored.saw_omegas, [1e5])
+        np.testing.assert_array_equal(restored.saw_phases, [0.0])
+        self.assertFalse(restored.saw_phases.flags.writeable)
 
     def test_single_precision(self):
         double = CatapultPerturbedBoozerField(self.saw, *RESOLUTION)

@@ -20,6 +20,7 @@ from firm3d.catapult.field import (
     CatapultCartesianField,
     CatapultPerturbedBoozerField,
 )
+from firm3d.catapult.utils import field_eval_lock
 from firm3d.field.collisions import (
     ThermalBackground,
     _validate_coulomb_log,
@@ -108,7 +109,8 @@ def _launch_boozer(
     # instead tells the one kernel whether to assume a vacuum
     if isinstance(cfield, CatapultPerturbedBoozerField):
         kwargs.update(
-            saw_omega=cfield.saw_omega,
+            saw_omega=cfield.saw_omegas,
+            saw_phases=cfield.saw_phases,
             saw_srange=cfield.saw_srange,
             saw_m=cfield.saw_m,
             saw_n=cfield.saw_n,
@@ -675,8 +677,9 @@ def trace_particles_boozer_perturbed_gpu(
         # the speed the kernel normalizes by, from the first particle's
         # energy at its birth point in the equilibrium
         stz0 = np.asarray(stz_inits[:1], dtype=np.float64)
-        perturbed_field.B0.set_points(stz0)
-        modB = perturbed_field.B0.modB()[0, 0]
+        with field_eval_lock(perturbed_field.B0):
+            perturbed_field.B0.set_points(stz0)
+            modB = perturbed_field.B0.modB()[0, 0]
         v2 = parallel_speeds[0] ** 2 + 2 * mus[0] * modB
         if not np.isfinite(v2) or v2 <= 0:
             raise ValueError(
@@ -904,7 +907,8 @@ def _launch_poincare(
     }
     if isinstance(cfield, CatapultPerturbedBoozerField):
         kwargs.update(
-            saw_omega=cfield.saw_omega,
+            saw_omega=cfield.saw_omegas,
+            saw_phases=cfield.saw_phases,
             saw_srange=cfield.saw_srange,
             saw_m=cfield.saw_m,
             saw_n=cfield.saw_n,
@@ -1091,10 +1095,11 @@ def trace_poincare_boozer_perturbed_gpu(
         if not np.any(active):
             vtotal = 1.0
         else:
-            perturbed_field.B0.set_points(stz)
-            B0 = np.abs(
-                np.asarray(perturbed_field.B0.modB(), dtype=np.float64).reshape(-1)
-            )
+            with field_eval_lock(perturbed_field.B0):
+                perturbed_field.B0.set_points(stz)
+                B0 = np.abs(
+                    np.asarray(perturbed_field.B0.modB(), dtype=np.float64).reshape(-1)
+                )
             v0 = np.sqrt(vpar**2 + 2.0 * mus_arr * B0)
             positive = np.flatnonzero(active & np.isfinite(v0) & (v0 > 0.0))
             if len(positive) == 0:
@@ -1240,7 +1245,8 @@ def _launch_boozer_saw_collision(
     with cfield._launch_quad_pts() as quad_pts:
         out = trace(
             quad_pts=quad_pts, srange=cfield.srange, trange=cfield.trange,
-            zrange=cfield.zrange, saw_omega=cfield.saw_omega,
+            zrange=cfield.zrange, saw_omega=cfield.saw_omegas,
+            saw_phases=cfield.saw_phases,
             saw_srange=cfield.saw_srange, saw_m=cfield.saw_m, saw_n=cfield.saw_n,
             saw_phihats=cfield.saw_phihats,
             saw_nharmonics=cfield.saw_nharmonics, stz_init=x_inits,
@@ -1469,8 +1475,9 @@ def trace_particles_boozer_perturbed_with_collisions_gpu(
         backgrounds, mass, charge, "trace_particles_boozer_perturbed_gpu"
     )
     # the initial speed of each particle sets the first trajectory row
-    perturbed_field.B0.set_points(stz)
-    B0 = np.asarray(perturbed_field.B0.modB(), dtype=np.float64).reshape(-1)
+    with field_eval_lock(perturbed_field.B0):
+        perturbed_field.B0.set_points(stz)
+        B0 = np.asarray(perturbed_field.B0.modB(), dtype=np.float64).reshape(-1)
     v0 = np.sqrt(vpar**2 + 2.0 * mus_arr * np.abs(B0))
     active = tmax_arr > 0.0
     if not np.any(active):

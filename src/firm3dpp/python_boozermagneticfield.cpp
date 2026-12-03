@@ -532,6 +532,8 @@ void init_boozermagneticfields(py::module_ &m){
       .def("get_extrapolate", &InterpolatedBoozerField::get_extrapolate)
       .def("get_psi0", &InterpolatedBoozerField::get_psi0)
       .def("get_field_type", &InterpolatedBoozerField::get_field_type)
+      .def("has_mpi_comm", &InterpolatedBoozerField::has_mpi_comm)
+      .def("has_source_field", &InterpolatedBoozerField::has_source_field)
       ;
 
     // ShearAlfvenWave:
@@ -649,6 +651,7 @@ void init_boozermagneticfields(py::module_ &m){
         .def("add_wave", &ShearAlfvenWavesSuperposition::add_wave)
         .def("set_points", &ShearAlfvenWavesSuperposition::set_points)
         .def("get_wave", &ShearAlfvenWavesSuperposition::get_wave)
+        .def("peek_wave", &ShearAlfvenWavesSuperposition::peek_wave)
         .def("size", &ShearAlfvenWavesSuperposition::size)
         .def("__len__", &ShearAlfvenWavesSuperposition::size)
         .def("__getitem__", [](const ShearAlfvenWavesSuperposition& self, size_t index) {

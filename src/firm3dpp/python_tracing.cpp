@@ -66,7 +66,8 @@ static void bind_saw_collision(py::module_ &m, const char* name, Fn fn){
         py::arg("psi0"),
         py::arg("nparticles"),
         py::arg("backgrounds"),
-        py::arg("rng_seed") = (unsigned long long)0);
+        py::arg("rng_seed") = (unsigned long long)0,
+        py::arg("saw_phases") = py::none());
 }
 
 // Poincare entry points return (endpoints, hits, hit_counts).  The crossing
@@ -115,7 +116,8 @@ static void bind_poincare_saw(py::module_ &m, const char* name, Fn fn){
             py::arg("m_thetas"), py::arg("omegas"), py::arg("vpars"),
             py::arg("max_hits"), py::arg("s_min") = 0.0, py::arg("s_max") = 1.0,
             py::arg("phases_stop") = false, py::arg("vpars_stop") = false,
-            py::arg("rng_seed") = (unsigned long long)0);
+            py::arg("rng_seed") = (unsigned long long)0,
+            py::arg("saw_phases") = py::none());
     } else {
         m.def(name, fn,
             py::arg("quad_pts").noconvert(), py::arg("srange"), py::arg("trange"),
@@ -128,9 +130,47 @@ static void bind_poincare_saw(py::module_ &m, const char* name, Fn fn){
             py::arg("phases"), py::arg("n_zetas"), py::arg("m_thetas"),
             py::arg("omegas"), py::arg("vpars"), py::arg("max_hits"),
             py::arg("s_min") = 0.0, py::arg("s_max") = 1.0,
-            py::arg("phases_stop") = false, py::arg("vpars_stop") = false);
+            py::arg("phases_stop") = false, py::arg("vpars_stop") = false,
+            py::arg("saw_phases") = py::none());
     }
 }
+
+template <typename T, typename FirstArg>
+using SawTraceFn = vector<T> (*)(FirstArg, py::array_t<double>, py::array_t<double>, py::array_t<double>,
+    py::array_t<double>, py::array_t<double>, py::array_t<int>, py::array_t<int>, py::array_t<T>, int,
+    py::array_t<T>, double, double, double, py::array_t<T>, py::array_t<double>, double, py::array_t<T>,
+    py::array_t<T>, double, int, std::optional<py::array_t<double>>);
+
+template <typename FirstArg>
+using SawCollisionFn = vector<double> (*)(FirstArg, py::array_t<double>, py::array_t<double>, py::array_t<double>,
+    py::array_t<double>, py::array_t<double>, py::array_t<int>, py::array_t<int>, py::array_t<double>, int,
+    py::array_t<double>, double, double, double, py::array_t<double>, py::array_t<double>, double, py::array_t<double>,
+    py::array_t<double>, double, int, const vector<ThermalBackground>&, unsigned long long, std::optional<py::array_t<double>>);
+
+template <typename FirstArg>
+using SawPoincareFn = PoincareArrays (*)(FirstArg, py::array_t<double>, py::array_t<double>, py::array_t<double>,
+    py::array_t<double>, py::array_t<double>, py::array_t<int>, py::array_t<int>, py::array_t<double>, int,
+    py::array_t<double>, double, double, double, py::array_t<double>, py::array_t<double>, double, py::array_t<double>,
+    py::array_t<double>, double, int, const vector<double>&, const vector<double>&, const vector<double>&,
+    const vector<double>&, const vector<double>&, int, double, double, bool, bool, std::optional<py::array_t<double>>);
+
+template <typename FirstArg>
+using SawCollisionPoincareFn = PoincareArrays (*)(FirstArg, py::array_t<double>, py::array_t<double>, py::array_t<double>,
+    py::array_t<double>, py::array_t<double>, py::array_t<int>, py::array_t<int>, py::array_t<double>, int,
+    py::array_t<double>, double, double, double, py::array_t<double>, py::array_t<double>, double, py::array_t<double>,
+    py::array_t<double>, double, int, const vector<ThermalBackground>&, const vector<double>&, const vector<double>&,
+    const vector<double>&, const vector<double>&, const vector<double>&, int, double, double, bool, bool,
+    unsigned long long, std::optional<py::array_t<double>>);
+
+template <typename T>
+using SawTestDerivFn = py::array_t<T> (*)(py::array_t<T>, py::array_t<double>, py::array_t<double>, py::array_t<double>,
+    py::array_t<double>, py::array_t<double>, py::array_t<int>, py::array_t<int>, py::array_t<T>, int,
+    py::array_t<T>, py::array_t<T>, py::array_t<T>, double, double, double, double, int, std::optional<py::array_t<double>>);
+
+using SawTestTimestepFn = vector<double> (*)(py::array_t<double>, py::array_t<double>, py::array_t<double>, py::array_t<double>,
+    py::array_t<double>, py::array_t<double>, py::array_t<int>, py::array_t<int>, py::array_t<double>, int,
+    py::array_t<double>, double, double, double, py::array_t<double>, py::array_t<double>, double, double, int,
+    std::optional<py::array_t<double>>);
 
 template <typename T>
 static void bind_table_tracing(py::module_ &m){
@@ -152,31 +192,31 @@ static void bind_table_tracing(py::module_ &m){
             "vtotal"_a, "vtang"_a.noconvert(), "tmax"_a, "tol"_a, "dt_in"_a.noconvert(), "nparticles"_a,
             "backgrounds"_a, "rng_seed"_a = (unsigned long long)0);
         bind_saw_collision(m, "boozer_saw_collision_gpu_tracing",
-            &boozer_saw_collision_gpu_tracing_with_table);
+            static_cast<SawCollisionFn<DeviceInterpolantTable<double> const&>>(&boozer_saw_collision_gpu_tracing_with_table));
         bind_saw_collision(m, "boozer_saw_nok_collision_gpu_tracing",
-            &boozer_saw_nok_collision_gpu_tracing_with_table);
+            static_cast<SawCollisionFn<DeviceInterpolantTable<double> const&>>(&boozer_saw_nok_collision_gpu_tracing_with_table));
         bind_poincare_equilibrium<false>(m, "boozer_poincare_gpu_tracing",
             &boozer_poincare_gpu_tracing_with_table);
         bind_poincare_equilibrium<true>(m, "boozer_collision_poincare_gpu_tracing",
             &boozer_collision_poincare_gpu_tracing_with_table);
         bind_poincare_saw<false>(m, "boozer_saw_poincare_gpu_tracing",
-            &boozer_saw_poincare_gpu_tracing_with_table);
+            static_cast<SawPoincareFn<DeviceInterpolantTable<double> const&>>(&boozer_saw_poincare_gpu_tracing_with_table));
         bind_poincare_saw<false>(m, "boozer_saw_nok_poincare_gpu_tracing",
-            &boozer_saw_nok_poincare_gpu_tracing_with_table);
+            static_cast<SawPoincareFn<DeviceInterpolantTable<double> const&>>(&boozer_saw_nok_poincare_gpu_tracing_with_table));
         bind_poincare_saw<true>(m, "boozer_saw_collision_poincare_gpu_tracing",
-            &boozer_saw_collision_poincare_gpu_tracing_with_table);
+            static_cast<SawCollisionPoincareFn<DeviceInterpolantTable<double> const&>>(&boozer_saw_collision_poincare_gpu_tracing_with_table));
         bind_poincare_saw<true>(m, "boozer_saw_nok_collision_poincare_gpu_tracing",
-            &boozer_saw_nok_collision_poincare_gpu_tracing_with_table);
+            static_cast<SawCollisionPoincareFn<DeviceInterpolantTable<double> const&>>(&boozer_saw_nok_collision_poincare_gpu_tracing_with_table));
     }
-    using SawFn = decltype(&boozer_saw_gpu_tracing_with_table<T>);
+    using SawFn = SawTraceFn<T, DeviceInterpolantTable<T> const&>;
     const std::pair<const char*, SawFn> saw_entry_points[] = {
-        {"boozer_saw_gpu_tracing", &boozer_saw_gpu_tracing_with_table<T>},
-        {"boozer_saw_nok_gpu_tracing", &boozer_saw_nok_gpu_tracing_with_table<T>}};
+        {"boozer_saw_gpu_tracing", static_cast<SawFn>(&boozer_saw_gpu_tracing_with_table<T>)},
+        {"boozer_saw_nok_gpu_tracing", static_cast<SawFn>(&boozer_saw_nok_gpu_tracing_with_table<T>)}};
     for (const auto& [name, fn] : saw_entry_points) {
         m.def(name, fn, "quad_pts"_a, "srange"_a, "trange"_a, "zrange"_a, "saw_omega"_a, "saw_srange"_a,
             "saw_m"_a, "saw_n"_a, "saw_phihats"_a.noconvert(), "saw_nharmonics"_a, "stz_init"_a.noconvert(),
             "m"_a, "q"_a, "vtotal"_a, "vtang"_a.noconvert(), "tmax"_a, "tol"_a, "dt_in"_a.noconvert(),
-            "mu_in"_a.noconvert(), "psi0"_a, "nparticles"_a);
+            "mu_in"_a.noconvert(), "psi0"_a, "nparticles"_a, "saw_phases"_a = py::none());
     }
 }
 #endif
@@ -476,7 +516,7 @@ void init_tracing(py::module_ &m){
         py::arg("rng_seed")=(unsigned long long)0
     );
 
-    m.def("boozer_saw_gpu_tracing", &boozer_saw_gpu_tracing<double>,
+    m.def("boozer_saw_gpu_tracing", static_cast<SawTraceFn<double, py::array_t<double>>>(&boozer_saw_gpu_tracing<double>),
         py::arg("quad_pts").noconvert(),
         py::arg("srange"),
         py::arg("trange"),
@@ -497,10 +537,11 @@ void init_tracing(py::module_ &m){
         py::arg("dt_in").noconvert(),
         py::arg("mu_in").noconvert(),
         py::arg("psi0"),
-        py::arg("nparticles")
+        py::arg("nparticles"),
+        py::arg("saw_phases") = py::none()
         );
 
-    m.def("boozer_saw_gpu_tracing", &boozer_saw_gpu_tracing<float>,
+    m.def("boozer_saw_gpu_tracing", static_cast<SawTraceFn<float, py::array_t<float>>>(&boozer_saw_gpu_tracing<float>),
         py::arg("quad_pts").noconvert(),
         py::arg("srange"),
         py::arg("trange"),
@@ -521,10 +562,11 @@ void init_tracing(py::module_ &m){
         py::arg("dt_in").noconvert(),
         py::arg("mu_in").noconvert(),
         py::arg("psi0"),
-        py::arg("nparticles")
+        py::arg("nparticles"),
+        py::arg("saw_phases") = py::none()
         );
 
-    m.def("boozer_saw_nok_gpu_tracing", &boozer_saw_nok_gpu_tracing<double>,
+    m.def("boozer_saw_nok_gpu_tracing", static_cast<SawTraceFn<double, py::array_t<double>>>(&boozer_saw_nok_gpu_tracing<double>),
         py::arg("quad_pts").noconvert(),
         py::arg("srange"),
         py::arg("trange"),
@@ -545,10 +587,11 @@ void init_tracing(py::module_ &m){
         py::arg("dt_in").noconvert(),
         py::arg("mu_in").noconvert(),
         py::arg("psi0"),
-        py::arg("nparticles")
+        py::arg("nparticles"),
+        py::arg("saw_phases") = py::none()
         );
 
-    m.def("boozer_saw_nok_gpu_tracing", &boozer_saw_nok_gpu_tracing<float>,
+    m.def("boozer_saw_nok_gpu_tracing", static_cast<SawTraceFn<float, py::array_t<float>>>(&boozer_saw_nok_gpu_tracing<float>),
         py::arg("quad_pts").noconvert(),
         py::arg("srange"),
         py::arg("trange"),
@@ -569,26 +612,27 @@ void init_tracing(py::module_ &m){
         py::arg("dt_in").noconvert(),
         py::arg("mu_in").noconvert(),
         py::arg("psi0"),
-        py::arg("nparticles")
+        py::arg("nparticles"),
+        py::arg("saw_phases") = py::none()
         );
 
     bind_saw_collision(m, "boozer_saw_collision_gpu_tracing",
-        &boozer_saw_collision_gpu_tracing);
+        static_cast<SawCollisionFn<py::array_t<double>>>(&boozer_saw_collision_gpu_tracing));
     bind_saw_collision(m, "boozer_saw_nok_collision_gpu_tracing",
-        &boozer_saw_nok_collision_gpu_tracing);
+        static_cast<SawCollisionFn<py::array_t<double>>>(&boozer_saw_nok_collision_gpu_tracing));
 
     bind_poincare_equilibrium<false>(m, "boozer_poincare_gpu_tracing",
         &boozer_poincare_gpu_tracing);
     bind_poincare_equilibrium<true>(m, "boozer_collision_poincare_gpu_tracing",
         &boozer_collision_poincare_gpu_tracing);
     bind_poincare_saw<false>(m, "boozer_saw_poincare_gpu_tracing",
-        &boozer_saw_poincare_gpu_tracing);
+        static_cast<SawPoincareFn<py::array_t<double>>>(&boozer_saw_poincare_gpu_tracing));
     bind_poincare_saw<false>(m, "boozer_saw_nok_poincare_gpu_tracing",
-        &boozer_saw_nok_poincare_gpu_tracing);
+        static_cast<SawPoincareFn<py::array_t<double>>>(&boozer_saw_nok_poincare_gpu_tracing));
     bind_poincare_saw<true>(m, "boozer_saw_collision_poincare_gpu_tracing",
-        &boozer_saw_collision_poincare_gpu_tracing);
+        static_cast<SawCollisionPoincareFn<py::array_t<double>>>(&boozer_saw_collision_poincare_gpu_tracing));
     bind_poincare_saw<true>(m, "boozer_saw_nok_collision_poincare_gpu_tracing",
-        &boozer_saw_nok_collision_poincare_gpu_tracing);
+        static_cast<SawCollisionPoincareFn<py::array_t<double>>>(&boozer_saw_nok_collision_poincare_gpu_tracing));
 
     bind_device_table<double>(m, "DeviceInterpolantTable",
         "A persistent device copy of a CATAPULT interpolant table, in double precision.");
@@ -675,7 +719,7 @@ void init_tracing(py::module_ &m){
         py::arg("vacuum") = false
     );
 
-    m.def("test_derivatives_saw", &test_derivatives_saw<double>,
+    m.def("test_derivatives_saw", static_cast<SawTestDerivFn<double>>(&test_derivatives_saw<double>),
         py::arg("quad_pts").noconvert(),
         py::arg("srange"),
         py::arg("trange"),
@@ -693,10 +737,11 @@ void init_tracing(py::module_ &m){
         py::arg("m"),
         py::arg("q"),
         py::arg("psi0"),
-        py::arg("n_points")
+        py::arg("n_points"),
+        py::arg("saw_phases") = py::none()
     );
 
-    m.def("test_derivatives_saw", &test_derivatives_saw<float>,
+    m.def("test_derivatives_saw", static_cast<SawTestDerivFn<float>>(&test_derivatives_saw<float>),
         py::arg("quad_pts").noconvert(),
         py::arg("srange"),
         py::arg("trange"),
@@ -714,10 +759,11 @@ void init_tracing(py::module_ &m){
         py::arg("m"),
         py::arg("q"),
         py::arg("psi0"),
-        py::arg("n_points")
+        py::arg("n_points"),
+        py::arg("saw_phases") = py::none()
     );
 
-    m.def("test_derivatives_saw_nok", &test_derivatives_saw_nok<double>,
+    m.def("test_derivatives_saw_nok", static_cast<SawTestDerivFn<double>>(&test_derivatives_saw_nok<double>),
         py::arg("quad_pts").noconvert(),
         py::arg("srange"),
         py::arg("trange"),
@@ -735,10 +781,11 @@ void init_tracing(py::module_ &m){
         py::arg("m"),
         py::arg("q"),
         py::arg("psi0"),
-        py::arg("n_points")
+        py::arg("n_points"),
+        py::arg("saw_phases") = py::none()
     );
 
-    m.def("test_derivatives_saw_nok", &test_derivatives_saw_nok<float>,
+    m.def("test_derivatives_saw_nok", static_cast<SawTestDerivFn<float>>(&test_derivatives_saw_nok<float>),
         py::arg("quad_pts").noconvert(),
         py::arg("srange"),
         py::arg("trange"),
@@ -756,7 +803,8 @@ void init_tracing(py::module_ &m){
         py::arg("m"),
         py::arg("q"),
         py::arg("psi0"),
-        py::arg("n_points")
+        py::arg("n_points"),
+        py::arg("saw_phases") = py::none()
     );
 
     m.def("simsopt_derivs_boozer", &simsopt_derivs_boozer,
@@ -811,7 +859,7 @@ void init_tracing(py::module_ &m){
         py::arg("vacuum")=false
         );
 
-    m.def("test_timestep_saw", &test_timestep_saw,
+    m.def("test_timestep_saw", static_cast<SawTestTimestepFn>(&test_timestep_saw),
         py::arg("quad_pts"),
         py::arg("srange"),
         py::arg("trange"),
@@ -830,10 +878,11 @@ void init_tracing(py::module_ &m){
         py::arg("time"),
         py::arg("tol"),
         py::arg("psi0"),
-        py::arg("nparticles")
+        py::arg("nparticles"),
+        py::arg("saw_phases") = py::none()
         );
 
-        m.def("test_timestep_saw_nok", &test_timestep_saw_nok,
+        m.def("test_timestep_saw_nok", static_cast<SawTestTimestepFn>(&test_timestep_saw_nok),
         py::arg("quad_pts"),
         py::arg("srange"),
         py::arg("trange"),
@@ -852,7 +901,8 @@ void init_tracing(py::module_ &m){
         py::arg("time"),
         py::arg("tol"),
         py::arg("psi0"),
-        py::arg("nparticles")
+        py::arg("nparticles"),
+        py::arg("saw_phases") = py::none()
         );
 #endif
 

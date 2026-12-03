@@ -35,6 +35,16 @@ class InterpolatedBoozerField : public BoozerMagneticField {
             mpi_comm_set = true;
         }
 #endif
+        bool has_mpi_comm() const {
+#ifdef USE_MPI
+            return mpi_comm_set;
+#else
+            return false;
+#endif
+        }
+        bool has_source_field() const {
+            return static_cast<bool>(field);
+        }
     private:
         shared_ptr<RegularGridInterpolant3D<Array2>> interp_modB, interp_dmodBdtheta, \
           interp_dmodBdzeta, interp_dmodBds, interp_G, interp_iota, interp_dGds, \

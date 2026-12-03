@@ -532,13 +532,17 @@ def trace_particles_boozer_perturbed(
         )
 
         def _build_perturbed():
-            cf = get_catapult_perturbed_field(perturbed_field, mode=resolved_mode)
+            cf = get_catapult_perturbed_field(
+                perturbed_field, mode=resolved_mode, comm=comm
+            )
             ekin_out = ekin_scalar
             if nparticles > 0 and ekin_out is None:
                 # Normalize by global particle 0 before MPI sharding so every
-                # rank uses the same speed (as the CPU tracer does).
-                cf.B0.set_points(stz_arr[:1])
-                B0 = cf.B0.modB()[0, 0]
+                # rank uses the same speed (as the CPU tracer does). Serialize
+                # B0.set_points against concurrent table builds on the same B0.
+                with backend.field_eval_lock(cf.B0):
+                    cf.B0.set_points(stz_arr[:1])
+                    B0 = cf.B0.modB()[0, 0]
                 v2 = vpar_arr[0] ** 2 + 2 * mus_arr[0] * B0
                 if not np.isfinite(v2) or v2 <= 0:
                     raise ValueError(

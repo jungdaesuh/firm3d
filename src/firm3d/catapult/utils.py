@@ -1,7 +1,31 @@
 __all__ = ["boozer_interpolant", "cartesian_interpolant"]
 
 
+import threading
+import weakref
+
 import numpy as np
+
+# Per-equilibrium locks serialize stateful ``field.set_points()`` evaluations
+# across concurrent table builds and tracing setup without blocking unrelated
+# equilibria. Lock order against ``_device_backend._CACHE_LOCK`` is always
+# field_eval_lock -> _CACHE_LOCK (never inverted).
+_FIELD_LOCKS = weakref.WeakKeyDictionary()
+_FIELD_LOCKS_GUARD = threading.Lock()
+_FALLBACK_FIELD_LOCK = threading.RLock()
+
+
+def field_eval_lock(field):
+    """Return a per-equilibrium RLock for cooperative GPU/setup ``set_points()``."""
+    with _FIELD_LOCKS_GUARD:
+        try:
+            lock = _FIELD_LOCKS.get(field)
+            if lock is None:
+                lock = threading.RLock()
+                _FIELD_LOCKS[field] = lock
+            return lock
+        except TypeError:
+            return _FALLBACK_FIELD_LOCK
 
 
 def _grid3(x1, x2, x3):
@@ -88,40 +112,43 @@ def boozer_interpolant(
 
     quad_pts = _grid3(s_grid, theta_grid, zeta_grid)
 
-    field.set_points(quad_pts)
+    with field_eval_lock(field):
+        field.set_points(quad_pts)
 
-    # Quantities to interpolate
-    G = field.G()
-    iota = field.iota()
-    modB = field.modB()
-    modB_derivs = field.modB_derivs()
+        # Quantities to interpolate
+        G = field.G()
+        iota = field.iota()
+        modB = field.modB()
+        modB_derivs = field.modB_derivs()
 
-    if vacuum:
-        # Vacuum approximation: G=const, I=0, K=0. Avoid querying field.I(),
-        # which is uninitialized on vacuum fields reloaded from JSON.
-        I = np.zeros_like(G)
-        quad_info = np.hstack((modB, modB_derivs, G, iota))
+        if vacuum:
+            # Vacuum approximation: G=const, I=0, K=0. Avoid querying field.I(),
+            # which is uninitialized on vacuum fields reloaded from JSON.
+            I = np.zeros_like(G)
+            quad_info = np.hstack((modB, modB_derivs, G, iota))
 
-    elif no_K:
-        # No-K approximation: keep G and I, but do not evaluate K, which may
-        # not even be available for a "nok" equilibrium.
-        I = field.I()
-        dGds = field.dGds()
-        dIds = field.dIds()
-        K = np.zeros_like(modB)
-        K_derivs = np.zeros((modB.shape[0], 2), dtype=modB.dtype)
-        quad_info = np.hstack(
-            (modB, modB_derivs, G, dGds, I, dIds, iota, K, K_derivs)
-        )
+        elif no_K:
+            # No-K approximation: keep G and I, but do not evaluate K, which may
+            # not even be available for a "nok" equilibrium.
+            I = field.I()
+            dGds = field.dGds()
+            dIds = field.dIds()
+            K = np.zeros_like(modB)
+            K_derivs = np.zeros((modB.shape[0], 2), dtype=modB.dtype)
+            quad_info = np.hstack(
+                (modB, modB_derivs, G, dGds, I, dIds, iota, K, K_derivs)
+            )
 
-    else:
-        # Full guiding center equations: include I and K
-        I = field.I()
-        dGds = field.dGds()
-        dIds = field.dIds()
-        K = field.K()
-        K_derivs = field.K_derivs()
-        quad_info = np.hstack((modB, modB_derivs, G, dGds, I, dIds, iota, K, K_derivs))
+        else:
+            # Full guiding center equations: include I and K
+            I = field.I()
+            dGds = field.dGds()
+            dIds = field.dIds()
+            K = field.K()
+            K_derivs = field.K_derivs()
+            quad_info = np.hstack(
+                (modB, modB_derivs, G, dGds, I, dIds, iota, K, K_derivs)
+            )
 
     if not np.all(np.isfinite(quad_info)):
         raise ValueError(
@@ -178,17 +205,18 @@ def boozer_saw_interpolant(field, nfp, ns, ntheta, nzeta, dtype=np.float64):
 
     quad_pts = _grid3(s_grid, theta_grid, zeta_grid)
 
-    field.set_points(quad_pts)
+    with field_eval_lock(field):
+        field.set_points(quad_pts)
 
-    # Quantities to interpolate
-    G = field.G()
-    iota = field.iota()
-    modB = field.modB()
-    modB_derivs = field.modB_derivs()
-    dGds = field.dGds()
-    I = field.I()
-    dIds = field.dIds()
-    diotads = field.diotads()
+        # Quantities to interpolate
+        G = field.G()
+        iota = field.iota()
+        modB = field.modB()
+        modB_derivs = field.modB_derivs()
+        dGds = field.dGds()
+        I = field.I()
+        dIds = field.dIds()
+        diotads = field.diotads()
     quad_info = np.hstack((modB, modB_derivs, G, dGds, I, dIds, iota, diotads))
 
     if not np.all(np.isfinite(quad_info)):

@@ -1,3 +1,4 @@
+import math
 from warnings import warn
 
 import numpy as np
@@ -13,7 +14,9 @@ from .._core.device import (
 )
 from .._core.util import parallel_loop_bounds
 from ..field.boozermagneticfield import (
+    InterpolatedBoozerField,
     ShearAlfvenHarmonic,
+    ShearAlfvenWave,
     ShearAlfvenWavesSuperposition,
 )
 from ..field.collisions import (
@@ -72,20 +75,77 @@ def _wrap_theta(theta):
     return float(np.arctan2(np.sin(theta), np.cos(theta)))
 
 
+def _check_mpi_interp_lazy_state(comm, B0, required_attrs, label):
+    """Fail closed symmetrically if MPI ranks have mismatched lazy B0 caches."""
+    if comm is None or not isinstance(B0, InterpolatedBoozerField):
+        return
+    with get_gpu_backend().field_eval_lock(B0):
+        has_comm = bool(B0.has_mpi_comm()) if hasattr(B0, "has_mpi_comm") else False
+        will_collective = (
+            tuple(not bool(getattr(B0, a)) for a in required_attrs)
+            if has_comm
+            else (False,) * len(required_attrs)
+        )
+    all_wc = comm.allgather(will_collective)
+    if len(set(all_wc)) > 1:
+        raise RuntimeError(
+            f"{label} detected mismatched InterpolatedBoozerField lazy-cache "
+            "states across MPI ranks; initialize the equilibrium quantities "
+            "identically on all ranks before tracing."
+        )
+
+
 def _saw_waves(saw):
-    """Return the underlying C++ harmonic objects for a harmonic or superposition."""
+    """Return the underlying C++ harmonic objects without re-evaluating points."""
     if isinstance(saw, _SAW_HARMONIC_TYPES):
         return [saw]
-    return [saw.get_wave(k) for k in range(len(saw))]
+    wave_getter = getattr(saw, "peek_wave", saw.get_wave)
+    return [wave_getter(k) for k in range(len(saw))]
 
 
-def _set_saw_time_phase(saw, t, orig_phases=None):
-    """Advance every harmonic's phase by omega * t from its saved initial offset."""
+def _reduce_saw_phase(phase):
+    """Reduce a phase angle into (-pi, pi] before combining terms."""
+    val = float(phase)
+    if abs(val) <= math.pi:
+        return val
+    return math.atan2(math.sin(val), math.cos(val))
+
+
+def _clone_saw_harmonic_with_phase(wave, new_phase):
+    """Clone a ShearAlfvenHarmonic sharing B0/phihat with an updated phase."""
+    clone = ShearAlfvenHarmonic.__new__(ShearAlfvenHarmonic)
+    firm3dpp.ShearAlfvenHarmonic.__init__(
+        clone,
+        wave.phihat,
+        int(wave.Phim),
+        int(wave.Phin),
+        float(wave.omega),
+        float(new_phase),
+        wave.B0,
+    )
+    ShearAlfvenWave.__init__(clone, wave.B0, float(wave.omega))
+    return clone
+
+
+def _saw_at_time(saw, t, orig_phases=None):
+    """Return a local SAW shifted by omega * t without mutating ``saw``."""
     waves = _saw_waves(saw)
     if orig_phases is None:
-        orig_phases = [0.0] * len(waves)
-    for wave, orig_phase in zip(waves, orig_phases):
-        wave.phase = float(orig_phase) + float(wave.omega) * float(t)
+        orig_phases = [float(wave.phase) for wave in waves]
+    t_val = float(t)
+    shifted = [
+        _clone_saw_harmonic_with_phase(
+            wave,
+            _reduce_saw_phase(
+                _reduce_saw_phase(orig_phase)
+                + _reduce_saw_phase(float(wave.omega) * t_val)
+            ),
+        )
+        for wave, orig_phase in zip(waves, orig_phases)
+    ]
+    if isinstance(saw, _SAW_HARMONIC_TYPES):
+        return shifted[0]
+    return ShearAlfvenWavesSuperposition(shifted)
 
 
 def _validate_axis_option(axis):
@@ -2199,9 +2259,9 @@ class PassingPerturbedPoincare:
 
         Notes:
             When GPU tracing is active via
-            ``firm3d.set_device("gpu", precision="double")``, all harmonics
-            must have initial ``phase == 0.0`` and share a single ``omega``;
-            non-zero initial harmonic phase raises ``NotImplementedError``.
+            ``firm3d.set_device("gpu", precision="double")``, harmonics may use
+            distinct finite non-zero ``omega`` values and arbitrary finite
+            initial ``phase`` offsets.
         """
         if get_gpu_backend().is_catapult_perturbed_field(saw):
             raise TypeError(
@@ -2220,7 +2280,7 @@ class PassingPerturbedPoincare:
             )
 
         if not isinstance(saw, _SAW_HARMONIC_TYPES):
-            dominant_saw = saw[0]
+            dominant_saw = _saw_waves(saw)[0]
             warn(
                 "Expected saw to be an instance of ShearAlfvenHarmonic - "
                 "Perturbed Energy Invariant may not be valid.",
@@ -2302,26 +2362,34 @@ class PassingPerturbedPoincare:
             Compute unperturbed values of mu, p_eta, and Eprime from the given
             parameters.
             """
+            _check_mpi_interp_lazy_state(
+                self.comm,
+                saw.B0,
+                ("status_modB", "status_G", "status_I", "status_psip"),
+                "PassingPerturbedPoincare",
+            )
             self.v0 = np.sqrt(2 * Ekin / mass)  # Total velocity from kinetic energy
             self.mu = 0.5 * lam * self.v0**2  # mu = vperp^2/(2 B)
             self.Ekin = Ekin  # Total kinetic energy
             self._ekin_provided = True
-            saw.B0.set_points(p0)
-            modB = saw.B0.modB()[0, 0]
-            if 1 - lam * modB < 0:
-                raise ValueError(
-                    "Invalid parameter p0: 1 - lambda * modB must be non-negative."
+            with get_gpu_backend().field_eval_lock(saw.B0):
+                saw.B0.set_points(p0)
+                modB = saw.B0.modB()[0, 0]
+                if 1 - lam * modB < 0:
+                    raise ValueError(
+                        "Invalid parameter p0: 1 - lambda * modB must be non-negative."
+                    )
+                # Parallel velocity
+                vpar = sign_vpar * self.v0 * np.sqrt(1 - lam * modB)
+                Peta0 = compute_peta(
+                    saw.B0,
+                    p0,
+                    vpar,
+                    mass,
+                    charge,
+                    helicity_M,
+                    helicity_N,
                 )
-            vpar = sign_vpar * self.v0 * np.sqrt(1 - lam * modB)  # Parallel velocity
-            Peta0 = compute_peta(
-                saw.B0,
-                p0,
-                vpar,
-                mass,
-                charge,
-                helicity_M,
-                helicity_N,
-            )
             Peta0_arr = np.asarray(Peta0)
             if Peta0_arr.size != 1:
                 raise ValueError(
@@ -2402,42 +2470,80 @@ class PassingPerturbedPoincare:
             s = self.s_init
             chis = self.chis_init
 
+        if (
+            self.comm is not None
+            and len(s) > 0
+            and isinstance(self.B0, InterpolatedBoozerField)
+            and (
+                not hasattr(self.B0, "has_source_field")
+                or self.B0.has_source_field()
+            )
+        ):
+            required_attrs = [
+                "status_modB",
+                "status_G",
+                "status_I",
+                "status_iota",
+                "status_diotads",
+                "status_psip",
+            ]
+            if self.B0.field_type != "vac":
+                required_attrs.extend(["status_dGds", "status_dIds"])
+            _check_mpi_interp_lazy_state(
+                self.comm, self.B0, required_attrs, "PassingPerturbedPoincare"
+            )
+            with get_gpu_backend().field_eval_lock(self.B0):
+                # Warm the lazy quantities _solve_vpar_perturbed reads collectively
+                # before sharding so ranks with empty slices keep identical lazy
+                # cache state and never enter mismatched MPI_Allgatherv calls.
+                self.B0.set_points(np.array([[float(s[0]), 0.0, 0.0]]))
+                self.B0.modB()
+                self.B0.G()
+                self.B0.I()
+                self.B0.iota()
+                self.B0.diotads()
+                self.B0.psip()
+                if self.B0.field_type != "vac":
+                    self.B0.dGds()
+                    self.B0.dIds()
+
         first, last = parallel_loop_bounds(self.comm, len(s))
         # For each point, find value of vpar such that lambda = vperp^2/(v^2 B)
         s_init = []
         chis_init = []
         vpars_init = []
-        for i in range(first, last):
-            theta, zeta = chi_eta_to_theta_zeta(
-                chis[i],
-                0,
-                self.helicity_M,
-                self.helicity_N,
-                self.helicity_Mp,
-                self.helicity_Np,
-            )
-            point = np.array([s[i], theta, zeta])
-            vpar = _solve_vpar_perturbed(
-                self.B0,
-                self.saw,
-                point,
-                self.helicity_M,
-                self.helicity_N,
-                self.helicity_Np,
-                self.helicity_Mp,
-                self.mass,
-                self.nprime,
-                self.omega,
-                self.charge,
-                self.Eprime,
-                self.mu,
-                self.sign_vpar,
-            )
-            if np.isnan(vpar):
-                continue
-            s_init.append(s[i])
-            chis_init.append(chis[i])
-            vpars_init.append(float(vpar))
+        with get_gpu_backend().field_eval_lock(self.B0):
+            for i in range(first, last):
+                theta, zeta = chi_eta_to_theta_zeta(
+                    chis[i],
+                    0,
+                    self.helicity_M,
+                    self.helicity_N,
+                    self.helicity_Mp,
+                    self.helicity_Np,
+                )
+                point = np.array([s[i], theta, zeta])
+                vpar = _solve_vpar_perturbed(
+                    self.B0,
+                    self.saw,
+                    point,
+                    self.helicity_M,
+                    self.helicity_N,
+                    self.helicity_Np,
+                    self.helicity_Mp,
+                    self.mass,
+                    self.nprime,
+                    self.omega,
+                    self.charge,
+                    self.Eprime,
+                    self.mu,
+                    self.sign_vpar,
+                )
+                if np.isnan(vpar):
+                    continue
+                s_init.append(s[i])
+                chis_init.append(chis[i])
+                vpars_init.append(float(vpar))
 
         if self.comm is not None:
             s_init = [i for o in self.comm.allgather(s_init) for i in o]
@@ -2474,7 +2580,7 @@ class PassingPerturbedPoincare:
                 of shape (N, 2) containing trajectory time and the canonical
                 momentum p_eta along the trajectory.
         """
-        _set_saw_time_phase(self.saw, t, self._orig_saw_phases)
+        local_saw = _saw_at_time(self.saw, t, self._orig_saw_phases)
         theta, zeta = chi_eta_to_theta_zeta(
             point[1],
             eta0,
@@ -2500,7 +2606,7 @@ class PassingPerturbedPoincare:
             omegas = [self.omega]
         if self.backgrounds is None:
             res_tys, res_hits = trace_particles_boozer_perturbed(
-                perturbed_field=self.saw,
+                perturbed_field=local_saw,
                 stz_inits=points,
                 parallel_speeds=[point[2]],
                 mus=[self.mu if mu is None else mu],
@@ -2526,7 +2632,7 @@ class PassingPerturbedPoincare:
             )
         else:
             res_tys, res_hits = trace_particles_boozer_perturbed_with_collisions(
-                self.saw,
+                local_saw,
                 points,
                 [point[2]],
                 [self.mu if mu is None else mu],
@@ -2596,7 +2702,7 @@ class PassingPerturbedPoincare:
             points_traj[:, 3] = time_momentum
 
             Peta = compute_peta(
-                self.saw,
+                local_saw,
                 points_traj,
                 vpar_path,
                 self.mass,
@@ -2632,7 +2738,7 @@ class PassingPerturbedPoincare:
         cfield = _mpi_checked(
             self.comm,
             lambda: get_catapult_perturbed_field(
-                self.saw, mode=mode, precision="double"
+                self.saw, mode=mode, precision="double", comm=self.comm
             ),
             label="GPU perturbed Poincare field setup",
         )
@@ -2807,8 +2913,6 @@ class PassingPerturbedPoincare:
             )
 
         first, last = parallel_loop_bounds(self.comm, Ntrj)
-        waves = _saw_waves(self.saw)
-        orig_phases = list(self._orig_saw_phases)
 
         def _run_local():
             s_all = []
@@ -2818,82 +2922,79 @@ class PassingPerturbedPoincare:
             t_all = []
             DA_all = []
             DA_times = []
-            try:
-                for itrj in range(first, last):
-                    tr = [
-                        self.s_init[itrj],
-                        self.chis_init[itrj],
-                        self.vpars_init[itrj],
-                    ]
-                    s_traj = [tr[0]]
-                    chis_traj = [tr[1]]
-                    eta_traj = [0]
-                    vpars_traj = [tr[2]]
-                    t_traj = [0]
-                    particle_DAs = []
-                    particle_DA_times = []
-                    mu_cur = self.mu
-                    seed = int(self.rng_seed) + itrj * max(int(self.Nmaps), 1)
-                    for jj in range(self.Nmaps):
-                        try:
-                            if self.backgrounds is None:
-                                if self.chaos_detection:
-                                    if jj == 0:
-                                        tr, time, eta, Peta = self.passing_map(
-                                            tr, t_traj[-1], eta_traj[-1]
-                                        )
-                                    else:
-                                        tr, time, eta, Peta_iter = self.passing_map(
-                                            tr, t_traj[-1], eta_traj[-1]
-                                        )
-                                        Peta_iter[:, 0] += Peta[-1, 0]
-                                        Peta = np.vstack((Peta, Peta_iter[1:, :]))
-                                else:
-                                    tr, time, eta = self.passing_map(
+            for itrj in range(first, last):
+                tr = [
+                    self.s_init[itrj],
+                    self.chis_init[itrj],
+                    self.vpars_init[itrj],
+                ]
+                s_traj = [tr[0]]
+                chis_traj = [tr[1]]
+                eta_traj = [0]
+                vpars_traj = [tr[2]]
+                t_traj = [0]
+                particle_DAs = []
+                particle_DA_times = []
+                mu_cur = self.mu
+                seed = int(self.rng_seed) + itrj * max(int(self.Nmaps), 1)
+                for jj in range(self.Nmaps):
+                    try:
+                        if self.backgrounds is None:
+                            if self.chaos_detection:
+                                if jj == 0:
+                                    tr, time, eta, Peta = self.passing_map(
                                         tr, t_traj[-1], eta_traj[-1]
                                     )
+                                else:
+                                    tr, time, eta, Peta_iter = self.passing_map(
+                                        tr, t_traj[-1], eta_traj[-1]
+                                    )
+                                    Peta_iter[:, 0] += Peta[-1, 0]
+                                    Peta = np.vstack((Peta, Peta_iter[1:, :]))
                             else:
                                 tr, time, eta = self.passing_map(
-                                    tr,
-                                    t_traj[-1],
-                                    eta_traj[-1],
-                                    mu=mu_cur,
-                                    rng_seed=seed + jj,
+                                    tr, t_traj[-1], eta_traj[-1]
                                 )
-                                hit = self._last_collision_hit
+                        else:
+                            tr, time, eta = self.passing_map(
+                                tr,
+                                t_traj[-1],
+                                eta_traj[-1],
+                                mu=mu_cur,
+                                rng_seed=seed + jj,
+                            )
+                            hit = self._last_collision_hit
+                            with get_gpu_backend().field_eval_lock(self.B0):
                                 self.B0.set_points(
                                     np.array(
                                         [[hit[2], hit[3], hit[4]]], dtype=np.float64
                                     )
                                 )
                                 modB = abs(self.B0.modB()[0, 0])
-                                mu_cur = max(hit[6] ** 2 - hit[5] ** 2, 0.0) / (
-                                    2.0 * modB
-                                )
-                            s_traj.append(tr[0])
-                            chis_traj.append(tr[1])
-                            vpars_traj.append(tr[2])
-                            t_traj.append(time)
-                            eta_traj.append(eta)
-                            if self.chaos_detection and jj in self.WBA_transit_steps:
-                                time_at_evaluation, DA_at_evaluation = return_DA(Peta)
-                                particle_DAs.append(DA_at_evaluation)
-                                particle_DA_times.append(jj)
-                        except _SegmentStoppedError:
-                            if self.chaos_detection:
-                                particle_DAs.append(np.nan)
-                                particle_DA_times.append(np.nan)
-                            break
-                    DA_all.append(particle_DAs)
-                    DA_times.append(particle_DA_times)
-                    s_all.append(s_traj)
-                    chis_all.append(chis_traj)
-                    etas_all.append(eta_traj)
-                    vpars_all.append(vpars_traj)
-                    t_all.append(t_traj)
-            finally:
-                for wave, orig_phase in zip(waves, orig_phases):
-                    wave.phase = orig_phase
+                            mu_cur = max(hit[6] ** 2 - hit[5] ** 2, 0.0) / (
+                                2.0 * modB
+                            )
+                        s_traj.append(tr[0])
+                        chis_traj.append(tr[1])
+                        vpars_traj.append(tr[2])
+                        t_traj.append(time)
+                        eta_traj.append(eta)
+                        if self.chaos_detection and jj in self.WBA_transit_steps:
+                            time_at_evaluation, DA_at_evaluation = return_DA(Peta)
+                            particle_DAs.append(DA_at_evaluation)
+                            particle_DA_times.append(jj)
+                    except _SegmentStoppedError:
+                        if self.chaos_detection:
+                            particle_DAs.append(np.nan)
+                            particle_DA_times.append(np.nan)
+                        break
+                DA_all.append(particle_DAs)
+                DA_times.append(particle_DA_times)
+                s_all.append(s_traj)
+                chis_all.append(chis_traj)
+                etas_all.append(eta_traj)
+                vpars_all.append(vpars_traj)
+                t_all.append(t_traj)
             return s_all, chis_all, etas_all, vpars_all, t_all, DA_all, DA_times
 
         local_lists = _mpi_checked(

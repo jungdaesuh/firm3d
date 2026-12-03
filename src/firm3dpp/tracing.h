@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -279,15 +280,39 @@ vector<double> boozer_collision_gpu_tracing_with_table(DeviceInterpolantTable<do
         double m, double q, double vtotal, py::array_t<double> vtang, py::array_t<double> tmax, double tol, py::array_t<double> dt_in,
         double psi0, int nparticles, const vector<ThermalBackground>& backgrounds, bool vacuum=false, unsigned long long rng_seed=0);
 
+inline py::array_t<double> saw_scalar_omega_array(double saw_omega) {
+    py::array_t<double> arr(std::vector<py::ssize_t>{});
+    *arr.mutable_data() = saw_omega;
+    return arr;
+}
+
 template<typename T>
 vector<T> boozer_saw_gpu_tracing_with_table(DeviceInterpolantTable<T> const& table, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
+        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles, std::optional<py::array_t<double>> saw_phases = std::nullopt);
+
+template<typename T>
+inline vector<T> boozer_saw_gpu_tracing_with_table(DeviceInterpolantTable<T> const& table, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
         double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
-        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles);
+        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles, std::optional<py::array_t<double>> saw_phases = std::nullopt) {
+    return boozer_saw_gpu_tracing_with_table<T>(table, srange, trange, zrange,
+        saw_scalar_omega_array(saw_omega), saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics,
+        stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, psi0, nparticles, saw_phases);
+}
 
 template<typename T>
 vector<T> boozer_saw_nok_gpu_tracing_with_table(DeviceInterpolantTable<T> const& table, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
+        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles, std::optional<py::array_t<double>> saw_phases = std::nullopt);
+
+template<typename T>
+inline vector<T> boozer_saw_nok_gpu_tracing_with_table(DeviceInterpolantTable<T> const& table, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
         double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
-        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles);
+        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles, std::optional<py::array_t<double>> saw_phases = std::nullopt) {
+    return boozer_saw_nok_gpu_tracing_with_table<T>(table, srange, trange, zrange,
+        saw_scalar_omega_array(saw_omega), saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics,
+        stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, psi0, nparticles, saw_phases);
+}
 
 // Collisional tracing runs in double precision only: the collision
 // coefficients and the Milstein step are evaluated in double on the CPU too,
@@ -304,17 +329,41 @@ vector<double> boozer_collision_gpu_tracing(py::array_t<double> quad_pts, py::ar
 
 template<typename T>
 vector<T> boozer_saw_gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
+        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles, std::optional<py::array_t<double>> saw_phases = std::nullopt);
+
+template<typename T>
+inline vector<T> boozer_saw_gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
         double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
-        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles);
+        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles, std::optional<py::array_t<double>> saw_phases = std::nullopt) {
+    return boozer_saw_gpu_tracing<T>(quad_pts, srange, trange, zrange,
+        saw_scalar_omega_array(saw_omega), saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics,
+        stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, psi0, nparticles, saw_phases);
+}
 
 template<typename T>
 vector<T> boozer_saw_nok_gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
+        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles, std::optional<py::array_t<double>> saw_phases = std::nullopt);
+
+template<typename T>
+inline vector<T> boozer_saw_nok_gpu_tracing(py::array_t<T> quad_pts, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
         double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
-        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles);
+        py::array_t<T> stz_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in, double psi0, int nparticles, std::optional<py::array_t<double>> saw_phases = std::nullopt) {
+    return boozer_saw_nok_gpu_tracing<T>(quad_pts, srange, trange, zrange,
+        saw_scalar_omega_array(saw_omega), saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics,
+        stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, psi0, nparticles, saw_phases);
+}
 
 #define SAW_COLLISION_DECL(name) \
-vector<double> name##_with_table(DeviceInterpolantTable<double> const& table, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange, double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats, int saw_nharmonics, py::array_t<double> stz_init, double m, double q, double vtotal, py::array_t<double> vtang, py::array_t<double> tmax, double tol, py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles, const vector<ThermalBackground>& backgrounds, unsigned long long rng_seed=0); \
-vector<double> name(py::array_t<double> quad_pts, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange, double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats, int saw_nharmonics, py::array_t<double> stz_init, double m, double q, double vtotal, py::array_t<double> vtang, py::array_t<double> tmax, double tol, py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles, const vector<ThermalBackground>& backgrounds, unsigned long long rng_seed=0);
+vector<double> name##_with_table(DeviceInterpolantTable<double> const& table, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange, py::array_t<double> saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats, int saw_nharmonics, py::array_t<double> stz_init, double m, double q, double vtotal, py::array_t<double> vtang, py::array_t<double> tmax, double tol, py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles, const vector<ThermalBackground>& backgrounds, unsigned long long rng_seed=0, std::optional<py::array_t<double>> saw_phases = std::nullopt); \
+inline vector<double> name##_with_table(DeviceInterpolantTable<double> const& table, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange, double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats, int saw_nharmonics, py::array_t<double> stz_init, double m, double q, double vtotal, py::array_t<double> vtang, py::array_t<double> tmax, double tol, py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles, const vector<ThermalBackground>& backgrounds, unsigned long long rng_seed=0, std::optional<py::array_t<double>> saw_phases = std::nullopt) { \
+    return name##_with_table(table, srange, trange, zrange, saw_scalar_omega_array(saw_omega), saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, psi0, nparticles, backgrounds, rng_seed, saw_phases); \
+} \
+vector<double> name(py::array_t<double> quad_pts, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange, py::array_t<double> saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats, int saw_nharmonics, py::array_t<double> stz_init, double m, double q, double vtotal, py::array_t<double> vtang, py::array_t<double> tmax, double tol, py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles, const vector<ThermalBackground>& backgrounds, unsigned long long rng_seed=0, std::optional<py::array_t<double>> saw_phases = std::nullopt); \
+inline vector<double> name(py::array_t<double> quad_pts, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange, double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats, int saw_nharmonics, py::array_t<double> stz_init, double m, double q, double vtotal, py::array_t<double> vtang, py::array_t<double> tmax, double tol, py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles, const vector<ThermalBackground>& backgrounds, unsigned long long rng_seed=0, std::optional<py::array_t<double>> saw_phases = std::nullopt) { \
+    return name(quad_pts, srange, trange, zrange, saw_scalar_omega_array(saw_omega), saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in, psi0, nparticles, backgrounds, rng_seed, saw_phases); \
+}
 SAW_COLLISION_DECL(boozer_saw_collision_gpu_tracing)
 SAW_COLLISION_DECL(boozer_saw_nok_collision_gpu_tracing)
 #undef SAW_COLLISION_DECL
@@ -373,42 +422,80 @@ PoincareArrays boozer_collision_poincare_gpu_tracing(
 
 #define SAW_POINCARE_DECL_PREFIX \
     py::array_t<double> srange, py::array_t<double> trange, \
+    py::array_t<double> zrange, py::array_t<double> saw_omega, py::array_t<double> saw_srange, \
+    py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats, \
+    int saw_nharmonics, py::array_t<double> stz_init, double m, double q, \
+    double vtotal, py::array_t<double> vtang, py::array_t<double> tmax, double tol, \
+    py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles
+
+#define SAW_POINCARE_SCALAR_DECL_PREFIX \
+    py::array_t<double> srange, py::array_t<double> trange, \
     py::array_t<double> zrange, double saw_omega, py::array_t<double> saw_srange, \
     py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats, \
     int saw_nharmonics, py::array_t<double> stz_init, double m, double q, \
     double vtotal, py::array_t<double> vtang, py::array_t<double> tmax, double tol, \
     py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles
 
-PoincareArrays boozer_saw_poincare_gpu_tracing_with_table(
-        DeviceInterpolantTable<double> const& table, SAW_POINCARE_DECL_PREFIX,
-        POINCARE_DECL_TAIL);
-PoincareArrays boozer_saw_poincare_gpu_tracing(
-        py::array_t<double> quad_pts, SAW_POINCARE_DECL_PREFIX, POINCARE_DECL_TAIL);
+#define SAW_POINCARE_DECL(name) \
+PoincareArrays name##_with_table( \
+        DeviceInterpolantTable<double> const& table, SAW_POINCARE_DECL_PREFIX, \
+        POINCARE_DECL_TAIL, std::optional<py::array_t<double>> saw_phases = std::nullopt); \
+inline PoincareArrays name##_with_table( \
+        DeviceInterpolantTable<double> const& table, SAW_POINCARE_SCALAR_DECL_PREFIX, \
+        POINCARE_DECL_TAIL, std::optional<py::array_t<double>> saw_phases = std::nullopt) { \
+    return name##_with_table(table, srange, trange, zrange, saw_scalar_omega_array(saw_omega), \
+        saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics, stz_init, m, q, vtotal, vtang, \
+        tmax, tol, dt_in, mu_in, psi0, nparticles, phases, n_zetas, m_thetas, omegas, vpars, \
+        max_hits, s_min, s_max, phases_stop, vpars_stop, saw_phases); \
+} \
+PoincareArrays name( \
+        py::array_t<double> quad_pts, SAW_POINCARE_DECL_PREFIX, POINCARE_DECL_TAIL, \
+        std::optional<py::array_t<double>> saw_phases = std::nullopt); \
+inline PoincareArrays name( \
+        py::array_t<double> quad_pts, SAW_POINCARE_SCALAR_DECL_PREFIX, POINCARE_DECL_TAIL, \
+        std::optional<py::array_t<double>> saw_phases = std::nullopt) { \
+    return name(quad_pts, srange, trange, zrange, saw_scalar_omega_array(saw_omega), \
+        saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics, stz_init, m, q, vtotal, vtang, \
+        tmax, tol, dt_in, mu_in, psi0, nparticles, phases, n_zetas, m_thetas, omegas, vpars, \
+        max_hits, s_min, s_max, phases_stop, vpars_stop, saw_phases); \
+}
 
-PoincareArrays boozer_saw_nok_poincare_gpu_tracing_with_table(
-        DeviceInterpolantTable<double> const& table, SAW_POINCARE_DECL_PREFIX,
-        POINCARE_DECL_TAIL);
-PoincareArrays boozer_saw_nok_poincare_gpu_tracing(
-        py::array_t<double> quad_pts, SAW_POINCARE_DECL_PREFIX, POINCARE_DECL_TAIL);
+#define SAW_COLLISION_POINCARE_DECL(name) \
+PoincareArrays name##_with_table( \
+        DeviceInterpolantTable<double> const& table, SAW_POINCARE_DECL_PREFIX, \
+        const vector<ThermalBackground>& backgrounds, POINCARE_DECL_TAIL, \
+        unsigned long long rng_seed=0, std::optional<py::array_t<double>> saw_phases = std::nullopt); \
+inline PoincareArrays name##_with_table( \
+        DeviceInterpolantTable<double> const& table, SAW_POINCARE_SCALAR_DECL_PREFIX, \
+        const vector<ThermalBackground>& backgrounds, POINCARE_DECL_TAIL, \
+        unsigned long long rng_seed=0, std::optional<py::array_t<double>> saw_phases = std::nullopt) { \
+    return name##_with_table(table, srange, trange, zrange, saw_scalar_omega_array(saw_omega), \
+        saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics, stz_init, m, q, vtotal, vtang, \
+        tmax, tol, dt_in, mu_in, psi0, nparticles, backgrounds, phases, n_zetas, m_thetas, omegas, \
+        vpars, max_hits, s_min, s_max, phases_stop, vpars_stop, rng_seed, saw_phases); \
+} \
+PoincareArrays name( \
+        py::array_t<double> quad_pts, SAW_POINCARE_DECL_PREFIX, \
+        const vector<ThermalBackground>& backgrounds, POINCARE_DECL_TAIL, \
+        unsigned long long rng_seed=0, std::optional<py::array_t<double>> saw_phases = std::nullopt); \
+inline PoincareArrays name( \
+        py::array_t<double> quad_pts, SAW_POINCARE_SCALAR_DECL_PREFIX, \
+        const vector<ThermalBackground>& backgrounds, POINCARE_DECL_TAIL, \
+        unsigned long long rng_seed=0, std::optional<py::array_t<double>> saw_phases = std::nullopt) { \
+    return name(quad_pts, srange, trange, zrange, saw_scalar_omega_array(saw_omega), \
+        saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics, stz_init, m, q, vtotal, vtang, \
+        tmax, tol, dt_in, mu_in, psi0, nparticles, backgrounds, phases, n_zetas, m_thetas, omegas, \
+        vpars, max_hits, s_min, s_max, phases_stop, vpars_stop, rng_seed, saw_phases); \
+}
 
-PoincareArrays boozer_saw_collision_poincare_gpu_tracing_with_table(
-        DeviceInterpolantTable<double> const& table, SAW_POINCARE_DECL_PREFIX,
-        const vector<ThermalBackground>& backgrounds, POINCARE_DECL_TAIL,
-        unsigned long long rng_seed=0);
-PoincareArrays boozer_saw_collision_poincare_gpu_tracing(
-        py::array_t<double> quad_pts, SAW_POINCARE_DECL_PREFIX,
-        const vector<ThermalBackground>& backgrounds, POINCARE_DECL_TAIL,
-        unsigned long long rng_seed=0);
+SAW_POINCARE_DECL(boozer_saw_poincare_gpu_tracing)
+SAW_POINCARE_DECL(boozer_saw_nok_poincare_gpu_tracing)
+SAW_COLLISION_POINCARE_DECL(boozer_saw_collision_poincare_gpu_tracing)
+SAW_COLLISION_POINCARE_DECL(boozer_saw_nok_collision_poincare_gpu_tracing)
 
-PoincareArrays boozer_saw_nok_collision_poincare_gpu_tracing_with_table(
-        DeviceInterpolantTable<double> const& table, SAW_POINCARE_DECL_PREFIX,
-        const vector<ThermalBackground>& backgrounds, POINCARE_DECL_TAIL,
-        unsigned long long rng_seed=0);
-PoincareArrays boozer_saw_nok_collision_poincare_gpu_tracing(
-        py::array_t<double> quad_pts, SAW_POINCARE_DECL_PREFIX,
-        const vector<ThermalBackground>& backgrounds, POINCARE_DECL_TAIL,
-        unsigned long long rng_seed=0);
-
+#undef SAW_COLLISION_POINCARE_DECL
+#undef SAW_POINCARE_DECL
+#undef SAW_POINCARE_SCALAR_DECL_PREFIX
 #undef POINCARE_DECL_TAIL
 #undef SAW_POINCARE_DECL_PREFIX
 
@@ -423,13 +510,31 @@ py::array_t<T> test_derivatives_boozer(py::array_t<T> quad_pts, py::array_t<doub
 
 template<typename T>
 py::array_t<T> test_derivatives_saw(py::array_t<T> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
+        py::array_t<T> loc, py::array_t<T> vpar, py::array_t<T> time, double v_total, double m, double q,  double psi0, int n_points, std::optional<py::array_t<double>> saw_phases = std::nullopt);
+
+template<typename T>
+inline py::array_t<T> test_derivatives_saw(py::array_t<T> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range,
         double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
-        py::array_t<T> loc, py::array_t<T> vpar, py::array_t<T> time, double v_total, double m, double q,  double psi0, int n_points);
+        py::array_t<T> loc, py::array_t<T> vpar, py::array_t<T> time, double v_total, double m, double q,  double psi0, int n_points, std::optional<py::array_t<double>> saw_phases = std::nullopt) {
+    return test_derivatives_saw<T>(quad_pts, x1_range, x2_range, x3_range,
+        saw_scalar_omega_array(saw_omega), saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics,
+        loc, vpar, time, v_total, m, q, psi0, n_points, saw_phases);
+}
 
 template<typename T>
 py::array_t<T> test_derivatives_saw_nok(py::array_t<T> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
+        py::array_t<T> loc, py::array_t<T> vpar, py::array_t<T> time, double v_total, double m, double q,  double psi0, int n_points, std::optional<py::array_t<double>> saw_phases = std::nullopt);
+
+template<typename T>
+inline py::array_t<T> test_derivatives_saw_nok(py::array_t<T> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range,
         double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<T> saw_phihats, int saw_nharmonics,
-        py::array_t<T> loc, py::array_t<T> vpar, py::array_t<T> time, double v_total, double m, double q,  double psi0, int n_points);
+        py::array_t<T> loc, py::array_t<T> vpar, py::array_t<T> time, double v_total, double m, double q,  double psi0, int n_points, std::optional<py::array_t<double>> saw_phases = std::nullopt) {
+    return test_derivatives_saw_nok<T>(quad_pts, x1_range, x2_range, x3_range,
+        saw_scalar_omega_array(saw_omega), saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics,
+        loc, vpar, time, v_total, m, q, psi0, n_points, saw_phases);
+}
 
 vector<double> test_timestep_cartesian(py::array_t<double> quad_pts, py::array_t<double> rrange,
         py::array_t<double> phirange, py::array_t<double> zrange, py::array_t<double> loc_init, double m, double q, double vtotal, py::array_t<double> vtang,
@@ -440,13 +545,30 @@ vector<double> test_timestep_boozer(py::array_t<double> quad_pts, py::array_t<do
         double tol, double psi0, int nparticles, bool vacuum);
 
 vector<double> test_timestep_saw(py::array_t<double> quad_pts, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats, int saw_nharmonics,
+        py::array_t<double> stz_init, double m, double q, double vtotal, py::array_t<double> vtang, py::array_t<double> time,
+        double tol, double psi0, int nparticles, std::optional<py::array_t<double>> saw_phases = std::nullopt);
+
+inline vector<double> test_timestep_saw(py::array_t<double> quad_pts, py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
         double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats, int saw_nharmonics,
         py::array_t<double> stz_init, double m, double q, double vtotal, py::array_t<double> vtang, py::array_t<double> time,
-        double tol, double psi0, int nparticles);
-
+        double tol, double psi0, int nparticles, std::optional<py::array_t<double>> saw_phases = std::nullopt) {
+    return test_timestep_saw(quad_pts, srange, trange, zrange,
+        saw_scalar_omega_array(saw_omega), saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics,
+        stz_init, m, q, vtotal, vtang, time, tol, psi0, nparticles, saw_phases);
+}
 
 vector<double> test_timestep_saw_nok(py::array_t<double> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats, int saw_nharmonics,
+        py::array_t<double> loc_init, double m, double q, double v_total, py::array_t<double> vtang, py::array_t<double> time,
+        double tol, double psi0, int nparticles, std::optional<py::array_t<double>> saw_phases = std::nullopt);
+
+inline vector<double> test_timestep_saw_nok(py::array_t<double> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range,
         double saw_omega, py::array_t<double> saw_srange, py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats, int saw_nharmonics,
         py::array_t<double> loc_init, double m, double q, double v_total, py::array_t<double> vtang, py::array_t<double> time,
-        double tol, double psi0, int nparticles);
+        double tol, double psi0, int nparticles, std::optional<py::array_t<double>> saw_phases = std::nullopt) {
+    return test_timestep_saw_nok(quad_pts, x1_range, x2_range, x3_range,
+        saw_scalar_omega_array(saw_omega), saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics,
+        loc_init, m, q, v_total, vtang, time, tol, psi0, nparticles, saw_phases);
+}
 #endif

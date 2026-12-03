@@ -7,7 +7,13 @@
 using std::logic_error;
 using std::shared_ptr;
 
+#include <cmath>
 #include <vector>       // For std::vector in Phihat
+
+inline double reduce_saw_phase(double phase) {
+    constexpr double kPi = 3.14159265358979323846;
+    return (std::abs(phase) <= kPi) ? phase : std::atan2(std::sin(phase), std::cos(phase));
+}
 #include <algorithm>    // For std::sort in Phihat
 #include <numeric>      // For std::iota in Phihat
 #include <stdexcept>    // For std::invalid_argument Phihat
@@ -402,17 +408,16 @@ public:
       data_dalphadpsi.resize({npoints, 1});
       data_dalphadtheta.resize({npoints, 1});
       data_dalphadzeta.resize({npoints, 1});
+      const double phase_red = reduce_saw_phase(phase);
       for (std::size_t i = 0; i < npoints; ++i) {
         double s = p(i,0);
         double theta = p(i,1);
         double zeta = p(i,2);
         double time = p(i,3);
-        double data_cos =
-            cos(Phim * theta - Phin * zeta +
-            omega * time + phase);
-        double data_sin =
-            sin(Phim * theta - Phin * zeta +
-            omega * time + phase);
+        const double arg =
+            Phim * theta - Phin * zeta + omega * time + phase_red;
+        double data_cos = cos(arg);
+        double data_sin = sin(arg);
         double data_phihat = phihat(s);
         double data_dphihatdpsi = phihat.derivative(s) / (B0->psi0);
         data_Phi(i, 0) = data_phihat * data_sin;
@@ -614,6 +619,14 @@ public:
     return waves[index];
   }
 
+  // Return the stored harmonic handle without re-evaluating it at points.
+  std::shared_ptr<ShearAlfvenWave> peek_wave(size_t index) const {
+    if (index >= waves.size()) {
+      throw std::out_of_range("Wave index out of range");
+    }
+    return waves[index];
+  }
+
   size_t size() const {
     return waves.size();
   }
@@ -662,6 +675,17 @@ private:
     total_dalphadtheta.resize({npoints, 1});
     total_dalphadzeta.resize({npoints, 1});
 
+    double reduced_phase_stack[32];
+    std::vector<double> reduced_phase_heap;
+    double* reduced_phases = reduced_phase_stack;
+    if (harmonics.size() > 32) {
+      reduced_phase_heap.resize(harmonics.size());
+      reduced_phases = reduced_phase_heap.data();
+    }
+    for (std::size_t k = 0; k < harmonics.size(); ++k) {
+      reduced_phases[k] = reduce_saw_phase(harmonics[k]->phase);
+    }
+
     for (long i = 0; i < npoints; ++i) {
       const double s = p(i, 0);
       const double theta = p(i, 1);
@@ -684,7 +708,8 @@ private:
              sum_alphadot = 0., sum_dalphadpsi = 0., sum_dalphadtheta = 0.,
              sum_dalphadzeta = 0.;
 
-      for (const auto* h : harmonics) {
+      for (std::size_t k = 0; k < harmonics.size(); ++k) {
+        const auto* h = harmonics[k];
         const double alpha_fac =
             (iota * h->Phim - h->Phin) / (h->omega * denom);
         double d_alpha_fac_dpsi = (diotadpsi * h->Phim) / (h->omega * denom);
@@ -694,7 +719,7 @@ private:
         }
 
         const double arg =
-            h->Phim * theta - h->Phin * zeta + h->omega * time + h->phase;
+            h->Phim * theta - h->Phin * zeta + h->omega * time + reduced_phases[k];
         const double data_cos = cos(arg);
         const double data_sin = sin(arg);
         const double phihat_s = h->phihat(s);
