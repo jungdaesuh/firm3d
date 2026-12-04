@@ -300,6 +300,17 @@ def _warm_wba_radial_cells(cfield, comm, *, perturbed, need_I, label):
         raise local_exc
 
     def _build():
+        # Complete all collective MPI interpolant builds before evaluating or
+        # validating psip_cells so a rank-local psip failure never strands peers
+        # inside a subsequent cold status_I build.
+        if isinstance(source, InterpolatedBoozerField):
+            warm_attrs = []
+            if will_collective[0]:
+                warm_attrs.append("status_psip")
+            if will_collective[1]:
+                warm_attrs.append("status_I")
+            if warm_attrs:
+                _warm_table_quantities(source, tuple(warm_attrs))
         _validate_radial_cells(cfield, need_I=need_i_cells, label=label)
 
     _mpi_checked(comm, _build, label=label)

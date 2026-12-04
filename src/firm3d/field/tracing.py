@@ -563,11 +563,15 @@ def _validate_srange(cfield, *, label="radial cells"):
 
 
 def _validate_radial_cells(cfield, *, need_I=False, label="radial cells"):
-    """Validate cached ``psip_cells``/``I_cells`` against ``cfield.srange``."""
+    """Fetch ``psip_cells``/``I_cells`` before validating against ``srange``."""
+    # Fetch every required profile before validating any of them so a rank-local
+    # validation error on psip_cells cannot strand peers inside a collective I_cells().
+    raw_psip = cfield.psip_cells()
+    raw_I = cfield.I_cells() if need_I else None
     n_x1 = _validate_srange(cfield, label=label)
 
-    def _check(getter, name):
-        cells = np.asarray(getter(), dtype=np.float64)
+    def _check(raw, name):
+        cells = np.asarray(raw, dtype=np.float64)
         if cells.ndim != 2 or cells.shape != (n_x1, 4):
             raise ValueError(
                 f"{label}: {name}() must have shape ({n_x1}, 4), "
@@ -578,9 +582,9 @@ def _validate_radial_cells(cfield, *, need_I=False, label="radial cells"):
                 f"{label}: {name}() contains NaN or infinite values"
             )
 
-    _check(cfield.psip_cells, "psip_cells")
+    _check(raw_psip, "psip_cells")
     if need_I:
-        _check(cfield.I_cells, "I_cells")
+        _check(raw_I, "I_cells")
     return n_x1
 
 

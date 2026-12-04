@@ -3298,6 +3298,168 @@ class TestGpuSymplecticMpiSymmetry(unittest.TestCase):
             self.assertIn("MemoryError", str(err))
             self.assertIn("rank 1", str(err))
 
+    def _run_custom_wba_warmup_case(self, bad_psip):
+        comms = _two_thread_comm()
+        i_barrier = threading.Barrier(2, timeout=2.0)
+        i_calls = []
+        i_calls_lock = threading.Lock()
+
+        class _CustomWbaField:
+            def __init__(self, rank):
+                self._gpu_lock = threading.Lock()
+                self._psip_cells = None
+                self._I_cells = None
+                self.ns = 6
+                self.srange = np.array([0.0, 1.0, 19.0])
+                self.vacuum = True
+                self.field_type = ""
+                self.field = mock.MagicMock()
+                self.field.psip = lambda: None
+                self.field.I = lambda: None
+                self._rank = rank
+
+            def psip_cells(self):
+                if self._rank == 1:
+                    return bad_psip
+                return np.zeros((6, 4), dtype=np.float64)
+
+            def I_cells(self):
+                with i_calls_lock:
+                    i_calls.append(self._rank)
+                i_barrier.wait()
+                return np.zeros((6, 4), dtype=np.float64)
+
+        def warm_custom(rank):
+            return poincare_helpers._warm_wba_radial_cells(
+                _CustomWbaField(rank),
+                comms[rank],
+                perturbed=False,
+                need_I=True,
+                label="GPU WBA setup",
+            )
+
+        _, errors = _run_two_threads(self, warm_custom)
+        self.assertEqual(sorted(i_calls), [0, 1])
+        for rank, err in enumerate(errors):
+            self.assertIsInstance(err, RuntimeError, f"rank {rank} got {err!r}")
+            self.assertIn("rank 1", str(err))
+            self.assertIn("psip_cells", str(err))
+            self.assertNotIn("BrokenBarrierError", str(err))
+
+    def _run_interp_wba_warmup_case(self, bri, case):
+        comms = _two_thread_comm()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            eqs = [
+                bmf.InterpolatedBoozerField(
+                    bri,
+                    3,
+                    ns_interp=4,
+                    ntheta_interp=4,
+                    nzeta_interp=4,
+                    initialize=["modB", "modB_derivs", "G", "iota"],
+                )
+                for _ in range(2)
+            ]
+        cfields = [
+            CatapultBoozerField(eq, 4, 4, 4, precision="double", mode="gc_vac")
+            for eq in eqs
+        ]
+        psip_eval_state = []
+        if case == "cached_nan_psip":
+            cfields[0]._psip_cells = np.zeros((4, 4), dtype=np.float64)
+            cfields[1]._psip_cells = np.full((4, 4), np.nan, dtype=np.float64)
+        else:
+            orig_psip_r1 = eqs[1].psip
+
+            def nan_psip_r1(orig=orig_psip_r1):
+                psip_eval_state.append(
+                    (bool(eqs[1].status_psip), bool(eqs[1].status_I))
+                )
+                vals = np.array(orig(), copy=True)
+                vals[0, 0] = np.nan
+                return vals
+
+            eqs[1].psip = nan_psip_r1
+
+        barriers = {
+            "psip": threading.Barrier(2, timeout=2.0),
+            "I": threading.Barrier(2, timeout=2.0),
+        }
+        built = []
+        built_lock = threading.Lock()
+        for rank_idx, eq in enumerate(eqs):
+            orig_build = eq.build_detached_interpolant
+
+            def make_spy(r_idx, fn):
+                def spy(qty):
+                    if qty in barriers:
+                        barriers[qty].wait()
+                    with built_lock:
+                        built.append((r_idx, qty))
+                    return fn(qty)
+
+                return spy
+
+            eq.build_detached_interpolant = make_spy(rank_idx, orig_build)
+
+        def warm_interp(rank):
+            return poincare_helpers._warm_wba_radial_cells(
+                cfields[rank],
+                comms[rank],
+                perturbed=False,
+                need_I=True,
+                label="GPU WBA setup",
+            )
+
+        with mock.patch.object(
+            bmf.InterpolatedBoozerField,
+            "has_mpi_comm",
+            lambda self: self in eqs,
+            create=True,
+        ):
+            _, errors = _run_two_threads(self, warm_interp)
+
+        self.assertIn((0, "I"), built)
+        self.assertIn((1, "I"), built)
+        self.assertTrue(all(eq.status_I for eq in eqs))
+        if case == "cached_nan_psip":
+            self.assertFalse(any(eq.status_psip for eq in eqs))
+            self.assertNotIn("psip", [qty for _, qty in built])
+        else:
+            self.assertIn((0, "psip"), built)
+            self.assertIn((1, "psip"), built)
+            self.assertTrue(all(eq.status_psip for eq in eqs))
+            self.assertEqual(psip_eval_state, [(True, True)])
+            last_psip = max(i for i, (_, qty) in enumerate(built) if qty == "psip")
+            first_I = min(i for i, (_, qty) in enumerate(built) if qty == "I")
+            self.assertLess(last_psip, first_I)
+        for rank, err in enumerate(errors):
+            self.assertIsInstance(err, RuntimeError, f"rank {rank} got {err!r}")
+            self.assertIn("rank 1", str(err))
+            self.assertIn("psip", str(err))
+            self.assertNotIn("BrokenBarrierError", str(err))
+
+    def test_mpi_wba_warmup_fetches_I_before_validating_psip(self):
+        """A rank-1 psip_cells failure never strands rank 0 inside cold I_cells()."""
+        # 1. Custom field whose I_cells() performs a collective barrier while
+        # rank 1's psip_cells() returns invalid data (NaN or wrong shape).
+        for bad_label, bad_psip in (
+            ("nan", np.full((6, 4), np.nan, dtype=np.float64)),
+            ("shape", np.zeros((5, 4), dtype=np.float64)),
+        ):
+            with self.subTest(case=f"custom_{bad_label}"):
+                self._run_custom_wba_warmup_case(bad_psip)
+
+        # 2. Real vacuum-mode CatapultBoozerField over a non-vac cold MPI
+        # InterpolatedBoozerField: both cached-NaN psip_cells on rank 1 and
+        # rank-1 psip() evaluation NaN during boozer_1d_radial_cells must let
+        # both ranks complete the collective status_I build without stranding.
+        bri = bmf.BoozerRadialInterpolant(QA_FILE, 3)
+        for case in ("cached_nan_psip", "eval_nan_psip"):
+            with self.subTest(case=case):
+                self._run_interp_wba_warmup_case(bri, case)
+
 
 if HAS_HYPOTHESIS:
 
