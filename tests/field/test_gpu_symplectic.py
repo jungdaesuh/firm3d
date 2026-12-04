@@ -11,6 +11,7 @@ register the symplectic bindings fails rather than silently skipping.
 
 import functools
 import math
+import os
 import threading
 import time
 import unittest
@@ -24,7 +25,7 @@ import numpy as np
 import firm3d
 import firm3dpp
 from firm3d.catapult import tracing as catapult_tracing
-from firm3d.catapult.field import CatapultBoozerField
+from firm3d.catapult.field import CatapultBoozerField, CatapultPerturbedBoozerField
 from firm3d.catapult.utils import field_eval_lock
 from firm3d.field import boozermagneticfield as bmf
 from firm3d.field import tracing as field_tracing
@@ -2914,10 +2915,11 @@ class TestGpuSymplecticFailClosed(_GpuSymplecticTestCase):
         self.assertEqual(float(wall_hits[0, 1]), float(expected_wall_status))
         self.assertLess(float(wall_hits[0, 0]), 0.5 * dt)
 
-        # A wall-clipped search spanning [-2.3e15, +2.3e15] (total span
-        # 4.6e15 >= 4.5e15) never reaches |k| >= 4.5e15 and resolves its
-        # first safe phase crossing instead of reporting false overflow.
-        _, clipped_hits, clipped_status = _call_direct(
+        # An unclipped search spanning [-2.3e15, +2.3e15] (total span
+        # 4.6e15 >= 4.5e15, while |k| stays strictly below 4.5e15 everywhere
+        # in the step) resolves its first safe phase crossing (status == 1)
+        # instead of reporting a false span-based overflow.
+        _, unclipped_hits, unclipped_status = _call_direct(
             cfield_real,
             np.array([[0.4, 0.2, -2.3e15 * 2.0 * np.pi]]),
             wall_vpar,
@@ -2932,10 +2934,420 @@ class TestGpuSymplecticFailClosed(_GpuSymplecticTestCase):
             phases_stop=True,
             stop_on_max_hits=True,
             return_status=True,
-            **wall_bounds,
+            s_min=0.0,
+            s_max=1.0,
         )
-        np.testing.assert_array_equal(clipped_status, [1])
-        self.assertEqual(np.asarray(clipped_hits[0]).shape, (1, 6))
+        np.testing.assert_array_equal(unclipped_status, [1])
+        unclipped_arr = np.asarray(unclipped_hits[0], dtype=np.float64)
+        self.assertEqual(unclipped_arr.shape, (1, 6))
+        self.assertEqual(float(unclipped_arr[0, 1]), 0.0)
+        self.assertGreater(float(unclipped_arr[0, 0]), 0.0)
+        self.assertLess(float(unclipped_arr[0, 0]), 1e-12 * dt)
+
+    def test_advisories_wall_bisection_implicit_walls_warnings_and_edges(self):
+        """Regression tests for A2, A3, A4, A6, A7, and A9 advisories."""
+        self.require_python_entry_point()
+        _, eq, cfield = _field_pair(FILE, "vac")
+        self.set_gpu()
+
+        # A2: Wall bisection uses 120 iterations, so a radial wall hit below
+        # u < 2^-54 beats a later phase crossing in (u_wall, 2^-54) instead of
+        # stalling at 2^-54 and losing the race to the phase plane.
+        dt_race = 5e-6
+        s0_race = 1e-5
+        race_stz = np.array([[s0_race, 0.2, 0.0]])
+        race_vpar = np.array([0.6 * V0])
+        race_probe, _, race_probe_status = _call_direct(
+            cfield,
+            race_stz,
+            race_vpar,
+            tmax=dt_race,
+            dt=dt_race,
+            roottol=1e-13,
+            return_status=True,
+        )
+        np.testing.assert_array_equal(race_probe_status, [0])
+        s1_race = float(np.asarray(race_probe[0])[-1, 1])
+        self.assertGreater(s1_race, s0_race)
+        delta_s = 2.0 * math.ulp(s0_race)
+        race_bounds = {"s_min": 0.0, "s_max": s0_race + delta_s}
+        expected_race_wall = -1
+        _, wall_only_hits, wall_only_status = _call_direct(
+            cfield,
+            race_stz,
+            race_vpar,
+            tmax=dt_race,
+            dt=dt_race,
+            roottol=1e-13,
+            max_hits=1,
+            return_status=True,
+            **race_bounds,
+        )
+        np.testing.assert_array_equal(wall_only_status, [expected_race_wall])
+        u_wall = float(np.asarray(wall_only_hits[0])[0, 0]) / dt_race
+        self.assertGreater(u_wall, 0.0)
+        self.assertLess(
+            u_wall,
+            2.0**-54,
+            f"fixture must cross wall below 2^-54, got u_wall={u_wall:.3e}",
+        )
+        u_phase = 0.5 * (u_wall + 2.0**-54)
+        self.assertLess(u_wall, u_phase)
+        self.assertLess(u_phase, 2.0**-54)
+        _, race_hits, race_status = _call_direct(
+            cfield,
+            race_stz,
+            race_vpar,
+            tmax=dt_race,
+            dt=dt_race,
+            roottol=1e-13,
+            phases=[2.0 * np.pi * u_phase],
+            n_zetas=[0.0],
+            m_thetas=[0.0],
+            omegas=[-2.0 * np.pi / dt_race],
+            max_hits=2,
+            phases_stop=True,
+            stop_on_max_hits=True,
+            return_status=True,
+            **race_bounds,
+        )
+        np.testing.assert_array_equal(race_status, [expected_race_wall])
+        race_arr = np.asarray(race_hits[0], dtype=np.float64)
+        self.assertEqual(race_arr.shape, (1, 6))
+        self.assertEqual(float(race_arr[0, 1]), float(expected_race_wall))
+
+        # A3: trace_particles_boozer emits RuntimeWarning when a particle stops
+        # on an implicit s=0 or s=1 table bound without a matching criterion
+        # (both with max_hits=0 and with active phase planes), and stays quiet
+        # when the matching Min/MaxToroidalFluxStoppingCriterion is supplied.
+        stz_s1 = np.array([[1.0, 0.2, 0.0]])
+        stz_s0 = np.array([[0.0, 0.2, 0.0]])
+        vpar_one = np.array([0.6 * V0])
+        base_boozer = {
+            "tmax": 1e-6,
+            "mass": MASS,
+            "charge": CHARGE,
+            "Ekin": EKIN,
+            "ODE_solver": "symplectic",
+            "dt": 1e-7,
+            "roottol": 1e-12,
+            "mode": "gc_vac",
+            "axis": 0,
+        }
+        for label, seed, bound_str, crit in (
+            ("s1_no_events", stz_s1, "s = 1.0", MaxToroidalFluxStoppingCriterion(1.0)),
+            ("s0_no_events", stz_s0, "s = 0.0", MinToroidalFluxStoppingCriterion(0.0)),
+        ):
+            with self.subTest(implicit_wall=label):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    _, imp_hits = trace_particles_boozer(
+                        eq, seed, vpar_one, stopping_criteria=[], **base_boozer
+                    )
+                self.assertEqual(np.asarray(imp_hits[0]).shape, (0, 6))
+                imp_warns = [
+                    w
+                    for w in caught
+                    if issubclass(w.category, RuntimeWarning)
+                    and "implicit radial table boundary" in str(w.message)
+                    and bound_str in str(w.message)
+                ]
+                self.assertTrue(imp_warns, [str(w.message) for w in caught])
+                self.assertTrue(
+                    os.path.samefile(imp_warns[0].filename, __file__),
+                    f"warning pointed to {imp_warns[0].filename}:{imp_warns[0].lineno}",
+                )
+                with warnings.catch_warnings(record=True) as caught_explicit:
+                    warnings.simplefilter("always")
+                    _, exp_hits = trace_particles_boozer(
+                        eq, seed, vpar_one, stopping_criteria=[crit], **base_boozer
+                    )
+                self.assertEqual(np.asarray(exp_hits[0]).shape, (1, 6))
+                self.assertEqual(float(np.asarray(exp_hits[0])[0, 1]), -1.0)
+                self.assertFalse(
+                    any(
+                        "implicit radial table boundary" in str(w.message)
+                        for w in caught_explicit
+                    ),
+                    [str(w.message) for w in caught_explicit],
+                )
+
+        # A3 with active phase planes (max_hits > 0): unmapped wall row is
+        # dropped and warned.
+        with warnings.catch_warnings(record=True) as caught_ph:
+            warnings.simplefilter("always")
+            _, ph_hits = trace_particles_boozer(
+                eq,
+                stz_s1,
+                vpar_one,
+                phases=[0.0],
+                n_zetas=[1.0],
+                m_thetas=[0.0],
+                omegas=[0.0],
+                stopping_criteria=[],
+                **base_boozer,
+            )
+        self.assertEqual(np.asarray(ph_hits[0]).shape, (0, 6))
+        self.assertTrue(
+            any(
+                issubclass(w.category, RuntimeWarning)
+                and "implicit radial table boundary" in str(w.message)
+                and "s = 1.0" in str(w.message)
+                for w in caught_ph
+            ),
+            [str(w.message) for w in caught_ph],
+        )
+
+        # A4: stop_status == -3 RuntimeWarning names phase-crossing overflow /
+        # collapse in addition to Newton non-convergence.
+        dt_small = 1e-7
+        with warnings.catch_warnings(record=True) as caught_ov:
+            warnings.simplefilter("always")
+            _, _, ov_status = _call_direct(
+                cfield,
+                np.array([[0.4, 0.2, 2.0 * np.pi * (4.5e15 - 0.5)]]),
+                vpar_one,
+                tmax=dt_small,
+                dt=dt_small,
+                roottol=1e-13,
+                phases=[0.0],
+                n_zetas=[1.0],
+                m_thetas=[0.0],
+                omegas=[-2.0 * np.pi * 1.2 / dt_small],
+                max_hits=1,
+                phases_stop=True,
+                stop_on_max_hits=True,
+                return_status=True,
+            )
+        np.testing.assert_array_equal(ov_status, [-3])
+        self.assertTrue(
+            any(
+                issubclass(w.category, RuntimeWarning)
+                and "phase-crossing indexing overflowed or collapsed"
+                in str(w.message)
+                for w in caught_ov
+            ),
+            [str(w.message) for w in caught_ov],
+        )
+
+        # A6: boolean mus arrays and sequence/object bool elements are
+        # explicitly rejected with ValueError across _validate_mus_array
+        # callers (equilibrium, symplectic, Poincare, and WBA GPU tracers).
+        stz_one = np.array([[0.4, 0.2, 0.0]])
+        stz_two = np.array([[0.4, 0.2, 0.0], [0.5, 0.3, 0.1]])
+        vpar_two = np.array([0.6 * V0, 0.5 * V0])
+        for stz_m, vpar_m, bad_mus in (
+            (stz_one, vpar_one, np.array([True])),
+            (stz_one, vpar_one, [False]),
+            (stz_two, vpar_two, [True, 0.0]),
+            (stz_one, vpar_one, np.array([True], dtype=object)),
+        ):
+            with self.subTest(bad_mus=repr(bad_mus)):
+                with self.assertRaisesRegex(ValueError, "bool"):
+                    _call_direct(cfield, stz_m, vpar_m, tmax=0.0, mus=bad_mus)
+                with self.assertRaisesRegex(ValueError, "bool"):
+                    catapult_tracing.trace_particles_boozer_gpu(
+                        cfield, stz_m, vpar_m, tmax=1e-7, mus=bad_mus
+                    )
+                if hasattr(catapult_tracing, "trace_poincare_boozer_gpu"):
+                    with self.assertRaisesRegex(ValueError, "bool"):
+                        catapult_tracing.trace_poincare_boozer_gpu(
+                            cfield, stz_m, vpar_m, tmax=1e-7, mus=bad_mus
+                        )
+                if hasattr(catapult_tracing, "trace_wba_boozer_gpu"):
+                    with self.assertRaisesRegex(ValueError, "bool"):
+                        catapult_tracing.trace_wba_boozer_gpu(
+                            cfield,
+                            stz_m,
+                            vpar_m,
+                            tmax=1e-7,
+                            dt_save=1e-7,
+                            helicity_M=1,
+                            helicity_N=0,
+                            Ekin=EKIN,
+                            mus=bad_mus,
+                        )
+        # Also exercise trace_wba_boozer_perturbed_gpu via _validate_mus_array.
+        if hasattr(catapult_tracing, "trace_wba_boozer_perturbed_gpu"):
+            saw = bmf.ShearAlfvenWavesSuperposition(
+                [
+                    bmf.ShearAlfvenHarmonic(
+                        Phihat_value_or_tuple=([0.0, 1.0], [1e-6, 1e-6]),
+                        Phim=1,
+                        Phin=1,
+                        omega=1e3,
+                        phase=0.0,
+                        B0=eq,
+                    )
+                ]
+            )
+            pfield = CatapultPerturbedBoozerField(
+                saw, RES, RES, RES, precision="double"
+            )
+            for bad_mus in (np.array([True]), [False], np.array([True], dtype=object)):
+                with (
+                    self.subTest(perturbed_bad_mus=repr(bad_mus)),
+                    self.assertRaisesRegex(ValueError, "bool"),
+                ):
+                    catapult_tracing.trace_wba_boozer_perturbed_gpu(
+                        pfield,
+                        stz_one,
+                        vpar_one,
+                        bad_mus,
+                        tmax=1e-7,
+                        dt_save=1e-7,
+                        helicity_M=1,
+                        helicity_N=0,
+                        Ekin=EKIN,
+                    )
+
+        # A7 part 1: tmax/dt_save overflowing float64 does not raise
+        # OverflowError on either empty or early-stopping non-empty batches.
+        empty_stz = np.empty((0, 3), dtype=np.float64)
+        empty_vpar = np.empty(0, dtype=np.float64)
+        e_tys, e_hits = _call_direct(
+            cfield,
+            empty_stz,
+            empty_vpar,
+            tmax=1e300,
+            dt_save=1e-20,
+            forget_exact_path=False,
+        )
+        self.assertEqual((e_tys, e_hits), ([], []))
+        s1_tys, _, s1_status = _call_direct(
+            cfield,
+            stz_s1,
+            vpar_one,
+            tmax=1e300,
+            dt=1e-7,
+            dt_save=1e-20,
+            forget_exact_path=False,
+            return_status=True,
+        )
+        np.testing.assert_array_equal(s1_status, [-1])
+        self.assertEqual(np.asarray(s1_tys[0]).shape, (1, 5))
+
+        # A7 part 2: wrong scalar types raise TypeError (matching docstrings)
+        # while invalid numeric domain values continue to raise ValueError.
+        for bad_kw in (
+            {"dt": True},
+            {"dt": "1e-7"},
+            {"dt": Decimal("1e-7")},
+            {"roottol": np.bool_(True)},
+            {"tmax": True},
+            {"tmax": "1e-6"},
+        ):
+            with self.subTest(type_err=bad_kw):
+                with self.assertRaises(TypeError):
+                    _call_direct(cfield, empty_stz, empty_vpar, **bad_kw)
+                with self.assertRaises(TypeError):
+                    trace_particles_boozer(
+                        eq,
+                        empty_stz,
+                        empty_vpar,
+                        ODE_solver="symplectic",
+                        mode="gc_vac",
+                        **bad_kw,
+                    )
+        for bad_dom in ({"dt": 0.0}, {"dt": float("nan")}, {"tmax": -1.0}):
+            with self.subTest(value_err=bad_dom), self.assertRaises(ValueError):
+                _call_direct(cfield, empty_stz, empty_vpar, **bad_dom)
+
+        # A9a: max_hits=0 with vpars_stop=True, phases_stop=False skips phase
+        # event search entirely (so an overflowing phase plane does not trigger
+        # stop_status == -3), while enabling phases_stop=True does catch it.
+        ov_stz = np.array([[0.4, 0.2, 2.0 * np.pi * (4.5e15 - 0.5)]])
+        ov_omega = -2.0 * np.pi * 1.2 / dt_small
+        _, skip_hits, skip_status = _call_direct(
+            cfield,
+            ov_stz,
+            vpar_one,
+            tmax=dt_small,
+            dt=dt_small,
+            roottol=1e-13,
+            phases=[0.0],
+            n_zetas=[1.0],
+            m_thetas=[0.0],
+            omegas=[ov_omega],
+            vpars=[0.0],
+            max_hits=0,
+            phases_stop=False,
+            vpars_stop=True,
+            stop_on_max_hits=True,
+            return_status=True,
+        )
+        np.testing.assert_array_equal(skip_status, [0])
+        self.assertEqual(np.asarray(skip_hits[0]).shape, (0, 6))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            _, _, ctrl_status = _call_direct(
+                cfield,
+                ov_stz,
+                vpar_one,
+                tmax=dt_small,
+                dt=dt_small,
+                roottol=1e-13,
+                phases=[0.0],
+                n_zetas=[1.0],
+                m_thetas=[0.0],
+                omegas=[ov_omega],
+                vpars=[0.0],
+                max_hits=0,
+                phases_stop=True,
+                vpars_stop=False,
+                stop_on_max_hits=True,
+                return_status=True,
+            )
+        np.testing.assert_array_equal(ctrl_status, [-3])
+
+        # A9c: max_hits (alone or combined with dense max_save_pts) whose
+        # per-particle buffer exceeds total GPU VRAM raises ValueError instead
+        # of CUDA OOM on non-empty batches across Python and native bindings.
+        _, total_vram = firm3dpp.cuda_mem_get_info()
+        if int(total_vram) < INT32_MAX * 6 * 8:
+            with self.assertRaisesRegex(ValueError, "max_hits|VRAM"):
+                _call_direct(
+                    cfield, stz_one, vpar_one, tmax=1e-7, max_hits=INT32_MAX
+                )
+            for table in (False, True):
+                with (
+                    self.subTest(vram_table=table),
+                    self.assertRaisesRegex(ValueError, "max_hits|VRAM"),
+                ):
+                    _call_native(
+                        cfield,
+                        stz_one,
+                        vpar_one,
+                        table=table,
+                        nparticles=1,
+                        tmax=np.array([1e-7]),
+                        max_hits=INT32_MAX,
+                    )
+            # Combined VRAM check: each buffer fits alone, sum exceeds VRAM.
+            borderline_hits = int(total_vram) // (6 * 8)
+            if 0 < borderline_hits <= INT32_MAX:
+                with self.assertRaisesRegex(ValueError, "combined|VRAM"):
+                    _call_direct(
+                        cfield,
+                        stz_one,
+                        vpar_one,
+                        tmax=1e-4,
+                        dt_save=1e-6,
+                        forget_exact_path=False,
+                        max_hits=borderline_hits,
+                    )
+                with self.assertRaisesRegex(ValueError, "combined|VRAM"):
+                    _call_native(
+                        cfield,
+                        stz_one,
+                        vpar_one,
+                        table=True,
+                        nparticles=1,
+                        tmax=np.array([1e-4]),
+                        forget_exact_path=False,
+                        max_hits=borderline_hits,
+                        max_save_pts=10000,
+                    )
 
     def test_validation_parity_cached_nan_psip_and_native_vtang(self):
         """Cached-NaN and mismatched psip_cells plus native |vtang| parity."""

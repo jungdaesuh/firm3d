@@ -146,11 +146,16 @@ def set_device(kind="cpu", gpuid=None, *, precision="double", resolution=None):
     """
     Select the process-wide device and the precision/resolution GPU tables use.
 
-    On GPU, particles always stop at the plasma boundary ``s = 1.0``,
+    On GPU, Dormand-Prince tracing always stops at the plasma boundary
+    ``s = 1.0``, and symplectic tracing always stops at the radial table
+    bounds ``s = 0.0`` and ``s = 1.0`` (emitting a ``RuntimeWarning`` and
+    omitting the unmapped wall hit when no matching flux stopping criterion
+    is supplied, whereas CPU symplectic has no implicit radial walls).
     ``forget_exact_path=True`` is recommended (saving trajectories launches
-    ``tmax / dt_save`` chunks), ``ODE_solver="boost"`` and ``"dormand_prince"``
-    both select the native Dormand-Prince GPU integrator, and MPI runs should
-    assign one rank per GPU.
+    ``tmax / dt_save`` chunks for Dormand-Prince), ``ODE_solver="boost"`` and
+    ``"dormand_prince"`` both select the native Dormand-Prince GPU integrator
+    while ``"symplectic"`` selects the FP64 symplectic GPU integrator, and
+    MPI runs should assign one rank per GPU.
 
     Args:
         kind: ``"cpu"`` or ``"gpu"`` (case-insensitive).

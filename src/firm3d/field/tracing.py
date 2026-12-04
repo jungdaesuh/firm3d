@@ -297,11 +297,13 @@ _INT32_MAX = 2**31 - 1
 def _symplectic_finite_float(
     name, value, *, positive=False, nonnegative=False, nonzero=False
 ):
-    """Validate a finite real scalar matching C++ ``strict_bool_reject_double``."""
+    """Validate a finite real scalar, raising TypeError on wrong scalar types."""
     if isinstance(value, (bool, np.bool_)) or not isinstance(
         value, (int, float, np.integer, np.floating)
     ):
-        raise ValueError(f"{name} must be a finite real scalar, got {value!r}")
+        raise TypeError(
+            f"{name} must be a real numeric scalar, got {type(value).__name__}"
+        )
     try:
         value = float(value)
     except OverflowError as exc:
@@ -327,7 +329,9 @@ def _symplectic_bool(name, value):
 def _validate_symplectic_tmax(tmax, nparticles):
     """Validate scalar or 1D non-negative ``tmax`` before float64 coercion."""
     if isinstance(tmax, (bool, np.bool_)):
-        raise ValueError(f"tmax must be a finite real scalar, got {tmax!r}")
+        raise TypeError(
+            f"tmax must be a real numeric scalar, got {type(tmax).__name__}"
+        )
     if isinstance(tmax, (int, float, np.integer, np.floating)):
         val = _symplectic_finite_float("tmax", tmax, nonnegative=True)
         return np.full(nparticles, val, dtype=np.float64)
@@ -369,13 +373,17 @@ def _validate_symplectic_tmax(tmax, nparticles):
             ],
             dtype=np.float64,
         )
-    raise ValueError(f"tmax must be a finite real scalar or 1D array, got {tmax!r}")
+    raise TypeError(
+        f"tmax must be a real numeric scalar or 1D array, got {type(tmax).__name__}"
+    )
 
 
 def _validate_symplectic_ekin(Ekin, nparticles):
     """Validate scalar or uniform 1D kinetic energy before float64 coercion."""
     if isinstance(Ekin, (bool, np.bool_)):
-        raise ValueError(f"Ekin must be a finite real scalar, got {Ekin!r}")
+        raise TypeError(
+            f"Ekin must be a real numeric scalar, got {type(Ekin).__name__}"
+        )
     if isinstance(Ekin, (int, float, np.integer, np.floating)):
         return _symplectic_finite_float("Ekin", Ekin, positive=True)
     if isinstance(Ekin, np.ndarray):
@@ -401,7 +409,9 @@ def _validate_symplectic_ekin(Ekin, nparticles):
         return _validate_gpu_scalar_ekin(
             np.asarray(vals, dtype=np.float64), nparticles
         )
-    raise ValueError(f"Ekin must be a finite real scalar or 1D array, got {Ekin!r}")
+    raise TypeError(
+        f"Ekin must be a real numeric scalar or 1D array, got {type(Ekin).__name__}"
+    )
 
 
 def _parse_symplectic_stopping_criteria(stopping_criteria):
@@ -497,9 +507,19 @@ def _validate_symplectic_events(
     return phases, n_zetas, m_thetas, omegas, vpars, phases_stop, vpars_stop
 
 
-def _remap_symplectic_hits(hits, min_index, max_index, criteria_bounds=()):
-    """Map wall hit codes onto the exact ``stopping_criteria`` indices."""
+def _remap_symplectic_hits(
+    hits,
+    min_index,
+    max_index,
+    criteria_bounds=(),
+    stop_status=None,
+    *,
+    warn_stacklevel=2,
+):
+    """Map wall hit codes onto ``stopping_criteria`` indices and warn if dropped."""
     remapped = []
+    dropped_max = 0
+    dropped_min = 0
     for hit in hits:
         if hit.size == 0:
             remapped.append(hit.reshape(0, 6))
@@ -510,6 +530,7 @@ def _remap_symplectic_hits(hits, min_index, max_index, criteria_bounds=()):
         for row_idx in np.flatnonzero(max_mask):
             if max_index is None:
                 keep[row_idx] = False
+                dropped_max += 1
                 continue
             s_hit = float(hit[row_idx, 2])
             matched = None
@@ -523,6 +544,7 @@ def _remap_symplectic_hits(hits, min_index, max_index, criteria_bounds=()):
         for row_idx in np.flatnonzero(min_mask):
             if min_index is None:
                 keep[row_idx] = False
+                dropped_min += 1
                 continue
             s_hit = float(hit[row_idx, 2])
             matched = None
@@ -534,6 +556,37 @@ def _remap_symplectic_hits(hits, min_index, max_index, criteria_bounds=()):
                 (min_index if matched is None else matched) + 1
             )
         remapped.append(hit[keep] if not np.all(keep) else hit)
+
+    if stop_status is not None:
+        status_arr = np.asarray(stop_status, dtype=np.int32)
+        n_implicit_max = (
+            int(np.count_nonzero(status_arr == -1)) if max_index is None else 0
+        )
+        n_implicit_min = (
+            int(np.count_nonzero(status_arr == -2)) if min_index is None else 0
+        )
+    else:
+        n_implicit_max = dropped_max
+        n_implicit_min = dropped_min
+
+    if n_implicit_max or n_implicit_min:
+        parts = []
+        if n_implicit_min:
+            parts.append(f"{n_implicit_min} at s = 0.0")
+        if n_implicit_max:
+            parts.append(f"{n_implicit_max} at s = 1.0")
+        joined = " and ".join(parts)
+        warn(
+            "GPU symplectic tracing stopped "
+            f"{n_implicit_min + n_implicit_max} particle(s) at an implicit "
+            f"radial table boundary ({joined}) without a matching "
+            "MinToroidalFluxStoppingCriterion or "
+            "MaxToroidalFluxStoppingCriterion; the unmapped wall hit(s) were "
+            "omitted from res_hits. Pass explicit flux stopping criteria to "
+            "record them (CPU symplectic has no implicit radial walls).",
+            RuntimeWarning,
+            stacklevel=warn_stacklevel,
+        )
     return remapped
 
 
@@ -1403,6 +1456,15 @@ def trace_particles_boozer(
         stopping_criteria: list of stopping criteria, mostly used in
                            combination with the ``LevelsetStoppingCriterion``
                            accessed via :obj:`firm3d.field.tracing.SurfaceClassifier`.
+                           With GPU ``ODE_solver="symplectic"``, only
+                           ``MinToroidalFluxStoppingCriterion`` and
+                           ``MaxToroidalFluxStoppingCriterion`` are supported,
+                           and particles always stop at the radial table domain
+                           bounds ``s = 0.0`` and ``s = 1.0`` even when no
+                           matching criterion is supplied (emitting a
+                           ``RuntimeWarning`` and omitting the unmapped wall hit
+                           from ``res_hits``; CPU symplectic has no implicit
+                           radial walls).
         dt_save: Time interval for saving the results. Only use if
             forget_exact_path = False.
         mode: how to trace the particles. options are
@@ -1747,7 +1809,7 @@ def trace_particles_boozer(
                 )
 
             def _launch_symplectic(mask):
-                tys, hits = backend.trace_particles_boozer_symplectic_gpu(
+                tys, hits, status = backend.trace_particles_boozer_symplectic_gpu(
                     cfield,
                     stz_s[mask],
                     vpar_s[mask],
@@ -1770,6 +1832,7 @@ def trace_particles_boozer(
                     s_max=options["s_max"],
                     phases_stop=options["phases_stop"],
                     vpars_stop=options["vpars_stop"],
+                    return_status=True,
                     stop_on_max_hits=False,
                 )
                 return tys, _remap_symplectic_hits(
@@ -1777,6 +1840,8 @@ def trace_particles_boozer(
                     options["min_index"],
                     options["max_index"],
                     options["criteria_bounds"],
+                    stop_status=status,
+                    warn_stacklevel=7,
                 )
 
             vtotal_s = options["vtotal"]

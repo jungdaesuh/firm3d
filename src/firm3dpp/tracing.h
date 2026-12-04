@@ -521,7 +521,8 @@ WbaArrays boozer_saw_nok_wba_gpu_tracing(
 //    hits [N,max_hits,6], hit_counts [N], stop_status [N],
 //    save_overflow [N], hit_overflow [N]).
 // stop_status is 0 at tmax, -1 at s_max, -2 at s_min, 1 on a
-// phase/vpar/max_hits stop, and -3 when a Newton step failed.
+// phase/vpar/max_hits stop, and -3 on a Newton convergence failure,
+// non-finite state/step, or phase-index overflow/sub-ULP crossing collapse.
 using SymplArrays = std::tuple<
     py::array_t<double>,  // 0: endpoints
     py::array_t<double>,  // 1: traj

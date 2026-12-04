@@ -530,13 +530,26 @@ def _cpu_format(inits, parallel_speeds, bodies, tmax, *, boozer=False):
 
 
 def _validate_mus_array(mus, nparticles, dtype, *, required, allow_negative=False):
-    """Validate optional/required per-particle mu/mass array."""
+    """Validate optional/required per-particle mu/mass array for callers.
+
+    Rejects boolean arrays and sequence/object bool elements with
+    ``ValueError`` so ``True``/``False`` cannot silently coerce to
+    ``1.0``/``0.0`` across its callers (equilibrium, symplectic, Poincare,
+    and WBA GPU tracers).
+    """
     if mus is None:
         if required:
             raise ValueError("mus must be provided for perturbed GPU tracing")
         return None
+    if isinstance(mus, (list, tuple)) and any(
+        isinstance(item, (bool, np.bool_)) for item in mus
+    ):
+        raise ValueError("mus must contain numeric values, not bool")
     raw = np.asarray(mus)
-    if raw.dtype == np.bool_:
+    if raw.dtype == np.bool_ or (
+        raw.dtype == np.object_
+        and any(isinstance(item, (bool, np.bool_)) for item in raw.flat)
+    ):
         raise ValueError("mus must contain numeric values, not bool")
     mu_arr = np.ascontiguousarray(raw, dtype=dtype)
     if mu_arr.shape != (nparticles,):
@@ -591,7 +604,8 @@ def trace_particles_boozer_gpu(
         dt_save (see save_trajectories_boozer_gpu for how the save times
         relate to the kernel's steps)
     mus: optional per-particle magnetic moment divided by mass,
-        ``vperp^2 / (2 |B|)``. If omitted, the kernel derives it from Ekin and
+        ``vperp^2 / (2 |B|)``. Boolean arrays are rejected with
+        ``ValueError``. If omitted, the kernel derives it from Ekin and
         the parallel speed. Supplying it preserves a per-particle mu when the
         particles do not share one Ekin.
 
@@ -1219,11 +1233,13 @@ def _sympl_integer(name, value):
 def _sympl_float(
     name, value, *, positive=False, nonnegative=False, nonzero=False
 ):
-    """Require a finite real scalar matching C++ ``strict_bool_reject_double``."""
+    """Require a finite real scalar, raising TypeError on wrong scalar types."""
     if isinstance(value, (bool, np.bool_)) or not isinstance(
         value, (int, float, np.integer, np.floating)
     ):
-        raise ValueError(f"{name} must be a finite real scalar, got {value!r}")
+        raise TypeError(
+            f"{name} must be a real numeric scalar, got {type(value).__name__}"
+        )
     try:
         value = float(value)
     except OverflowError as exc:
@@ -1242,7 +1258,9 @@ def _sympl_float(
 def _sympl_tmax_array(tmax, nparticles):
     """Validate scalar or 1D non-negative ``tmax`` before float64 coercion."""
     if isinstance(tmax, (bool, np.bool_)):
-        raise ValueError(f"tmax must be a finite real scalar, got {tmax!r}")
+        raise TypeError(
+            f"tmax must be a real numeric scalar, got {type(tmax).__name__}"
+        )
     if isinstance(tmax, (int, float, np.integer, np.floating)):
         tmax_scalar = _sympl_float("tmax", tmax, nonnegative=True)
         return np.full(nparticles, tmax_scalar, dtype=np.float64)
@@ -1281,7 +1299,9 @@ def _sympl_tmax_array(tmax, nparticles):
             [_sympl_float("tmax entries", v, nonnegative=True) for v in tmax],
             dtype=np.float64,
         )
-    raise ValueError(f"tmax must be a finite real scalar or 1D array, got {tmax!r}")
+    raise TypeError(
+        f"tmax must be a real numeric scalar or 1D array, got {type(tmax).__name__}"
+    )
 
 
 def _sympl_crossing_values(name, values):
@@ -1341,6 +1361,11 @@ def trace_particles_boozer_symplectic_gpu(
         ``iota(s)`` (as well as ``|B|`` and its derivatives) come from separate
         cubic splines matching CPU ``SymplField``, introducing an ``O(h^3)``
         discrete spline-consistency floor that vanishes as the table is refined.
+        Phase-crossing index guards cap ``|k| < 4.5e15`` so ``k`` remains exact
+        in float64; note that float64 phase-timing resolution already degrades
+        above ``|p| ~ 1e15`` rad (``ulp(p) >= 0.125`` rad, reaching ``4.0`` rad
+        near ``|k| = 4.5e15``), and any sub-ULP period collapse stops the
+        particle with ``stop_status == -3``.
 
     Args:
         field: A :class:`~firm3d.catapult.field.CatapultBoozerField` in double
@@ -1355,11 +1380,15 @@ def trace_particles_boozer_symplectic_gpu(
         dt_save: Dense-output interval when ``forget_exact_path`` is False.
         forget_exact_path: If True, return only the initial and final states.
         predictor_step: Use the previous derivative as the next step guess.
-        mus: Optional per-particle ``mu/mass = vperp^2 / (2 |B|)``. Finite
-            values below zero are the sentinel that asks the kernel to derive
-            ``mu`` from ``Ekin`` and the parallel speed.
+        mus: Optional per-particle ``mu/mass = vperp^2 / (2 |B|)``. Boolean
+            arrays are rejected with ``ValueError``. Finite values below zero
+            are the sentinel that asks the kernel to derive ``mu`` from
+            ``Ekin`` and the parallel speed.
         phases, n_zetas, m_thetas, omegas, vpars: Optional crossing planes.
         max_hits: Maximum phase/parallel-velocity crossings per particle.
+            For non-empty batches, values whose per-particle buffer (alone or
+            combined with dense trajectory storage) exceeds total GPU VRAM
+            raise ``ValueError``.
         s_min, s_max: Radial stopping bounds.
         phases_stop, vpars_stop: Stop on a phase or parallel-speed crossing.
         vram_budget_bytes: Approximate trajectory-buffer budget per launch.
@@ -1368,12 +1397,14 @@ def trace_particles_boozer_symplectic_gpu(
             are retried with four times the samples.
         return_status: Also return the kernel's per-particle ``stop_status``
             (``0`` reached ``tmax``, ``-1`` hit ``s_max``, ``-2`` hit
-            ``s_min``, ``1`` stopped on a crossing, ``-3`` Newton/state/index
-            failure).
+            ``s_min``, ``1`` stopped on a crossing, ``-3`` Newton convergence
+            failure, non-finite state/step, or phase-index overflow/collapse).
         stop_on_max_hits: If True, stop integrating a particle once it records
             ``max_hits`` crossings (matching Poincaré return maps). If False,
-            overflowing particles retry with a 4x larger hit buffer up to
-            ``INT32_MAX`` so non-stopping crossing logs are never truncated.
+            overflowing particles re-trace from ``t = 0`` with a 4x larger hit
+            buffer up to ``INT32_MAX`` so non-stopping crossing logs are never
+            truncated; pass an adequate initial ``max_hits`` when many
+            non-stopping crossings are expected.
 
     Returns:
         ``(res_tys, res_hits)`` when ``return_status`` is False, matching
@@ -1392,7 +1423,9 @@ def trace_particles_boozer_symplectic_gpu(
         TypeError: If the field is the wrong kind or a scalar has the wrong
             type.
         RuntimeWarning: Emitted when any particle reports ``stop_status == -3``
-            because the Newton solve failed or the state became non-finite.
+            because the Newton solve failed, the state or step became
+            non-finite, or phase-crossing indexing overflowed or collapsed
+            below float64 resolution.
     """
     if not isinstance(field, CatapultBoozerField):
         raise TypeError(
@@ -1534,12 +1567,49 @@ def trace_particles_boozer_symplectic_gpu(
         raw_exact = 0
     else:
         max_t = float(np.max(tmax_arr))
-        raw_exact = int(np.ceil(max_t / dt_save)) + 2
         max_save_pts_cap = _INT32_MAX // 5
-        initial_save_pts = min(max(1, raw_exact), 65536, max_save_pts_cap)
+        save_ratio = max_t / dt_save
+        if not np.isfinite(save_ratio):
+            raw_exact = None
+            initial_save_pts = min(65536, max_save_pts_cap)
+        else:
+            raw_exact = int(np.ceil(save_ratio)) + 2
+            initial_save_pts = min(max(1, raw_exact), 65536, max_save_pts_cap)
         full_save_pts = max_save_pts_cap
 
     budget = _resolve_wba_vram_budget(vram_budget_bytes)
+    total_vram = 0
+    if (max_hits > 0 or initial_save_pts > 0) and hasattr(
+        firm3dpp, "cuda_mem_get_info"
+    ):
+        try:
+            _, total_vram = firm3dpp.cuda_mem_get_info()
+            mark_cuda_initialized()
+        except RuntimeError:
+            total_vram = 0
+        total_vram = int(total_vram)
+
+    def _check_per_particle_vram(save_pts, hit_cap):
+        if total_vram <= 0:
+            return
+        hits_bytes = hit_cap * 6 * 8
+        save_bytes = save_pts * 5 * 8
+        if hits_bytes > total_vram:
+            raise ValueError(
+                f"max_hits={hit_cap} requires "
+                f"{hits_bytes / (1024 ** 3):.2f} GiB per particle, "
+                f"exceeding total GPU VRAM "
+                f"({total_vram / (1024 ** 3):.2f} GiB)"
+            )
+        if hits_bytes + save_bytes > total_vram:
+            raise ValueError(
+                f"max_hits={hit_cap} and max_save_pts={save_pts} combined "
+                f"require {(hits_bytes + save_bytes) / (1024 ** 3):.2f} GiB "
+                f"per particle, exceeding total GPU VRAM "
+                f"({total_vram / (1024 ** 3):.2f} GiB)"
+            )
+
+    _check_per_particle_vram(initial_save_pts, max_hits)
     per_particle_fixed = 5 * 8 + 5 * 4 + 64
     full_hits_cap = max_hits_cap
 
@@ -1603,6 +1673,7 @@ def trace_particles_boozer_symplectic_gpu(
     current_save_pts = initial_save_pts
     current_hit_cap = max_hits
     while remaining.size > 0:
+        _check_per_particle_vram(current_save_pts, current_hit_cap)
         bytes_per_particle = max(
             current_save_pts * 5 * 8
             + current_hit_cap * 6 * 8
@@ -1631,11 +1702,16 @@ def trace_particles_boozer_symplectic_gpu(
                 ov_hit = (not stop_on_max_hits) and (int(hit_ov[local]) != 0)
                 if ov_save or ov_hit:
                     if ov_save and current_save_pts >= full_save_pts:
+                        nominal = (
+                            "overflowing float64"
+                            if raw_exact is None
+                            else str(raw_exact)
+                        )
                         raise ValueError(
                             "symplectic trajectory sample count overflowed "
                             f"the 32-bit max_save_pts limit "
-                            f"({_INT32_MAX // 5}) after {raw_exact} nominal "
-                            "samples; increase dt_save or reduce tmax"
+                            f"({_INT32_MAX // 5}) (nominal samples: "
+                            f"{nominal}); increase dt_save or reduce tmax"
                         )
                     if ov_hit and current_hit_cap >= full_hits_cap:
                         raise ValueError(
@@ -1688,8 +1764,9 @@ def trace_particles_boozer_symplectic_gpu(
         warn(
             "GPU symplectic tracing stopped "
             f"{int(np.count_nonzero(stop_status == -3))} particle(s) because "
-            "the Newton solver did not converge or the state became "
-            "non-finite (stop_status == -3).",
+            "the Newton solver did not converge, the state/step became "
+            "non-finite, or phase-crossing indexing overflowed or collapsed "
+            "(stop_status == -3).",
             RuntimeWarning,
             stacklevel=2,
         )
@@ -2149,8 +2226,10 @@ def trace_wba_boozer_gpu(
         seg_tmax: Segment horizon, positive in mode 1 and nonnegative in mode 0.
         record_energy: Also evaluate the energy at each WBA point.
         mass, charge, Ekin: Particle parameters; ``Ekin`` sets the speed scale.
-        mus: Optional per-particle ``mu/mass = vperp^2 / (2 |B|)``. If omitted,
-            the kernel derives it from ``Ekin`` and the parallel speed.
+        mus: Optional per-particle ``mu/mass = vperp^2 / (2 |B|)``. Boolean
+            arrays or sequences containing bools are rejected with
+            ``ValueError``. If omitted, the kernel derives it from ``Ekin``
+            and the parallel speed.
         tol: Adaptive-solver tolerance.
         phases, n_zetas, m_thetas, omegas, vpars: Crossing-plane definition.
         max_hits: Maximum crossings recorded per particle; ``0`` disables hits.
@@ -2255,11 +2334,11 @@ def trace_wba_boozer_perturbed_gpu(
     Trace a shear Alfven wave field on the GPU and return WBA diagnostics.
 
     The arguments and return value follow :func:`trace_wba_boozer_gpu`
-    (including pseudo-Cartesian ``endpoints`` layout and collective pre-warm
-    of ``perturbed_field.psip_cells()`` before sharded MPI calls with empty
-    ranks), with ``mu`` given per particle because the waves do work on the
-    particles and ``Ekin`` optional (when omitted, the speed scale comes from
-    the first active particle).
+    (including pseudo-Cartesian ``endpoints`` layout, bool-``mus`` rejection,
+    and collective pre-warm of ``perturbed_field.psip_cells()`` before sharded
+    MPI calls with empty ranks), with ``mu`` given per particle because the
+    waves do work on the particles and ``Ekin`` optional (when omitted, the
+    speed scale comes from the first active particle).
     """
     if not isinstance(perturbed_field, CatapultPerturbedBoozerField):
         raise TypeError(
@@ -2337,7 +2416,8 @@ def trace_poincare_boozer_gpu(
     [t_hit, hit_idx, s, theta, zeta, v_par, mu] holding continuous unwrapped
     theta and zeta; hit_counts holds the number of rows written per particle.
     An empty batch is passed through so the crossing configuration is still
-    validated.
+    validated. Optional ``mus`` rejects boolean arrays and sequences containing
+    bools with ``ValueError``.
     """
     if not isinstance(field, CatapultBoozerField):
         raise TypeError(

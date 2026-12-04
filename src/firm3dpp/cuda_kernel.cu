@@ -6739,17 +6739,44 @@ __device__ __forceinline__ double sympl_dmul_rn(double a, double b)
 #endif
 }
 
+__device__ __forceinline__ double sympl_dadd_rn(double a, double b)
+{
+#ifdef __CUDA_ARCH__
+    return __dadd_rn(a, b);
+#else
+    volatile double sum = a + b;
+    return sum;
+#endif
+}
+
+__device__ __forceinline__ void sympl_hermite_coeffs_from_slopes(
+    double dy, double m0, double m1, double& c2, double& c3)
+{
+    const double two_m0 = sympl_dmul_rn(2.0, m0);
+    const double two_dy = sympl_dmul_rn(2.0, dy);
+    c2 = sympl_dmul_rn(3.0, dy) - sympl_dadd_rn(two_m0, m1);
+    c3 = sympl_dadd_rn(m0, m1) - two_dy;
+}
+
+__device__ __forceinline__ void sympl_hermite_coeffs(
+    double y0, double dy0, double y1, double dy1, double dtau,
+    double& m0, double& c2, double& c3)
+{
+    m0 = sympl_dmul_rn(dtau, dy0);
+    const double m1 = sympl_dmul_rn(dtau, dy1);
+    sympl_hermite_coeffs_from_slopes(y1 - y0, m0, m1, c2, c3);
+}
+
 __device__ __forceinline__ double sympl_hermite_eval(
     double u, double y0, double dy0, double y1, double dy1, double dtau)
 {
     if (u == 0.0) return y0;
     if (u == 1.0) return y1;
-    const double m0 = dtau * dy0;
-    const double m1 = dtau * dy1;
+    const double m0 = sympl_dmul_rn(dtau, dy0);
+    const double m1 = sympl_dmul_rn(dtau, dy1);
     if (y0 == y1 && m0 == 0.0 && m1 == 0.0) return y0;
-    const double dy = y1 - y0;
-    const double c2 = sympl_dmul_rn(3.0, dy) - (2.0 * m0 + m1);
-    const double c3 = (m0 + m1) - 2.0 * dy;
+    double c2, c3;
+    sympl_hermite_coeffs_from_slopes(y1 - y0, m0, m1, c2, c3);
     return y0 + u * (m0 + u * (c2 + u * c3));
 }
 
@@ -6844,12 +6871,8 @@ __device__ __forceinline__ SymplWall sympl_find_wall(
         return wall;
     }
 
-    const double s_m0 = dtau * ds0;
-    const double s_m1 = dtau * ds1;
-    const double s_dy = s1 - s0;
-    const double c1 = s_m0;
-    const double c2 = sympl_dmul_rn(3.0, s_dy) - (2.0 * s_m0 + s_m1);
-    const double c3 = (s_m0 + s_m1) - 2.0 * s_dy;
+    double c1, c2, c3;
+    sympl_hermite_coeffs(s0, ds0, s1, ds1, dtau, c1, c2, c3);
 
     const SymplExtrema ex = sympl_cubic_extrema(c1, c2, c3, 0.0, u_end);
     for (int seg = 0; seg <= ex.n_roots; ++seg) {
@@ -6863,7 +6886,7 @@ __device__ __forceinline__ SymplWall sympl_find_wall(
             double lo = u_prev;
             double hi = u_next;
             #pragma unroll 1
-            for (int it = 0; it < 54; ++it) {
+            for (int it = 0; it < 120; ++it) {
                 const double mid = 0.5 * (lo + hi);
                 if (mid == lo || mid == hi) break;
                 const double sm = sympl_hermite_eval(
@@ -6921,6 +6944,10 @@ __device__ __forceinline__ SymplEvent sympl_next_event(
 {
     SymplEvent best{false, false, 0.0, 0};
     const double two_pi = 2.0 * M_PI;
+    // Keep phase index k strictly below 2^52 so k is exact in float64.
+    // Note: phase timing resolution already degrades above |p| ~ 1e15 rad
+    // (ulp(p) >= 0.125 rad, reaching 4.0 rad near |k| = 4.5e15); any sub-ULP
+    // period collapse at u_hit is caught below and reported as stop_status -3.
     constexpr long long k_safe_limit = 4500000000000000LL;
 
     bool has_overflow = false;
@@ -6934,20 +6961,10 @@ __device__ __forceinline__ SymplEvent sympl_next_event(
     };
 
     if (check_phases && n_phases > 0) {
-        const double dth_m0 = dtau * dth0;
-        const double dth_m1 = dtau * dth1;
-        const double dth_dy = th1 - th0;
-        const double dth_c1 = dth_m0;
-        const double dth_c2 = sympl_dmul_rn(3.0, dth_dy)
-            - (2.0 * dth_m0 + dth_m1);
-        const double dth_c3 = (dth_m0 + dth_m1) - 2.0 * dth_dy;
-        const double dze_m0 = dtau * dze0;
-        const double dze_m1 = dtau * dze1;
-        const double dze_dy = ze1 - ze0;
-        const double dze_c1 = dze_m0;
-        const double dze_c2 = sympl_dmul_rn(3.0, dze_dy)
-            - (2.0 * dze_m0 + dze_m1);
-        const double dze_c3 = (dze_m0 + dze_m1) - 2.0 * dze_dy;
+        double dth_c1, dth_c2, dth_c3;
+        sympl_hermite_coeffs(th0, dth0, th1, dth1, dtau, dth_c1, dth_c2, dth_c3);
+        double dze_c1, dze_c2, dze_c3;
+        sympl_hermite_coeffs(ze0, dze0, ze1, dze1, dtau, dze_c1, dze_c2, dze_c3);
 
         for (int i = 0; i < n_phases; ++i) {
             const double phase = __ldg(phases + i);
@@ -7117,14 +7134,13 @@ __device__ __forceinline__ SymplEvent sympl_next_event(
         }
     }
 
+    const double vp_m0 = sympl_dmul_rn(dtau, dvp0);
+    const double vp_m1 = sympl_dmul_rn(dtau, dvp1);
     if (check_vpars && n_vpars > 0
-        && !(vp0 == vp1 && dtau * dvp0 == 0.0 && dtau * dvp1 == 0.0)) {
-        const double vp_m0 = dtau * dvp0;
-        const double vp_m1 = dtau * dvp1;
-        const double vp_dy = vp1 - vp0;
+        && !(vp0 == vp1 && vp_m0 == 0.0 && vp_m1 == 0.0)) {
         const double vc1 = vp_m0;
-        const double vc2 = sympl_dmul_rn(3.0, vp_dy) - (2.0 * vp_m0 + vp_m1);
-        const double vc3 = (vp_m0 + vp_m1) - 2.0 * vp_dy;
+        double vc2, vc3;
+        sympl_hermite_coeffs_from_slopes(vp1 - vp0, vp_m0, vp_m1, vc2, vc3);
         const SymplExtrema vp_ex = sympl_cubic_extrema(
             vc1, vc2, vc3, 0.0, u_end);
 
@@ -7403,8 +7419,9 @@ __global__ __launch_bounds__(128, 1) void sympl_trace_kernel(
             int prev_type = -1;
             const double u_search_end = have_wall ? wall_u : u_end;
             while (true) {
-                const bool check_phases = !(hit_overflow && !cfg.phases_stop);
-                const bool check_vpars = !(hit_overflow && !cfg.vpars_stop);
+                const bool can_record_hits = (cfg.max_hits > 0 && !hit_overflow);
+                const bool check_phases = cfg.phases_stop || can_record_hits;
+                const bool check_vpars = cfg.vpars_stop || can_record_hits;
                 if (!check_phases && !check_vpars) break;
                 SymplEvent ev = sympl_next_event(phases, n_zetas, m_thetas,
                     omegas, vpars, cfg.n_phases, cfg.n_vpars, check_phases,
@@ -7855,6 +7872,39 @@ static SymplArrays sympl_gpu_tracing_launch(
     const int n_phases = static_cast<int>(phases.size());
     const int n_vpars = static_cast<int>(vpars.size());
     const size_t n = static_cast<size_t>(nparticles);
+    if (v.max_hits > 0 || (!forget_exact_path && v.max_save_pts > 0)) {
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess
+            && total_bytes > 0) {
+            const size_t per_particle_hits_bytes = checked_mul_size(
+                checked_mul_size(static_cast<size_t>(v.max_hits),
+                    static_cast<size_t>(6)),
+                sizeof(double));
+            if (per_particle_hits_bytes > total_bytes) {
+                throw std::invalid_argument(
+                    "max_hits requires more device memory per particle than "
+                    "total GPU VRAM");
+            }
+            if (!forget_exact_path && v.max_save_pts > 0) {
+                const size_t per_particle_save_bytes = checked_mul_size(
+                    checked_mul_size(static_cast<size_t>(v.max_save_pts),
+                        static_cast<size_t>(5)),
+                    sizeof(double));
+                if (per_particle_save_bytes > total_bytes) {
+                    throw std::invalid_argument(
+                        "max_save_pts requires more device memory per particle "
+                        "than total GPU VRAM");
+                }
+                if (per_particle_save_bytes
+                    > total_bytes - per_particle_hits_bytes) {
+                    throw std::invalid_argument(
+                        "max_hits and max_save_pts combined require more "
+                        "device memory per particle than total GPU VRAM");
+                }
+            }
+        }
+    }
     SymplConfig cfg{};
     cfg.m = m;
     cfg.q = q;
