@@ -49,6 +49,7 @@ class MaxToroidalFluxStoppingCriterion : public StoppingCriterion {
         double max_s;
     public:
         MaxToroidalFluxStoppingCriterion(double max_s) : max_s(max_s) {};
+        double get_max_s() const { return max_s; }
         bool operator()(int iter, double dt, double t, double s, double theta, double zeta, double vpar=0) override {
             return s>=max_s;
         };
@@ -59,6 +60,7 @@ class MinToroidalFluxStoppingCriterion : public StoppingCriterion {
         double min_s;
     public:
         MinToroidalFluxStoppingCriterion(double min_s) : min_s(min_s) {};
+        double get_min_s() const { return min_s; }
         bool operator()(int iter, double dt, double t, double s, double theta, double zeta, double vpar=0) override {
             return s<=min_s;
         };

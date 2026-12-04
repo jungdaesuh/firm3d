@@ -890,7 +890,19 @@ class TestBatchedGpuPoincare(unittest.TestCase):
             )
         with self.assertRaises(NotImplementedError):
             PassingPoincare(
-                eq, solver_options={"ODE_solver": "symplectic"}, **base_kw
+                eq,
+                backgrounds=ZERO,
+                solver_options={"ODE_solver": "symplectic"},
+                **base_kw,
+            )
+        with self.assertRaises(NotImplementedError):
+            PassingPoincare(
+                eq,
+                helicity_M=1,
+                helicity_N=0,
+                chaos_detection=True,
+                solver_options={"ODE_solver": "symplectic"},
+                **base_kw,
             )
         with self.assertRaises(NotImplementedError):
             PassingPoincare(eq, solver_options={"DP_hmin": 1e-10}, **base_kw)

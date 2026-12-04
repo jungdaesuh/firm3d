@@ -48,12 +48,18 @@ from ..field.collisions import (
     trace_particles_boozer_with_collisions,
 )
 from ..field.tracing import (
+    _INT32_MAX,
     MaxToroidalFluxStoppingCriterion,
     MinToroidalFluxStoppingCriterion,
+    _allgather_array_chunked,
+    _allgather_ragged_float64 as _allgather_ragged_float64,
     _mpi_checked,
+    _symplectic_finite_float,
     _validate_gpu_axis,
     _validate_gpu_ode_solver,
     _validate_gpu_tol,
+    _validate_radial_cells,
+    _validate_srange,
     trace_particles_boozer,
     trace_particles_boozer_perturbed,
 )
@@ -218,12 +224,7 @@ def _warm_wba_radial_cells(cfield, comm, *, perturbed, need_I, label):
             or int(raw_ns) < 1
         ):
             raise ValueError(f"cfield.ns must be a positive integer, got {raw_ns!r}")
-        srange = cfield.srange
-        smin, smax = float(srange[0]), float(srange[1])
-        if not (np.isfinite(smin) and np.isfinite(smax) and smin < smax):
-            raise ValueError(
-                f"cfield.srange must be finite with smin < smax, got {srange!r}"
-            )
+        _validate_srange(cfield, label=label)
         if not hasattr(source, "psip"):
             raise AttributeError("Equilibrium field does not expose psip()")
         need_i_cells = (
@@ -237,10 +238,11 @@ def _warm_wba_radial_cells(cfield, comm, *, perturbed, need_I, label):
         if isinstance(source, InterpolatedBoozerField):
             psip_needed = psip_missing
             i_needed = i_missing
-            psip_will_coll = False
-            i_will_coll = False
+            psip_coll = []
+            i_coll = []
             seen = set()
             cur = source
+            depth = 0
             while (
                 isinstance(cur, InterpolatedBoozerField)
                 and id(cur) not in seen
@@ -266,12 +268,15 @@ def _warm_wba_radial_cells(cfield, comm, *, perturbed, need_I, label):
                         "InterpolatedBoozerField without a source field."
                     )
                 if has_comm:
-                    psip_will_coll = psip_will_coll or psip_cold
-                    i_will_coll = i_will_coll or i_cold
+                    if psip_cold:
+                        psip_coll.append(depth)
+                    if i_cold:
+                        i_coll.append(depth)
                 psip_needed = psip_cold
                 i_needed = i_cold
+                depth += 1
                 cur = getattr(cur, "_interpolated_source", None)
-            will_collective = (psip_will_coll, i_will_coll)
+            will_collective = (tuple(psip_coll), tuple(i_coll))
     except Exception as exc:
         local_err = f"{type(exc).__name__}: {exc}"
         local_exc = exc
@@ -295,9 +300,7 @@ def _warm_wba_radial_cells(cfield, comm, *, perturbed, need_I, label):
         raise local_exc
 
     def _build():
-        cfield.psip_cells()
-        if need_i_cells:
-            cfield.I_cells()
+        _validate_radial_cells(cfield, need_I=need_i_cells, label=label)
 
     _mpi_checked(comm, _build, label=label)
 
@@ -451,26 +454,32 @@ def _prepare_gpu_poincare_options(
     mass=None,
     charge=None,
     perturbed_field_type=None,
+    perturbed=False,
 ):
     """
     Validate the solver options a batched GPU Poincare run can honor.
 
-    Returns (gpu_tol, mode). The GPU kernels take one tolerance and one ODE
-    solver, so option combinations without a GPU counterpart fail closed
-    before any launch. Validation is gathered across MPI ranks so a bad
-    option raises on every rank instead of hanging.
+    Returns (gpu_tol, mode, solver). The GPU kernels take one tolerance and
+    one ODE solver, so option combinations without a GPU counterpart fail
+    closed before any launch. Validation and rank agreement on branch choices
+    are gathered across MPI ranks so a bad or mismatched option raises on
+    every rank instead of hanging.
     """
 
     def _check():
+        solver = _resolve_solver_name(solver_options, default="boost")
+        symplectic = solver == "symplectic"
         allowed = set(_GPU_POINCARE_BASE_KEYS)
         if allow_axis:
             allowed.add("axis")
         if allow_lowercase_ode_solver:
             allowed.add("ode_solver")
-        if allow_dt_save and chaos_detection:
+        if allow_dt_save and (chaos_detection or symplectic):
             allowed.add("dt_save")
         if chaos_detection:
             allowed.add("vram_budget_bytes")
+        if symplectic:
+            allowed.update(("dt", "roottol", "predictor_step"))
         unsupported = set(solver_options) - allowed
         if unsupported:
             raise NotImplementedError(
@@ -479,6 +488,80 @@ def _prepare_gpu_poincare_options(
                 f"{sorted(allowed)}."
             )
         require_cuda_available()
+        if symplectic:
+            if chaos_detection:
+                raise NotImplementedError(
+                    "GPU symplectic tracing does not support WBA chaos detection."
+                )
+            if backgrounds is not None:
+                raise NotImplementedError(
+                    "GPU symplectic tracing does not support collisions "
+                    "(backgrounds)."
+                )
+            if perturbed:
+                raise NotImplementedError(
+                    "GPU symplectic tracing does not support shear Alfven "
+                    "wave (perturbed) fields."
+                )
+            if device_config()["precision"] != "double":
+                raise ValueError(
+                    "GPU symplectic tracing requires precision='double'."
+                )
+            if (
+                solver_options.get("abstol") is not None
+                or solver_options.get("reltol") is not None
+            ):
+                warn(
+                    "Symplectic solver does not use absolute or relative "
+                    "tolerance. Use dt and roottol to control timestep.",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+            gpu_tol = _symplectic_finite_float(
+                "tol", solver_options.get("tol", 1e-9), positive=True
+            )
+            if allow_axis:
+                axis = _validate_axis_option(solver_options.get("axis"))
+                if axis not in (None, 0):
+                    warn(
+                        "Symplectic solver must be run with axis = 0.",
+                        RuntimeWarning,
+                        stacklevel=3,
+                    )
+            if solver_options.get("DP_hmin", 0.0) != 0.0:
+                raise NotImplementedError(
+                    "GPU Poincare tracing does not support non-zero DP_hmin."
+                )
+            if solver_options.get("dt") is not None:
+                _symplectic_finite_float(
+                    "dt", solver_options["dt"], positive=True
+                )
+            if solver_options.get("roottol") is not None:
+                _symplectic_finite_float(
+                    "roottol", solver_options["roottol"], positive=True
+                )
+            if allow_dt_save and "dt_save" in solver_options:
+                _symplectic_finite_float(
+                    "dt_save", solver_options["dt_save"], positive=True
+                )
+            predictor = solver_options.get("predictor_step")
+            if predictor is not None and type(predictor) is not bool:
+                raise TypeError(
+                    "predictor_step must be a bool, got "
+                    f"{type(predictor).__name__}"
+                )
+            mode = solver_options.get("mode")
+            if mode is not None:
+                if not isinstance(mode, str) or mode.lower() not in (
+                    "gc",
+                    "gc_vac",
+                    "gc_nok",
+                ):
+                    raise ValueError(
+                        f"mode must be 'gc', 'gc_vac' or 'gc_nok', got {mode!r}"
+                    )
+                mode = mode.lower()
+            return gpu_tol, mode, solver
         if chaos_detection:
             if device_config()["precision"] != "double":
                 raise NotImplementedError(
@@ -520,7 +603,6 @@ def _prepare_gpu_poincare_options(
             solver_options.get("abstol"),
             solver_options.get("reltol"),
         )
-        solver = _resolve_solver_name(solver_options, default="boost")
         _validate_gpu_ode_solver(solver, allowed=("boost", "dormand_prince"))
         if allow_axis:
             axis = _validate_axis_option(solver_options.get("axis"))
@@ -545,9 +627,35 @@ def _prepare_gpu_poincare_options(
             mode = mode.lower()
         if backgrounds is not None:
             _validate_poincare_backgrounds(backgrounds, mass, charge)
-        return gpu_tol, mode
+        return gpu_tol, mode, solver
 
-    return _mpi_checked(comm, _check, label="GPU Poincare option validation")
+    return _mpi_checked(
+        comm,
+        _check,
+        label="GPU Poincare option validation",
+        check_equal=lambda r: (r[2], r[1], bool(chaos_detection)),
+    )
+
+
+def _validate_symplectic_poincare_horizon(nmaps, seg_tmax, *, factor=1):
+    """Validate Poincare map count and segment horizon before conversion."""
+    if isinstance(nmaps, (bool, np.bool_)) or not isinstance(
+        nmaps, (int, np.integer)
+    ):
+        raise TypeError(f"Nmaps must be an integer, got {type(nmaps).__name__}")
+    nmaps_int = int(nmaps)
+    if nmaps_int < 0:
+        raise ValueError(f"Nmaps must be non-negative, got {nmaps!r}")
+    seg_val = _symplectic_finite_float("tmax", seg_tmax, nonnegative=True)
+    total_hits = factor * nmaps_int
+    if total_hits > _INT32_MAX:
+        raise ValueError(
+            f"max_hits ({total_hits}) exceeds INT32_MAX ({_INT32_MAX})"
+        )
+    total_tmax = float(total_hits) * seg_val
+    if not np.isfinite(total_tmax):
+        raise ValueError("total Poincare tracing horizon must be finite")
+    return nmaps_int, total_hits, total_tmax
 
 
 def _cpu_collision_options(
@@ -662,125 +770,6 @@ def _gather_rank_lists(comm, *lists):
     )
 
 
-def _allgather_array_chunked(comm, arr, max_chunk_bytes=256 * 1024 * 1024):
-    """Gather numeric rows in rank order using byte-bounded flat MPI buffers."""
-
-    def _prep():
-        local = np.asarray(arr)
-        if local.ndim < 1:
-            raise ValueError("_allgather_array_chunked requires ndim >= 1")
-        local = np.ascontiguousarray(local)
-        if (
-            isinstance(max_chunk_bytes, bool)
-            or not isinstance(max_chunk_bytes, (int, np.integer))
-            or max_chunk_bytes < local.dtype.itemsize
-        ):
-            raise ValueError("max_chunk_bytes must hold at least one whole element")
-        mpi_type_name = {
-            np.dtype(np.float64): "DOUBLE",
-            np.dtype(np.float32): "FLOAT",
-            np.dtype(np.int32): "INT32_T",
-            np.dtype(np.int64): "INT64_T",
-            np.dtype(np.uint8): "UINT8_T",
-            np.dtype(np.bool_): "C_BOOL",
-        }.get(local.dtype)
-        if mpi_type_name is None:
-            raise TypeError(f"_allgather_array_chunked unsupported dtype {local.dtype}")
-        if comm is not None and MPI is None:
-            raise RuntimeError("_allgather_array_chunked requires mpi4py with MPI")
-        mpi_dtype = getattr(MPI, mpi_type_name) if comm is not None else None
-        return (
-            local,
-            mpi_dtype,
-            local.shape[0],
-            local.shape[1:],
-            local.dtype.str,
-            int(max_chunk_bytes),
-        )
-
-    arr, mpi_dtype, local_n, trailing_shape, dtype_str, cap = _mpi_checked(
-        comm, _prep, label="_allgather_array_chunked"
-    )
-    if comm is None:
-        return arr
-
-    metadata = comm.allgather((local_n, trailing_shape, dtype_str, cap))
-    if any(
-        shape != trailing_shape or dtype != dtype_str
-        for _, shape, dtype, _ in metadata
-    ):
-        raise ValueError(
-            "_allgather_array_chunked requires matching trailing shapes and dtypes"
-        )
-    counts = [n for n, _, _, _ in metadata]
-    n_total = sum(counts)
-    row_elements = math.prod(trailing_shape)
-    effective_cap = min(cap_r for _, _, _, cap_r in metadata)
-    budget = min(2**31 - 1, effective_cap // arr.dtype.itemsize)
-
-    def _allocate():
-        out = np.empty((n_total,) + trailing_shape, dtype=arr.dtype)
-        # Allocate once so every rank confirms it can receive the largest round.
-        scratch = np.empty(min(budget, n_total * row_elements), dtype=arr.dtype)
-        return out, scratch
-
-    out, scratch = _mpi_checked(
-        comm, _allocate, label="_allgather_array_chunked allocation"
-    )
-    if n_total == 0 or row_elements == 0:
-        return out
-
-    send_flat = arr.reshape(-1)
-    out_flat = out.reshape(-1)
-    elem_counts = [count * row_elements for count in counts]
-    elem_offsets = np.cumsum([0] + elem_counts)
-    cursors = [0] * comm.size
-    while any(cursor < count for cursor, count in zip(cursors, elem_counts)):
-        remaining = budget
-        chunk_counts = [0] * comm.size
-        for rank, count in enumerate(elem_counts):
-            take = min(count - cursors[rank], remaining)
-            chunk_counts[rank] = take
-            remaining -= take
-            if remaining == 0:
-                break
-
-        displs = np.cumsum([0] + chunk_counts[:-1]).tolist()
-        my_start = cursors[comm.rank]
-        my_count = chunk_counts[comm.rank]
-        sendbuf = np.ascontiguousarray(send_flat[my_start : my_start + my_count])
-        recvbuf = scratch[: sum(chunk_counts)]
-        comm.Allgatherv(sendbuf, (recvbuf, chunk_counts, displs, mpi_dtype))
-        for rank, count in enumerate(chunk_counts):
-            if count:
-                start = elem_offsets[rank] + cursors[rank]
-                offset = displs[rank]
-                out_flat[start : start + count] = recvbuf[offset : offset + count]
-                cursors[rank] += count
-    return out
-
-
-def _allgather_ragged_float64(comm, arrays, max_chunk_bytes=256 * 1024 * 1024):
-    """Gather rank-ordered lists of one-dimensional float64 arrays."""
-    if comm is None:
-        return [np.asarray(array, dtype=np.float64) for array in arrays]
-
-    def _pack():
-        local = [np.asarray(array, dtype=np.float64) for array in arrays]
-        if any(array.ndim != 1 for array in local):
-            raise ValueError("_allgather_ragged_float64 requires 1D arrays")
-        lengths = np.asarray([len(array) for array in local], dtype=np.int64)
-        values = np.concatenate(local) if local else np.empty(0, dtype=np.float64)
-        return lengths, values
-
-    lengths, values = _mpi_checked(comm, _pack, label="_allgather_ragged_float64")
-    all_lengths = _allgather_array_chunked(
-        comm, lengths, max_chunk_bytes=max_chunk_bytes
-    )
-    all_values = _allgather_array_chunked(comm, values, max_chunk_bytes=max_chunk_bytes)
-    return np.split(all_values, np.cumsum(all_lengths[:-1])) if all_lengths.size else []
-
-
 def _gather_map_initial_conditions(comm, *columns):
     """Keep the initial-condition lists ordered by rank on CPU and GPU."""
     if comm is None or not is_gpu():
@@ -797,14 +786,52 @@ def _gather_gpu_poincare_results(comm, local_lists):
     """Gather ragged numeric trajectories and restore the public nested lists."""
     if comm is None:
         return local_lists
-    *series, transit_indices = local_lists
-    gathered = tuple(
-        [array.tolist() for array in _allgather_ragged_float64(comm, arrays)]
-        for arrays in series
+
+    def _pack_all():
+        *series, transit_indices = local_lists
+        packed = []
+        for arrays in (*series, transit_indices):
+            local = [np.asarray(array, dtype=np.float64) for array in arrays]
+            if any(array.ndim != 1 for array in local):
+                raise ValueError(
+                    "_gather_gpu_poincare_results requires 1D arrays"
+                )
+            lengths = np.asarray([len(array) for array in local], dtype=np.int64)
+            values = (
+                np.concatenate(local)
+                if local
+                else np.empty(0, dtype=np.float64)
+            )
+            packed.append((lengths, values))
+        return packed
+
+    packed = _mpi_checked(
+        comm, _pack_all, label="_gather_gpu_poincare_results"
     )
+    # Finish all MPI collectives before any rank allocates split/list outputs.
+    gathered_pairs = [
+        (
+            _allgather_array_chunked(comm, lengths),
+            _allgather_array_chunked(comm, values),
+        )
+        for lengths, values in packed
+    ]
+
+    def _split_one(all_lengths, all_values):
+        return (
+            np.split(all_values, np.cumsum(all_lengths[:-1]))
+            if all_lengths.size
+            else []
+        )
+
+    gathered = tuple(
+        [array.tolist() for array in _split_one(all_lengths, all_values)]
+        for all_lengths, all_values in gathered_pairs[:-1]
+    )
+    idx_lengths, idx_values = gathered_pairs[-1]
     indices = [
         [int(step) if np.isfinite(step) else float(step) for step in array]
-        for array in _allgather_ragged_float64(comm, transit_indices)
+        for array in _split_one(idx_lengths, idx_values)
     ]
     return (*gathered, indices)
 
@@ -1154,7 +1181,7 @@ class PassingPoincare:
     def _compute_passing_map_gpu(self, Ntrj):
         """Evaluate all return maps in one batched GPU Poincare launch."""
         backend = get_gpu_backend()
-        gpu_tol, mode = _prepare_gpu_poincare_options(
+        gpu_tol, mode, solver = _prepare_gpu_poincare_options(
             self.solver_options,
             chaos_detection=self.DA_poinc,
             comm=self.comm,
@@ -1165,6 +1192,16 @@ class PassingPoincare:
             mass=self.mass,
             charge=self.charge,
         )
+        sympl_horizon = None
+        if solver == "symplectic":
+            sympl_horizon = _mpi_checked(
+                self.comm,
+                lambda: _validate_symplectic_poincare_horizon(
+                    self.Nmaps, self.tmax, factor=1
+                ),
+                label="GPU passing Poincare symplectic horizon validation",
+                check_equal=lambda r: r[0] > 0,
+            )
         if self.DA_poinc and self.Nmaps > 0:
             hM, hN, hMp, hNp = _mpi_checked(
                 self.comm,
@@ -1176,10 +1213,17 @@ class PassingPoincare:
                 ),
                 label="GPU passing Poincare helicity validation",
             )
+        table_mode = (
+            "gc_nok"
+            if solver == "symplectic"
+            and mode == "gc_vac"
+            and getattr(self.field, "field_type", "vac") != "vac"
+            else mode
+        )
         cfield = _mpi_checked(
             self.comm,
             lambda: get_catapult_boozer_field(
-                self.field, mode=mode, precision="double", comm=self.comm
+                self.field, mode=table_mode, precision="double", comm=self.comm
             ),
             label="GPU Poincare field setup",
         )
@@ -1191,23 +1235,89 @@ class PassingPoincare:
                 need_I=(hN != 0),
                 label="GPU passing Poincare WBA radial setup",
             )
+        elif solver == "symplectic":
+            _warm_wba_radial_cells(
+                cfield,
+                self.comm,
+                perturbed=False,
+                need_I=False,
+                label="GPU passing Poincare symplectic radial setup",
+            )
         _sync_and_warm_mpi_interp(
             self.comm,
             self.field,
             ("status_I", "status_psip") if self.peta_profile else (),
             "GPU passing Poincare peta setup",
         )
-        first, last = parallel_loop_bounds(self.comm, Ntrj)
-        n_local = last - first
-        s_local = np.asarray(self.s_init[first:last], dtype=np.float64)
-        th_local = np.asarray(self.thetas_init[first:last], dtype=np.float64)
-        vp_local = np.asarray(self.vpars_init[first:last], dtype=np.float64)
-        stz_inits = np.column_stack(
-            (s_local, th_local, np.zeros(n_local, dtype=np.float64))
-        )
-
         def _run_launch():
+            # Pack the local shard inside the wrapped callback so a rank-local
+            # failure is reported before any peer enters a GPU launch.
+            first, last = parallel_loop_bounds(self.comm, Ntrj)
+            n_local = last - first
+            s_local = np.asarray(self.s_init[first:last], dtype=np.float64)
+            th_local = np.asarray(self.thetas_init[first:last], dtype=np.float64)
+            vp_local = np.asarray(self.vpars_init[first:last], dtype=np.float64)
+            stz_inits = np.column_stack(
+                (s_local, th_local, np.zeros(n_local, dtype=np.float64))
+            )
             if self.Nmaps > 0 and n_local > 0:
+                if solver == "symplectic":
+                    _, total_hits, total_tmax = sympl_horizon
+                    dt_save_val = (
+                        1e-6
+                        if "dt_save" not in self.solver_options
+                        else _symplectic_finite_float(
+                            "dt_save",
+                            self.solver_options["dt_save"],
+                            positive=True,
+                        )
+                    )
+                    _, sympl_hits = backend.trace_particles_boozer_symplectic_gpu(
+                        cfield,
+                        stz_inits,
+                        vp_local,
+                        tmax=total_tmax,
+                        mass=self.mass,
+                        charge=self.charge,
+                        Ekin=self.Ekin,
+                        dt=(
+                            1e-7
+                            if self.solver_options.get("dt") is None
+                            else self.solver_options["dt"]
+                        ),
+                        roottol=(
+                            gpu_tol
+                            if self.solver_options.get("roottol") is None
+                            else self.solver_options["roottol"]
+                        ),
+                        dt_save=dt_save_val,
+                        forget_exact_path=True,
+                        predictor_step=(
+                            True
+                            if self.solver_options.get("predictor_step") is None
+                            else self.solver_options["predictor_step"]
+                        ),
+                        phases=[0.0],
+                        n_zetas=[1.0],
+                        m_thetas=[0.0],
+                        omegas=[0.0],
+                        vpars=[0.0],
+                        max_hits=total_hits,
+                        s_min=0.0,
+                        s_max=0.99,
+                        phases_stop=False,
+                        vpars_stop=True,
+                        stop_on_max_hits=True,
+                    )
+                    return (
+                        n_local,
+                        s_local,
+                        th_local,
+                        vp_local,
+                        sympl_hits,
+                        None,
+                        None,
+                    )
                 if self.DA_poinc:
                     wba = backend.trace_wba_boozer_gpu(
                         cfield,
@@ -1240,7 +1350,15 @@ class PassingPoincare:
                         vpars_stop=True,
                         vram_budget_bytes=self.solver_options.get("vram_budget_bytes"),
                     )
-                    return wba[1], wba[2], wba
+                    return (
+                        n_local,
+                        s_local,
+                        th_local,
+                        vp_local,
+                        wba[1],
+                        wba[2],
+                        wba,
+                    )
                 _, h, c = backend.trace_poincare_boozer_gpu(
                     cfield,
                     stz_inits,
@@ -1263,14 +1381,24 @@ class PassingPoincare:
                     backgrounds=self.backgrounds,
                     rng_seed=int(self.rng_seed) + first,
                 )
-                return h, c, None
-            return None, None, None
+                return n_local, s_local, th_local, vp_local, h, c, None
+            return n_local, s_local, th_local, vp_local, None, None, None
 
-        hits, counts, wba = _mpi_checked(
+        (
+            n_local,
+            s_local,
+            th_local,
+            vp_local,
+            hits,
+            counts,
+            wba,
+        ) = _mpi_checked(
             self.comm, _run_launch, label="GPU passing Poincare launch"
         )
 
-        wrap_theta = _effective_axis(self.solver_options) != 0
+        wrap_theta = (solver != "symplectic") and (
+            _effective_axis(self.solver_options) != 0
+        )
 
         def _build_local():
             s_all = []
@@ -1290,9 +1418,18 @@ class PassingPoincare:
                 vpars_traj = [vp0]
                 t_traj = [0]
                 if hits is not None:
-                    theta_shift = _gpu_theta_shift(s0, th0)
+                    theta_shift = (
+                        0.0
+                        if solver == "symplectic"
+                        else _gpu_theta_shift(s0, th0)
+                    )
                     prev_t = 0.0
-                    for row in hits[i, : int(counts[i])]:
+                    particle_rows = (
+                        hits[i]
+                        if counts is None
+                        else hits[i, : int(counts[i])]
+                    )
+                    for row in particle_rows:
                         if row[1] != 0.0:
                             break
                         dt_seg = float(row[0] - prev_t)
@@ -2192,7 +2329,7 @@ class TrappedPoincare:
         """Evaluate all bounce maps in one batched GPU Poincare launch."""
         Ntrj = len(self.s_init)
         backend = get_gpu_backend()
-        gpu_tol, mode = _prepare_gpu_poincare_options(
+        gpu_tol, mode, solver = _prepare_gpu_poincare_options(
             self.solver_options,
             chaos_detection=self.DA_poinc,
             comm=self.comm,
@@ -2200,6 +2337,16 @@ class TrappedPoincare:
             allow_lowercase_ode_solver=False,
             allow_dt_save=True,
         )
+        sympl_horizon = None
+        if solver == "symplectic":
+            sympl_horizon = _mpi_checked(
+                self.comm,
+                lambda: _validate_symplectic_poincare_horizon(
+                    self.Nmaps, self.tmax, factor=2
+                ),
+                label="GPU trapped Poincare symplectic horizon validation",
+                check_equal=lambda r: r[0] > 0,
+            )
         if self.DA_poinc and self.Nmaps > 0:
             hM, hN, hMp, hNp = _mpi_checked(
                 self.comm,
@@ -2211,10 +2358,17 @@ class TrappedPoincare:
                 ),
                 label="GPU trapped Poincare helicity validation",
             )
+        table_mode = (
+            "gc_nok"
+            if solver == "symplectic"
+            and mode == "gc_vac"
+            and getattr(self.field, "field_type", "vac") != "vac"
+            else mode
+        )
         cfield = _mpi_checked(
             self.comm,
             lambda: get_catapult_boozer_field(
-                self.field, mode=mode, precision="double", comm=self.comm
+                self.field, mode=table_mode, precision="double", comm=self.comm
             ),
             label="GPU trapped Poincare field setup",
         )
@@ -2226,23 +2380,90 @@ class TrappedPoincare:
                 need_I=(hN != 0),
                 label="GPU trapped Poincare WBA radial setup",
             )
-        first, last = parallel_loop_bounds(self.comm, Ntrj)
-        n_local = last - first
-        s_local = np.asarray(self.s_init[first:last], dtype=np.float64)
-        chi_local = np.asarray(self.chis_init[first:last], dtype=np.float64)
-        eta_local = np.asarray(self.etas_init[first:last], dtype=np.float64)
-        theta0, zeta0 = chi_eta_to_theta_zeta(
-            chi_local,
-            eta_local,
-            self.helicity_M,
-            self.helicity_N,
-            self.helicity_Mp,
-            self.helicity_Np,
-        )
-        stz_inits = np.column_stack((s_local, theta0, zeta0))
-
+        elif solver == "symplectic":
+            _warm_wba_radial_cells(
+                cfield,
+                self.comm,
+                perturbed=False,
+                need_I=False,
+                label="GPU trapped Poincare symplectic radial setup",
+            )
         def _run_launch():
+            # Pack the local shard inside the wrapped callback so a rank-local
+            # failure is reported before any peer enters a GPU launch.
+            first, last = parallel_loop_bounds(self.comm, Ntrj)
+            n_local = last - first
+            s_local = np.asarray(self.s_init[first:last], dtype=np.float64)
+            chi_local = np.asarray(self.chis_init[first:last], dtype=np.float64)
+            eta_local = np.asarray(self.etas_init[first:last], dtype=np.float64)
+            theta0, zeta0 = chi_eta_to_theta_zeta(
+                chi_local,
+                eta_local,
+                self.helicity_M,
+                self.helicity_N,
+                self.helicity_Mp,
+                self.helicity_Np,
+            )
+            stz_inits = np.column_stack((s_local, theta0, zeta0))
             if self.Nmaps > 0 and n_local > 0:
+                if solver == "symplectic":
+                    _, total_hits, total_tmax = sympl_horizon
+                    dt_save_val = (
+                        1e-6
+                        if "dt_save" not in self.solver_options
+                        else _symplectic_finite_float(
+                            "dt_save",
+                            self.solver_options["dt_save"],
+                            positive=True,
+                        )
+                    )
+                    _, sympl_hits = backend.trace_particles_boozer_symplectic_gpu(
+                        cfield,
+                        stz_inits,
+                        np.zeros(n_local, dtype=np.float64),
+                        tmax=total_tmax,
+                        mass=self.mass,
+                        charge=self.charge,
+                        Ekin=self.Ekin,
+                        dt=(
+                            1e-7
+                            if self.solver_options.get("dt") is None
+                            else self.solver_options["dt"]
+                        ),
+                        roottol=(
+                            gpu_tol
+                            if self.solver_options.get("roottol") is None
+                            else self.solver_options["roottol"]
+                        ),
+                        dt_save=dt_save_val,
+                        forget_exact_path=True,
+                        predictor_step=(
+                            True
+                            if self.solver_options.get("predictor_step") is None
+                            else self.solver_options["predictor_step"]
+                        ),
+                        phases=[],
+                        n_zetas=[],
+                        m_thetas=[],
+                        omegas=[],
+                        vpars=[0.0],
+                        max_hits=total_hits,
+                        s_min=0.01,
+                        s_max=0.99,
+                        phases_stop=False,
+                        vpars_stop=False,
+                        stop_on_max_hits=True,
+                    )
+                    return (
+                        n_local,
+                        s_local,
+                        chi_local,
+                        eta_local,
+                        theta0,
+                        sympl_hits,
+                        None,
+                        None,
+                    )
                 if self.DA_poinc:
                     wba = backend.trace_wba_boozer_gpu(
                         cfield,
@@ -2275,7 +2496,16 @@ class TrappedPoincare:
                         vpars_stop=False,
                         vram_budget_bytes=self.solver_options.get("vram_budget_bytes"),
                     )
-                    return wba[1], wba[2], wba
+                    return (
+                        n_local,
+                        s_local,
+                        chi_local,
+                        eta_local,
+                        theta0,
+                        wba[1],
+                        wba[2],
+                        wba,
+                    )
                 _, h, c = backend.trace_poincare_boozer_gpu(
                     cfield,
                     stz_inits,
@@ -2296,14 +2526,43 @@ class TrappedPoincare:
                     phases_stop=False,
                     vpars_stop=False,
                 )
-                return h, c, None
-            return None, None, None
+                return (
+                    n_local,
+                    s_local,
+                    chi_local,
+                    eta_local,
+                    theta0,
+                    h,
+                    c,
+                    None,
+                )
+            return (
+                n_local,
+                s_local,
+                chi_local,
+                eta_local,
+                theta0,
+                None,
+                None,
+                None,
+            )
 
-        hits, counts, wba = _mpi_checked(
+        (
+            n_local,
+            s_local,
+            chi_local,
+            eta_local,
+            theta0,
+            hits,
+            counts,
+            wba,
+        ) = _mpi_checked(
             self.comm, _run_launch, label="GPU trapped Poincare launch"
         )
 
-        wrap_theta = _effective_axis(self.solver_options) != 0
+        wrap_theta = (solver != "symplectic") and (
+            _effective_axis(self.solver_options) != 0
+        )
 
         def _build_local():
             s_all = []
@@ -2323,15 +2582,24 @@ class TrappedPoincare:
                 t_traj = [0]
                 broken = False
                 if hits is not None:
-                    n_hits = int(counts[i])
-                    theta_shift = _gpu_theta_shift(s0, theta0[i])
+                    particle_rows = (
+                        hits[i]
+                        if counts is None
+                        else hits[i, : int(counts[i])]
+                    )
+                    n_hits = len(particle_rows)
+                    theta_shift = (
+                        0.0
+                        if solver == "symplectic"
+                        else _gpu_theta_shift(s0, theta0[i])
+                    )
                     prev_t = 0.0
                     for jj in range(self.Nmaps):
                         if 2 * jj + 1 >= n_hits:
                             broken = True
                             break
-                        r1 = hits[i, 2 * jj]
-                        r2 = hits[i, 2 * jj + 1]
+                        r1 = particle_rows[2 * jj]
+                        r2 = particle_rows[2 * jj + 1]
                         if r1[1] != 0.0 or r2[1] != 0.0:
                             broken = True
                             break
@@ -3188,7 +3456,7 @@ class PassingPerturbedPoincare:
         """Evaluate all perturbed return maps in one batched GPU launch."""
         Ntrj = len(self.s_init)
         backend = get_gpu_backend()
-        gpu_tol, mode = _prepare_gpu_poincare_options(
+        gpu_tol, mode, _ = _prepare_gpu_poincare_options(
             self.solver_options,
             chaos_detection=self.chaos_detection,
             comm=self.comm,
@@ -3198,6 +3466,7 @@ class PassingPerturbedPoincare:
             mass=self.mass,
             charge=self.charge,
             perturbed_field_type=self.B0.field_type,
+            perturbed=True,
         )
         if self.chaos_detection and self.Nmaps > 0:
             hM, hN, hMp, hNp = _mpi_checked(
@@ -3225,17 +3494,19 @@ class PassingPerturbedPoincare:
                 need_I=(hN != 0),
                 label="GPU perturbed Poincare WBA radial setup",
             )
-        s_all_arr = np.asarray(self.s_init, dtype=np.float64)
-        theta_all, zeta_all = chi_eta_to_theta_zeta(
-            np.asarray(self.chis_init, dtype=np.float64),
-            np.zeros(Ntrj, dtype=np.float64),
-            self.helicity_M,
-            self.helicity_N,
-            self.helicity_Mp,
-            self.helicity_Np,
-        )
-
         def _phase_plane():
+            # Pack the phase-plane reference and the Cartesian scratch arrays
+            # inside the wrapped callback so a rank-local failure cannot strand
+            # peers in the later launch collective.
+            s_all_arr = np.asarray(self.s_init, dtype=np.float64)
+            theta_all, zeta_all = chi_eta_to_theta_zeta(
+                np.asarray(self.chis_init, dtype=np.float64),
+                np.zeros(Ntrj, dtype=np.float64),
+                self.helicity_M,
+                self.helicity_N,
+                self.helicity_Mp,
+                self.helicity_Np,
+            )
             if self.helicity_M != 0:
                 ref = float(zeta_all[0]) if Ntrj > 0 else 0.0
                 if Ntrj > 0 and not np.all(zeta_all == ref):
@@ -3243,7 +3514,13 @@ class PassingPerturbedPoincare:
                         "GPU perturbed Poincare tracing needs every "
                         "particle to start on the exact same zeta phase plane."
                     )
-                return [ref * self.nprime], [float(self.nprime)], [0.0]
+                return (
+                    [ref * self.nprime],
+                    [float(self.nprime)],
+                    [0.0],
+                    theta_all,
+                    zeta_all,
+                )
             if Ntrj > 0:
                 s_pos = np.maximum(s_all_arr, 0.0)
                 theta_kernel = np.arctan2(
@@ -3257,22 +3534,30 @@ class PassingPerturbedPoincare:
                     )
             else:
                 ref_kernel = 0.0
-            return [ref_kernel * self.nprime], [0.0], [float(self.nprime)]
+            return (
+                [ref_kernel * self.nprime],
+                [0.0],
+                [float(self.nprime)],
+                theta_all,
+                zeta_all,
+            )
 
-        phases, n_zetas, m_thetas = _mpi_checked(
+        phases, n_zetas, m_thetas, theta_all, zeta_all = _mpi_checked(
             self.comm, _phase_plane, label="GPU perturbed Poincare phase plane"
         )
-        omegas = [float(self.omega)]
-        first, last = parallel_loop_bounds(self.comm, Ntrj)
-        n_local = last - first
-        s_local = np.asarray(self.s_init[first:last], dtype=np.float64)
-        chi_local = np.asarray(self.chis_init[first:last], dtype=np.float64)
-        vp_local = np.asarray(self.vpars_init[first:last], dtype=np.float64)
-        theta0 = np.asarray(theta_all[first:last], dtype=np.float64)
-        zeta0 = np.asarray(zeta_all[first:last], dtype=np.float64)
-        stz_inits = np.column_stack((s_local, theta0, zeta0))
 
         def _run_launch():
+            # Pack the local shard inside the wrapped callback so a rank-local
+            # failure is reported before any peer enters a GPU launch.
+            omegas = [float(self.omega)]
+            first, last = parallel_loop_bounds(self.comm, Ntrj)
+            n_local = last - first
+            s_local = np.asarray(self.s_init[first:last], dtype=np.float64)
+            chi_local = np.asarray(self.chis_init[first:last], dtype=np.float64)
+            vp_local = np.asarray(self.vpars_init[first:last], dtype=np.float64)
+            theta0 = np.asarray(theta_all[first:last], dtype=np.float64)
+            zeta0 = np.asarray(zeta_all[first:last], dtype=np.float64)
+            stz_inits = np.column_stack((s_local, theta0, zeta0))
             if self.Nmaps > 0 and n_local > 0:
                 if self.chaos_detection:
                     wba = backend.trace_wba_boozer_perturbed_gpu(
@@ -3307,7 +3592,16 @@ class PassingPerturbedPoincare:
                         vpars_stop=True,
                         vram_budget_bytes=self.solver_options.get("vram_budget_bytes"),
                     )
-                    return wba[1], wba[2], wba
+                    return (
+                        n_local,
+                        s_local,
+                        chi_local,
+                        vp_local,
+                        theta0,
+                        wba[1],
+                        wba[2],
+                        wba,
+                    )
                 _, h, c = backend.trace_poincare_boozer_perturbed_gpu(
                     cfield,
                     stz_inits,
@@ -3331,10 +3625,37 @@ class PassingPerturbedPoincare:
                     backgrounds=self.backgrounds,
                     rng_seed=int(self.rng_seed) + first,
                 )
-                return h, c, None
-            return None, None, None
+                return (
+                    n_local,
+                    s_local,
+                    chi_local,
+                    vp_local,
+                    theta0,
+                    h,
+                    c,
+                    None,
+                )
+            return (
+                n_local,
+                s_local,
+                chi_local,
+                vp_local,
+                theta0,
+                None,
+                None,
+                None,
+            )
 
-        hits, counts, wba = _mpi_checked(
+        (
+            n_local,
+            s_local,
+            chi_local,
+            vp_local,
+            theta0,
+            hits,
+            counts,
+            wba,
+        ) = _mpi_checked(
             self.comm, _run_launch, label="GPU perturbed Poincare launch"
         )
 
@@ -3359,7 +3680,12 @@ class PassingPerturbedPoincare:
                 if hits is not None:
                     theta_shift = _gpu_theta_shift(s0, theta0[i])
                     prev_t = 0.0
-                    for row in hits[i, : int(counts[i])]:
+                    particle_rows = (
+                        hits[i]
+                        if counts is None
+                        else hits[i, : int(counts[i])]
+                    )
+                    for row in particle_rows:
                         if row[1] != 0.0:
                             break
                         if float(row[0] - prev_t) > self.tmax:

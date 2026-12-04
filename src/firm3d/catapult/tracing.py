@@ -1,6 +1,7 @@
 __all__ = [
     "trace_particles_boozer_gpu",
     "trace_particles_boozer_perturbed_gpu",
+    "trace_particles_boozer_symplectic_gpu",
     "trace_particles_boozer_perturbed_with_collisions_gpu",
     "trace_particles_boozer_with_collisions_gpu",
     "trace_particles_cartesian_gpu",
@@ -14,6 +15,7 @@ __all__ = [
 ]
 
 from numbers import Real
+from warnings import warn
 
 import numpy as np
 
@@ -527,21 +529,29 @@ def _cpu_format(inits, parallel_speeds, bodies, tmax, *, boozer=False):
     return res_tys, res_hits
 
 
-def _validate_mus_array(mus, nparticles, dtype, *, required):
+def _validate_mus_array(mus, nparticles, dtype, *, required, allow_negative=False):
     """Validate optional/required per-particle mu/mass array."""
     if mus is None:
         if required:
             raise ValueError("mus must be provided for perturbed GPU tracing")
         return None
-    mu_arr = np.ascontiguousarray(mus, dtype=dtype)
+    raw = np.asarray(mus)
+    if raw.dtype == np.bool_:
+        raise ValueError("mus must contain numeric values, not bool")
+    mu_arr = np.ascontiguousarray(raw, dtype=dtype)
     if mu_arr.shape != (nparticles,):
         raise ValueError(
             f"mus must have shape ({nparticles},), got {mu_arr.shape}"
         )
     if nparticles > 0 and (
-        not np.all(np.isfinite(mu_arr)) or np.any(mu_arr < 0.0)
+        not np.all(np.isfinite(mu_arr))
+        or (not allow_negative and np.any(mu_arr < 0.0))
     ):
-        raise ValueError("mus must contain finite non-negative values")
+        raise ValueError(
+            "mus must contain finite values"
+            if allow_negative
+            else "mus must contain finite non-negative values"
+        )
     return mu_arr
 
 
@@ -1188,6 +1198,520 @@ def _resolve_wba_vram_budget(vram_budget_bytes):
         except RuntimeError:
             pass
     return _DEFAULT_WBA_FALLBACK_BUDGET
+
+
+def _sympl_bool(name, value):
+    """Require a real Python bool (not ``np.bool_`` or a truthy object)."""
+    if type(value) is not bool:
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+    return value
+
+
+def _sympl_integer(name, value):
+    """Require an exact integer count, rejecting bools and float-like objects."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, np.integer)
+    ):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    return int(value)
+
+
+def _sympl_float(
+    name, value, *, positive=False, nonnegative=False, nonzero=False
+):
+    """Require a finite real scalar matching C++ ``strict_bool_reject_double``."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(f"{name} must be a finite real scalar, got {value!r}")
+    try:
+        value = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be representable in float64") from exc
+    if not np.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if positive and value <= 0.0:
+        raise ValueError(f"{name} must be finite and positive, got {value!r}")
+    if nonnegative and value < 0.0:
+        raise ValueError(f"{name} must be finite and non-negative, got {value!r}")
+    if nonzero and value == 0.0:
+        raise ValueError(f"{name} must be finite and non-zero, got {value!r}")
+    return value
+
+
+def _sympl_tmax_array(tmax, nparticles):
+    """Validate scalar or 1D non-negative ``tmax`` before float64 coercion."""
+    if isinstance(tmax, (bool, np.bool_)):
+        raise ValueError(f"tmax must be a finite real scalar, got {tmax!r}")
+    if isinstance(tmax, (int, float, np.integer, np.floating)):
+        tmax_scalar = _sympl_float("tmax", tmax, nonnegative=True)
+        return np.full(nparticles, tmax_scalar, dtype=np.float64)
+    if isinstance(tmax, np.ndarray):
+        if tmax.ndim != 1:
+            raise ValueError(
+                f"tmax must be a scalar or 1D array of shape ({nparticles},), "
+                f"got {tmax.shape}"
+            )
+        if (
+            tmax.dtype == np.bool_
+            or not np.issubdtype(tmax.dtype, np.number)
+            or np.issubdtype(tmax.dtype, np.complexfloating)
+        ):
+            raise ValueError(
+                f"tmax must contain real numeric values, got dtype {tmax.dtype}"
+            )
+        if tmax.shape != (nparticles,):
+            raise ValueError(
+                f"tmax must be a scalar or have shape ({nparticles},), "
+                f"got {tmax.shape}"
+            )
+        tmax_arr = np.ascontiguousarray(tmax, dtype=np.float64)
+        if nparticles > 0 and (
+            not np.all(np.isfinite(tmax_arr)) or np.any(tmax_arr < 0.0)
+        ):
+            raise ValueError("tmax must contain finite non-negative values")
+        return tmax_arr
+    if isinstance(tmax, (list, tuple)):
+        if len(tmax) != nparticles:
+            raise ValueError(
+                f"tmax must be a scalar or have shape ({nparticles},), "
+                f"got ({len(tmax)},)"
+            )
+        return np.ascontiguousarray(
+            [_sympl_float("tmax entries", v, nonnegative=True) for v in tmax],
+            dtype=np.float64,
+        )
+    raise ValueError(f"tmax must be a finite real scalar or 1D array, got {tmax!r}")
+
+
+def _sympl_crossing_values(name, values):
+    """Validate one crossing-coordinate vector before any CUDA call."""
+    if values is None:
+        return []
+    try:
+        values = list(values)
+    except TypeError as exc:
+        raise ValueError(f"{name} must be a sequence of finite numbers") from exc
+    return [_sympl_float(f"{name} entries", value) for value in values]
+
+
+def trace_particles_boozer_symplectic_gpu(
+    field,
+    stz_inits,
+    parallel_speeds,
+    tmax=1e-4,
+    mass=ALPHA_PARTICLE_MASS,
+    charge=ALPHA_PARTICLE_CHARGE,
+    Ekin=FUSION_ALPHA_PARTICLE_ENERGY,
+    dt=1e-7,
+    roottol=1e-15,
+    dt_save=1e-6,
+    forget_exact_path=True,
+    predictor_step=True,
+    mus=None,
+    phases=(),
+    n_zetas=(),
+    m_thetas=(),
+    omegas=(),
+    vpars=(),
+    max_hits=0,
+    s_min=0.0,
+    s_max=1.0,
+    phases_stop=False,
+    vpars_stop=False,
+    vram_budget_bytes=None,
+    return_status=False,
+    stop_on_max_hits=True,
+):
+    r"""
+    Trace particles with the FP64 GPU symplectic solver in Boozer coordinates.
+
+    This is the GPU counterpart of :func:`trace_particles_boozer` with
+    ``ODE_solver="symplectic"``. The kernel integrates canonical
+    ``(s, theta, zeta, p_zeta)`` directly with implicit symplectic Euler and
+    returns ``(t, s, theta, zeta, v_par)`` rows matching the CPU layout.
+
+    Notes:
+        Dense trajectories and crossing times use exact ``C^1`` cubic Hermite
+        interpolation on each symplectic step ``[tau_n, tau_{n+1}]``. This
+        intentionally differs from the pre-existing CPU ``sympl_dense_vector``
+        implementation in ``symplectic.cpp``, which associates the completed
+        step state with the start of the interval and extrapolates an
+        approximate endpoint. On tabulated equilibria, ``psip(s)`` and
+        ``iota(s)`` (as well as ``|B|`` and its derivatives) come from separate
+        cubic splines matching CPU ``SymplField``, introducing an ``O(h^3)``
+        discrete spline-consistency floor that vanishes as the table is refined.
+
+    Args:
+        field: A :class:`~firm3d.catapult.field.CatapultBoozerField` in double
+            precision. Perturbed and Cartesian fields are refused.
+        stz_inits: ``(nparticles, 3)`` initial ``(s, theta, zeta)``.
+        parallel_speeds: ``(nparticles,)`` initial parallel velocities.
+        tmax: Scalar or per-particle ``(nparticles,)`` maximum time.
+        mass, charge, Ekin: Particle parameters, with ``Ekin`` setting the
+            speed scale shared by the batch.
+        dt: Symplectic step size in seconds.
+        roottol: Newton residual tolerance for the implicit step.
+        dt_save: Dense-output interval when ``forget_exact_path`` is False.
+        forget_exact_path: If True, return only the initial and final states.
+        predictor_step: Use the previous derivative as the next step guess.
+        mus: Optional per-particle ``mu/mass = vperp^2 / (2 |B|)``. Finite
+            values below zero are the sentinel that asks the kernel to derive
+            ``mu`` from ``Ekin`` and the parallel speed.
+        phases, n_zetas, m_thetas, omegas, vpars: Optional crossing planes.
+        max_hits: Maximum phase/parallel-velocity crossings per particle.
+        s_min, s_max: Radial stopping bounds.
+        phases_stop, vpars_stop: Stop on a phase or parallel-speed crossing.
+        vram_budget_bytes: Approximate trajectory-buffer budget per launch.
+            Particles are batched to stay below it; CUDA out-of-memory errors
+            halve the batch. Dense trajectories whose sample buffer overflows
+            are retried with four times the samples.
+        return_status: Also return the kernel's per-particle ``stop_status``
+            (``0`` reached ``tmax``, ``-1`` hit ``s_max``, ``-2`` hit
+            ``s_min``, ``1`` stopped on a crossing, ``-3`` Newton/state/index
+            failure).
+        stop_on_max_hits: If True, stop integrating a particle once it records
+            ``max_hits`` crossings (matching Poincaré return maps). If False,
+            overflowing particles retry with a 4x larger hit buffer up to
+            ``INT32_MAX`` so non-stopping crossing logs are never truncated.
+
+    Returns:
+        ``(res_tys, res_hits)`` when ``return_status`` is False, matching
+        :func:`trace_particles_boozer` with symplectic stepping. With
+        ``forget_exact_path=True`` every ``res_tys[i]`` has shape ``(2, 5)``.
+        With ``forget_exact_path=False`` it holds the dense trajectory through
+        ``traj_counts[i]``. Each ``res_hits[i]`` has shape
+        ``(hit_counts[i], 6)`` with rows ``[t, index, s, theta, zeta, vpar]``,
+        where the kernel reports ``-1`` for the ``s_max`` wall and ``-2`` for
+        the ``s_min`` wall. If ``return_status`` is True, the third item is the
+        ``(nparticles,)`` int32 status array.
+
+    Raises:
+        ValueError: If the field is not in double precision, or an argument is
+            outside its valid domain, including on an empty batch.
+        TypeError: If the field is the wrong kind or a scalar has the wrong
+            type.
+        RuntimeWarning: Emitted when any particle reports ``stop_status == -3``
+            because the Newton solve failed or the state became non-finite.
+    """
+    if not isinstance(field, CatapultBoozerField):
+        raise TypeError(
+            "field must be a CatapultBoozerField, got "
+            f"{type(field).__name__}; symplectic GPU tracing does not accept "
+            "perturbed or Cartesian fields"
+        )
+    if field.dtype != np.float64:
+        raise ValueError("GPU symplectic tracing requires precision='double'.")
+    if field.vacuum and getattr(field, "field_type", "vac") != "vac":
+        raise ValueError(
+            "GPU symplectic tracing on a non-vacuum equilibrium requires a "
+            "12-column non-vacuum CatapultBoozerField (omit mode='gc_vac')."
+        )
+
+    stz = np.ascontiguousarray(stz_inits, dtype=np.float64)
+    if stz.ndim != 2 or stz.shape[1] != 3:
+        raise ValueError(
+            f"stz_inits must have shape (nparticles, 3), got {stz.shape}"
+        )
+    if stz.size > 0 and not np.all(np.isfinite(stz)):
+        raise ValueError("stz_inits contains NaN or infinite values")
+    nparticles = int(stz.shape[0])
+
+    vpar = np.ascontiguousarray(parallel_speeds, dtype=np.float64)
+    if vpar.shape != (nparticles,):
+        raise ValueError(
+            f"parallel_speeds must have shape ({nparticles},), got {vpar.shape}"
+        )
+    if vpar.size > 0 and not np.all(np.isfinite(vpar)):
+        raise ValueError("parallel_speeds contains NaN or infinite values")
+
+    mass = _sympl_float("mass", mass, positive=True)
+    Ekin = _sympl_float("Ekin", Ekin, positive=True)
+    charge = _sympl_float("charge", charge, nonzero=True)
+    dt = _sympl_float("dt", dt, positive=True)
+    roottol = _sympl_float("roottol", roottol, positive=True)
+    dt_save = _sympl_float("dt_save", dt_save, positive=True)
+    predictor_step = _sympl_bool("predictor_step", predictor_step)
+    forget_exact_path = _sympl_bool("forget_exact_path", forget_exact_path)
+    phases_stop = _sympl_bool("phases_stop", phases_stop)
+    vpars_stop = _sympl_bool("vpars_stop", vpars_stop)
+    return_status = _sympl_bool("return_status", return_status)
+    stop_on_max_hits = _sympl_bool("stop_on_max_hits", stop_on_max_hits)
+    max_hits = _sympl_integer("max_hits", max_hits)
+    max_hits_cap = _INT32_MAX
+    if not 0 <= max_hits <= max_hits_cap:
+        raise ValueError(
+            f"max_hits must be in [0, {max_hits_cap}], got {max_hits}"
+        )
+    s_min = _sympl_float("s_min", s_min)
+    s_max = _sympl_float("s_max", s_max)
+    if not (0.0 <= s_min < s_max <= 1.0):
+        raise ValueError(
+            f"s_min and s_max must satisfy 0 <= s_min < s_max <= 1, got "
+            f"{s_min!r} and {s_max!r}"
+        )
+
+    vtotal = float(np.sqrt(2.0 * Ekin / mass))
+    if not np.isfinite(vtotal) or vtotal <= 0.0:
+        raise ValueError("Ekin and mass must give a finite positive vtotal")
+    _validate_parallel_speeds(vpar, vtotal)
+
+    tmax_arr = _sympl_tmax_array(tmax, nparticles)
+
+    validated_mus = _validate_mus_array(
+        mus, nparticles, np.float64, required=False, allow_negative=True
+    )
+    mu_in = (
+        np.full(nparticles, -1.0, dtype=np.float64)
+        if validated_mus is None
+        else validated_mus
+    )
+
+    phases = _sympl_crossing_values("phases", phases)
+    n_zetas = _sympl_crossing_values("n_zetas", n_zetas)
+    m_thetas = _sympl_crossing_values("m_thetas", m_thetas)
+    omegas = _sympl_crossing_values("omegas", omegas)
+    vpars = _sympl_crossing_values("vpars", vpars)
+    if not (
+        len(phases) == len(n_zetas) == len(m_thetas) == len(omegas)
+    ):
+        raise ValueError(
+            "phases, n_zetas, m_thetas and omegas must have matching lengths"
+        )
+    if len(phases) + len(vpars) > _INT32_MAX:
+        raise ValueError("too many phase or vpar planes")
+    if vpars_stop and not vpars:
+        raise ValueError("No vpars provided for the vpar stopping criterion")
+
+    psi0 = _sympl_float("psi0", field.psi0, nonzero=True)
+    flux_charge = psi0 * charge
+    if flux_charge == 0.0 or not np.isfinite(1.0 / flux_charge):
+        raise ValueError(
+            "psi0 and charge must be non-zero with a finite reciprocal product"
+        )
+
+    raw_srange = np.asarray(field.srange, dtype=np.float64)
+    if raw_srange.shape != (3,):
+        raise ValueError(
+            f"field.srange must have shape (3,), got {raw_srange.shape}"
+        )
+    if not np.all(np.isfinite(raw_srange)):
+        raise ValueError("field.srange must contain finite values")
+    if not raw_srange[1] > raw_srange[0]:
+        raise ValueError("field.srange must end after it starts")
+    npoints = float(raw_srange[2])
+    if (
+        not (npoints >= 4.0)
+        or np.floor(npoints) != npoints
+        or npoints > 1e9
+        or (int(npoints) - 1) % 3 != 0
+    ):
+        raise ValueError(
+            "field.srange must hold 3*n + 1 points with n >= 1, "
+            f"got {npoints!r}"
+        )
+    n_x1 = (int(npoints) - 1) // 3
+
+    psip_cells = np.ascontiguousarray(field.psip_cells(), dtype=np.float64)
+    if psip_cells.ndim != 2 or psip_cells.shape != (n_x1, 4):
+        raise ValueError(
+            f"field.psip_cells() must have shape ({n_x1}, 4), got "
+            f"{psip_cells.shape}"
+        )
+    if not np.all(np.isfinite(psip_cells)):
+        raise ValueError("field.psip_cells() contains NaN or infinite values")
+
+    if nparticles == 0:
+        if vram_budget_bytes is not None:
+            _resolve_wba_vram_budget(vram_budget_bytes)
+        if return_status:
+            return [], [], np.empty(0, dtype=np.int32)
+        return [], []
+
+    if forget_exact_path:
+        initial_save_pts = 0
+        full_save_pts = 0
+        raw_exact = 0
+    else:
+        max_t = float(np.max(tmax_arr))
+        raw_exact = int(np.ceil(max_t / dt_save)) + 2
+        max_save_pts_cap = _INT32_MAX // 5
+        initial_save_pts = min(max(1, raw_exact), 65536, max_save_pts_cap)
+        full_save_pts = max_save_pts_cap
+
+    budget = _resolve_wba_vram_budget(vram_budget_bytes)
+    per_particle_fixed = 5 * 8 + 5 * 4 + 64
+    full_hits_cap = max_hits_cap
+
+    def _trace(indices, save_pts, hit_cap):
+        indices = np.asarray(indices, dtype=np.int64)
+        count = int(indices.size)
+        stz_batch = np.ascontiguousarray(stz[indices], dtype=np.float64)
+        vpar_batch = np.ascontiguousarray(vpar[indices], dtype=np.float64)
+        tmax_batch = np.ascontiguousarray(tmax_arr[indices], dtype=np.float64)
+        mu_batch = np.ascontiguousarray(mu_in[indices], dtype=np.float64)
+        trace = firm3dpp.boozer_sympl_gpu_tracing_with_table
+        mark_cuda_initialized()
+        with field.device_table() as table:
+            out = trace(
+                table,
+                field.srange,
+                field.trange,
+                field.zrange,
+                psip_cells,
+                stz_batch,
+                mass,
+                charge,
+                vtotal,
+                vpar_batch,
+                tmax_batch,
+                dt,
+                roottol,
+                dt_save,
+                mu_batch,
+                psi0,
+                count,
+                phases,
+                n_zetas,
+                m_thetas,
+                omegas,
+                vpars,
+                int(hit_cap),
+                s_min,
+                s_max,
+                phases_stop,
+                vpars_stop,
+                bool(field.vacuum),
+                forget_exact_path,
+                predictor_step,
+                int(save_pts),
+                stop_on_max_hits,
+            )
+        return (
+            np.asarray(out[0], dtype=np.float64),
+            np.asarray(out[1], dtype=np.float64),
+            np.asarray(out[2], dtype=np.int32),
+            np.asarray(out[3], dtype=np.float64),
+            np.asarray(out[4], dtype=np.int32),
+            np.asarray(out[5], dtype=np.int32),
+            np.asarray(out[6], dtype=np.int32),
+            np.asarray(out[7], dtype=np.int32),
+        )
+
+    completed = [None] * nparticles
+    remaining = np.arange(nparticles, dtype=np.int64)
+    current_save_pts = initial_save_pts
+    current_hit_cap = max_hits
+    while remaining.size > 0:
+        bytes_per_particle = max(
+            current_save_pts * 5 * 8
+            + current_hit_cap * 6 * 8
+            + per_particle_fixed,
+            1,
+        )
+        batch_size = max(1, budget // bytes_per_particle)
+        retry = []
+        need_more_saves = False
+        need_more_hits = False
+        start = 0
+        while start < remaining.size:
+            chunk = remaining[start : start + batch_size]
+            try:
+                out = _trace(chunk, current_save_pts, current_hit_cap)
+            except RuntimeError as exc:
+                if chunk.size > 1 and "out of memory" in str(exc).lower():
+                    batch_size = max(1, chunk.size // 2)
+                    continue
+                raise
+            save_ov = out[6]
+            hit_ov = out[7]
+            for local, index in enumerate(chunk):
+                index = int(index)
+                ov_save = (not forget_exact_path) and (int(save_ov[local]) != 0)
+                ov_hit = (not stop_on_max_hits) and (int(hit_ov[local]) != 0)
+                if ov_save or ov_hit:
+                    if ov_save and current_save_pts >= full_save_pts:
+                        raise ValueError(
+                            "symplectic trajectory sample count overflowed "
+                            f"the 32-bit max_save_pts limit "
+                            f"({_INT32_MAX // 5}) after {raw_exact} nominal "
+                            "samples; increase dt_save or reduce tmax"
+                        )
+                    if ov_hit and current_hit_cap >= full_hits_cap:
+                        raise ValueError(
+                            "symplectic crossing hit count overflowed the "
+                            f"32-bit max_hits limit ({full_hits_cap}); "
+                            "reduce tmax or the number of crossing planes"
+                        )
+                    need_more_saves = need_more_saves or ov_save
+                    need_more_hits = need_more_hits or ov_hit
+                    retry.append(index)
+                else:
+                    # Copy only the live prefix per particle so finished batch
+                    # buffers are freed instead of accumulating peak host RAM.
+                    tc = int(out[2][local])
+                    hc = int(out[4][local])
+                    completed[index] = (
+                        np.array(out[0][local], dtype=np.float64, copy=True),
+                        (
+                            None
+                            if forget_exact_path
+                            else np.array(
+                                out[1][local, :tc], dtype=np.float64, copy=True
+                            )
+                        ),
+                        np.array(
+                            out[3][local, :hc], dtype=np.float64, copy=True
+                        ),
+                        int(out[5][local]),
+                    )
+            start += chunk.size
+        if not retry:
+            break
+        if need_more_saves:
+            current_save_pts = min(
+                full_save_pts,
+                max(current_save_pts * 4, current_save_pts + 1),
+            )
+        if need_more_hits:
+            current_hit_cap = min(
+                full_hits_cap,
+                max(current_hit_cap * 4, current_hit_cap + 1, 64),
+            )
+        remaining = np.asarray(retry, dtype=np.int64)
+
+    stop_status = np.asarray(
+        [entry[3] for entry in completed], dtype=np.int32
+    )
+
+    if np.any(stop_status == -3):
+        warn(
+            "GPU symplectic tracing stopped "
+            f"{int(np.count_nonzero(stop_status == -3))} particle(s) because "
+            "the Newton solver did not converge or the state became "
+            "non-finite (stop_status == -3).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+    res_tys = []
+    res_hits = []
+    for i in range(nparticles):
+        ep, tr, ht, _ = completed[i]
+        res_hits.append(ht)
+        if forget_exact_path:
+            vpar0 = float(np.clip(vpar[i], -vtotal, vtotal))
+            first = np.array(
+                [[0.0, stz[i, 0], stz[i, 1], stz[i, 2], vpar0]],
+                dtype=np.float64,
+            )
+            res_tys.append(np.vstack((first, ep)))
+        else:
+            res_tys.append(tr)
+
+    if return_status:
+        return res_tys, res_hits, stop_status
+    return res_tys, res_hits
 
 
 def _wba_raw_exact_max_samples(tmax_arr, dt_save):

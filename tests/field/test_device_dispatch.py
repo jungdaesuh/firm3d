@@ -127,7 +127,7 @@ class TestDispatchWithoutCuda(DispatchTestCase):
             {"phases": np.array([0.0])}, {"vpars": [0.0]}, {"axis": 1},
             {"stopping_criteria": [tracing.MaxToroidalFluxStoppingCriterion(0.5)]},
             {"stopping_criteria": [tracing.IterationStoppingCriterion(10)]},
-            {"DP_hmin": 1e-10}, {"ODE_solver": "symplectic"},
+            {"DP_hmin": 1e-10},
             {"abstol": 1e-8, "reltol": 1e-9},
         ]  # fmt: skip
         cases = [(r, k, NotImplementedError) for r in RUNNERS[:2] for k in events]
@@ -135,6 +135,15 @@ class TestDispatchWithoutCuda(DispatchTestCase):
             (run_boozer, {"mode": "full"}, ValueError),
             (run_boozer, {"dt": 1e-9}, NotImplementedError),
             (run_boozer, wide, NotImplementedError),
+            (
+                run_boozer,
+                {
+                    "ODE_solver": "symplectic",
+                    "stopping_criteria": [tracing.IterationStoppingCriterion(10)],
+                },
+                NotImplementedError,
+            ),
+            (run_perturbed, {"ODE_solver": "symplectic"}, NotImplementedError),
             (run_perturbed, {"mode": "full"}, ValueError),
             (run_perturbed, {"forget_exact_path": False}, NotImplementedError),
             (run_perturbed, {"dt_max": 1e-8}, NotImplementedError),
