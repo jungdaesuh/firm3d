@@ -1,10 +1,17 @@
+import math
 from warnings import warn
 
 import numpy as np
 
+try:
+    from mpi4py import MPI
+except ImportError:  # pragma: no cover - optional dependency
+    MPI = None
+
 import firm3dpp as sopp
 
 from .._core.device import (
+    device_config,
     get_catapult_boozer_field,
     get_catapult_perturbed_field,
     get_gpu_backend,
@@ -13,7 +20,11 @@ from .._core.device import (
 )
 from .._core.types import RealArray
 from .._core.util import parallel_loop_bounds
-from ..field.boozermagneticfield import BoozerMagneticField, ShearAlfvenWave
+from ..field.boozermagneticfield import (
+    BoozerMagneticField,
+    InterpolatedBoozerField,
+    ShearAlfvenWave,
+)
 from ..field.tracing_helpers import _validate_parallel_speeds
 from ..util.constants import (
     ALPHA_PARTICLE_CHARGE,
@@ -59,8 +70,8 @@ def _validate_gpu_stopping_criteria(stopping_criteria):
         return
     if len(stopping_criteria) == 1:
         criterion = stopping_criteria[0]
-        if isinstance(criterion, MaxToroidalFluxStoppingCriterion) and np.isclose(
-            criterion.max_s, 1.0, rtol=0.0, atol=1e-12
+        if isinstance(criterion, sopp.MaxToroidalFluxStoppingCriterion) and np.isclose(
+            criterion.get_max_s(), 1.0, rtol=0.0, atol=1e-12
         ):
             return
     raise NotImplementedError(_GPU_BOUNDARY_STOPPING_MESSAGE)
@@ -220,8 +231,8 @@ def _mpi_checked(comm, fn, *, label, check_equal=None):
             vals = {v for _, v in statuses}
             if len(vals) > 1:
                 raise ValueError(
-                    f"{label} received mismatched particle counts across MPI "
-                    f"ranks: {sorted(vals)}"
+                    f"{label} received mismatched parameters across MPI "
+                    f"ranks: {sorted(vals, key=repr)}"
                 )
         return result
     if failure_exc is not None:
@@ -229,14 +240,16 @@ def _mpi_checked(comm, fn, *, label, check_equal=None):
     return result
 
 
-def _run_active_gpu_slice(tmax_slice, launch_active, make_zero_row):
+def _run_active_gpu_slice(
+    tmax_slice, launch_active, make_zero_row, *, empty_hit_shape=(0,)
+):
     """Run ``launch_active(mask)`` only on ``tmax > 0`` particles."""
     active = tmax_slice > 0.0
     if np.all(active):
         return launch_active(active)
     m = len(tmax_slice)
     tys = [None] * m
-    hits = [np.asarray([]) for _ in range(m)]
+    hits = [np.empty(empty_hit_shape, dtype=np.float64) for _ in range(m)]
     if np.any(active):
         act_tys, act_hits = launch_active(active)
         for idx, ty, hit in zip(np.flatnonzero(active), act_tys, act_hits):
@@ -273,6 +286,664 @@ def _mpi_gpu_dispatch(comm, nparticles, launch_slice, *, label):
         res_tys = [i for o in comm.allgather(local_tys) for i in o]
         res_hits = [i for o in comm.allgather(local_hits) for i in o]
         return res_tys, res_hits
+    if failure_exc is not None:
+        raise failure_exc
+    return local_tys, local_hits
+
+
+_INT32_MAX = 2**31 - 1
+
+
+def _symplectic_finite_float(
+    name, value, *, positive=False, nonnegative=False, nonzero=False
+):
+    """Validate a finite real scalar, raising TypeError on wrong scalar types."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise TypeError(
+            f"{name} must be a real numeric scalar, got {type(value).__name__}"
+        )
+    try:
+        value = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be representable in float64") from exc
+    if not np.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if positive and value <= 0.0:
+        raise ValueError(f"{name} must be finite and positive, got {value!r}")
+    if nonnegative and value < 0.0:
+        raise ValueError(f"{name} must be finite and non-negative, got {value!r}")
+    if nonzero and value == 0.0:
+        raise ValueError(f"{name} must be finite and non-zero, got {value!r}")
+    return value
+
+
+def _symplectic_bool(name, value):
+    """Require a real Python bool (matching direct API and native bindings)."""
+    if type(value) is not bool:
+        raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
+    return value
+
+
+def _validate_symplectic_tmax(tmax, nparticles):
+    """Validate scalar or 1D non-negative ``tmax`` before float64 coercion."""
+    if isinstance(tmax, (bool, np.bool_)):
+        raise TypeError(
+            f"tmax must be a real numeric scalar, got {type(tmax).__name__}"
+        )
+    if isinstance(tmax, (int, float, np.integer, np.floating)):
+        val = _symplectic_finite_float("tmax", tmax, nonnegative=True)
+        return np.full(nparticles, val, dtype=np.float64)
+    if isinstance(tmax, np.ndarray):
+        if tmax.ndim != 1:
+            raise ValueError(
+                f"tmax must be a scalar or 1D array of shape ({nparticles},), "
+                f"got {tmax.shape}"
+            )
+        if (
+            tmax.dtype == np.bool_
+            or not np.issubdtype(tmax.dtype, np.number)
+            or np.issubdtype(tmax.dtype, np.complexfloating)
+        ):
+            raise ValueError(
+                f"tmax must contain real numeric values, got dtype {tmax.dtype}"
+            )
+        if tmax.shape != (nparticles,):
+            raise ValueError(
+                f"tmax must be a scalar or have shape ({nparticles},), "
+                f"got {tmax.shape}"
+            )
+        arr = np.ascontiguousarray(tmax, dtype=np.float64)
+        if nparticles > 0 and (
+            not np.all(np.isfinite(arr)) or np.any(arr < 0.0)
+        ):
+            raise ValueError("tmax must contain finite non-negative values.")
+        return arr
+    if isinstance(tmax, (list, tuple)):
+        if len(tmax) != nparticles:
+            raise ValueError(
+                f"tmax must be a scalar or have shape ({nparticles},), "
+                f"got ({len(tmax)},)"
+            )
+        return np.ascontiguousarray(
+            [
+                _symplectic_finite_float("tmax entries", v, nonnegative=True)
+                for v in tmax
+            ],
+            dtype=np.float64,
+        )
+    raise TypeError(
+        f"tmax must be a real numeric scalar or 1D array, got {type(tmax).__name__}"
+    )
+
+
+def _validate_symplectic_ekin(Ekin, nparticles):
+    """Validate scalar or uniform 1D kinetic energy before float64 coercion."""
+    if isinstance(Ekin, (bool, np.bool_)):
+        raise TypeError(
+            f"Ekin must be a real numeric scalar, got {type(Ekin).__name__}"
+        )
+    if isinstance(Ekin, (int, float, np.integer, np.floating)):
+        return _symplectic_finite_float("Ekin", Ekin, positive=True)
+    if isinstance(Ekin, np.ndarray):
+        if Ekin.ndim != 1:
+            raise ValueError(
+                f"Ekin must be a scalar or 1D array of shape ({nparticles},), "
+                f"got {Ekin.shape}"
+            )
+        if (
+            Ekin.dtype == np.bool_
+            or not np.issubdtype(Ekin.dtype, np.number)
+            or np.issubdtype(Ekin.dtype, np.complexfloating)
+        ):
+            raise ValueError(
+                f"Ekin must contain real numeric values, got dtype {Ekin.dtype}"
+            )
+        return _validate_gpu_scalar_ekin(Ekin, nparticles)
+    if isinstance(Ekin, (list, tuple)):
+        vals = [
+            _symplectic_finite_float("Ekin entries", v, positive=True)
+            for v in Ekin
+        ]
+        return _validate_gpu_scalar_ekin(
+            np.asarray(vals, dtype=np.float64), nparticles
+        )
+    raise TypeError(
+        f"Ekin must be a real numeric scalar or 1D array, got {type(Ekin).__name__}"
+    )
+
+
+def _parse_symplectic_stopping_criteria(stopping_criteria):
+    """Return ``(s_min, s_max, min_index, max_index, bounds)`` for symplectic GPU."""
+    if stopping_criteria is None:
+        return 0.0, 1.0, None, None, ()
+    if not isinstance(stopping_criteria, (list, tuple)):
+        raise NotImplementedError(
+            "GPU symplectic tracing only supports MinToroidalFluxStoppingCriterion "
+            "and MaxToroidalFluxStoppingCriterion."
+        )
+    min_value = None
+    max_value = None
+    min_index = None
+    max_index = None
+    bounds = []
+    for index, criterion in enumerate(stopping_criteria):
+        if isinstance(criterion, sopp.MinToroidalFluxStoppingCriterion):
+            val = _symplectic_finite_float(
+                "MinToroidalFluxStoppingCriterion value",
+                criterion.get_min_s(),
+            )
+            if not 0.0 <= val <= 1.0:
+                raise ValueError(
+                    "MinToroidalFluxStoppingCriterion requires s_min in [0, 1], "
+                    f"got {val!r}"
+                )
+            bounds.append((index, "min", val))
+            if min_value is None or val > min_value:
+                min_value = val
+                min_index = index
+        elif isinstance(criterion, sopp.MaxToroidalFluxStoppingCriterion):
+            val = _symplectic_finite_float(
+                "MaxToroidalFluxStoppingCriterion value",
+                criterion.get_max_s(),
+            )
+            if not 0.0 <= val <= 1.0:
+                raise ValueError(
+                    "MaxToroidalFluxStoppingCriterion requires s_max in [0, 1], "
+                    f"got {val!r}"
+                )
+            bounds.append((index, "max", val))
+            if max_value is None or val < max_value:
+                max_value = val
+                max_index = index
+        else:
+            raise NotImplementedError(
+                "GPU symplectic tracing only supports "
+                "MinToroidalFluxStoppingCriterion and "
+                "MaxToroidalFluxStoppingCriterion, got "
+                f"{type(criterion).__name__}."
+            )
+    s_min = 0.0 if min_value is None else min_value
+    s_max = 1.0 if max_value is None else max_value
+    if not s_min < s_max:
+        raise ValueError(
+            f"symplectic stopping bounds require s_min < s_max, got "
+            f"{s_min!r} and {s_max!r}"
+        )
+    return s_min, s_max, min_index, max_index, tuple(bounds)
+
+
+def _validate_symplectic_events(
+    phases, n_zetas, m_thetas, omegas, vpars, phases_stop, vpars_stop
+):
+    """Validate crossing planes and stopping flags identically across APIs."""
+    def _values(name, values):
+        if values is None:
+            return []
+        try:
+            values = list(values)
+        except TypeError as exc:
+            raise ValueError(
+                f"{name} must be a sequence of finite numbers"
+            ) from exc
+        return [_symplectic_finite_float(f"{name} entries", value) for value in values]
+
+    phases = _values("phases", phases)
+    n_zetas = _values("n_zetas", n_zetas)
+    m_thetas = _values("m_thetas", m_thetas)
+    omegas = _values("omegas", omegas)
+    vpars = _values("vpars", vpars)
+    if not len(phases) == len(n_zetas) == len(m_thetas) == len(omegas):
+        raise ValueError(
+            "phases, n_zetas, m_thetas and omegas must have matching lengths"
+        )
+    if len(phases) + len(vpars) > _INT32_MAX:
+        raise ValueError("too many phase or vpar planes")
+    phases_stop = _symplectic_bool("phases_stop", phases_stop)
+    vpars_stop = _symplectic_bool("vpars_stop", vpars_stop)
+    if vpars_stop and not vpars:
+        raise ValueError("No vpars provided for the vpar stopping criterion")
+    return phases, n_zetas, m_thetas, omegas, vpars, phases_stop, vpars_stop
+
+
+def _remap_symplectic_hits(
+    hits,
+    min_index,
+    max_index,
+    criteria_bounds=(),
+    stop_status=None,
+    *,
+    warn_stacklevel=2,
+):
+    """Map wall hit codes onto ``stopping_criteria`` indices and warn if dropped."""
+    remapped = []
+    dropped_max = 0
+    dropped_min = 0
+    for hit in hits:
+        if hit.size == 0:
+            remapped.append(hit.reshape(0, 6))
+            continue
+        max_mask = hit[:, 1] == -1.0
+        min_mask = hit[:, 1] == -2.0
+        keep = np.ones(hit.shape[0], dtype=bool)
+        for row_idx in np.flatnonzero(max_mask):
+            if max_index is None:
+                keep[row_idx] = False
+                dropped_max += 1
+                continue
+            s_hit = float(hit[row_idx, 2])
+            matched = None
+            for crit_idx, kind, threshold in criteria_bounds:
+                if kind == "max" and s_hit >= threshold:
+                    matched = crit_idx
+                    break
+            hit[row_idx, 1] = -(
+                (max_index if matched is None else matched) + 1
+            )
+        for row_idx in np.flatnonzero(min_mask):
+            if min_index is None:
+                keep[row_idx] = False
+                dropped_min += 1
+                continue
+            s_hit = float(hit[row_idx, 2])
+            matched = None
+            for crit_idx, kind, threshold in criteria_bounds:
+                if kind == "min" and s_hit <= threshold:
+                    matched = crit_idx
+                    break
+            hit[row_idx, 1] = -(
+                (min_index if matched is None else matched) + 1
+            )
+        remapped.append(hit[keep] if not np.all(keep) else hit)
+
+    if stop_status is not None:
+        status_arr = np.asarray(stop_status, dtype=np.int32)
+        n_implicit_max = (
+            int(np.count_nonzero(status_arr == -1)) if max_index is None else 0
+        )
+        n_implicit_min = (
+            int(np.count_nonzero(status_arr == -2)) if min_index is None else 0
+        )
+    else:
+        n_implicit_max = dropped_max
+        n_implicit_min = dropped_min
+
+    if n_implicit_max or n_implicit_min:
+        parts = []
+        if n_implicit_min:
+            parts.append(f"{n_implicit_min} at s = 0.0")
+        if n_implicit_max:
+            parts.append(f"{n_implicit_max} at s = 1.0")
+        joined = " and ".join(parts)
+        warn(
+            "GPU symplectic tracing stopped "
+            f"{n_implicit_min + n_implicit_max} particle(s) at an implicit "
+            f"radial table boundary ({joined}) without a matching "
+            "MinToroidalFluxStoppingCriterion or "
+            "MaxToroidalFluxStoppingCriterion; the unmapped wall hit(s) were "
+            "omitted from res_hits. Pass explicit flux stopping criteria to "
+            "record them (CPU symplectic has no implicit radial walls).",
+            RuntimeWarning,
+            stacklevel=warn_stacklevel,
+        )
+    return remapped
+
+
+def _validate_srange(cfield, *, label="radial cells"):
+    """Validate ``cfield.srange`` and return its radial cell count ``n_x1``."""
+    raw_srange = np.asarray(cfield.srange, dtype=np.float64)
+    if raw_srange.shape != (3,):
+        raise ValueError(
+            f"{label}: srange must have shape (3,), got {raw_srange.shape}"
+        )
+    if not np.all(np.isfinite(raw_srange)):
+        raise ValueError(f"{label}: srange must contain finite values")
+    if not raw_srange[1] > raw_srange[0]:
+        raise ValueError(f"{label}: srange must end after it starts")
+    npoints = float(raw_srange[2])
+    if (
+        not (npoints >= 4.0)
+        or np.floor(npoints) != npoints
+        or npoints > 1e9
+        or (int(npoints) - 1) % 3 != 0
+    ):
+        raise ValueError(
+            f"{label}: srange must hold 3*n + 1 points with n >= 1, "
+            f"got {npoints!r}"
+        )
+    return (int(npoints) - 1) // 3
+
+
+def _validate_radial_cells(cfield, *, need_I=False, label="radial cells"):
+    """Fetch ``psip_cells``/``I_cells`` before validating against ``srange``."""
+    # Fetch every required profile before validating any of them so a rank-local
+    # validation error on psip_cells cannot strand peers inside a collective I_cells().
+    raw_psip = cfield.psip_cells()
+    raw_I = cfield.I_cells() if need_I else None
+    n_x1 = _validate_srange(cfield, label=label)
+
+    def _check(raw, name):
+        cells = np.asarray(raw, dtype=np.float64)
+        if cells.ndim != 2 or cells.shape != (n_x1, 4):
+            raise ValueError(
+                f"{label}: {name}() must have shape ({n_x1}, 4), "
+                f"got {cells.shape}"
+            )
+        if not np.all(np.isfinite(cells)):
+            raise ValueError(
+                f"{label}: {name}() contains NaN or infinite values"
+            )
+
+    _check(raw_psip, "psip_cells")
+    if need_I:
+        _check(raw_I, "I_cells")
+    return n_x1
+
+
+def _warm_symplectic_psip_cells(cfield, comm, label):
+    """Warm lazy ``psip`` radial cells collectively before sharding."""
+    local_err = None
+    local_exc = None
+    collective_schedule = ()
+    try:
+        _validate_srange(cfield, label=label)
+        if hasattr(cfield, "ns"):
+            raw_ns = cfield.ns
+            if (
+                isinstance(raw_ns, bool)
+                or not isinstance(raw_ns, (int, np.integer))
+                or int(raw_ns) < 1
+            ):
+                raise ValueError(
+                    f"cfield.ns must be a positive integer, got {raw_ns!r}"
+                )
+        source = getattr(cfield, "field", None)
+        if not hasattr(source, "psip"):
+            raise AttributeError("Equilibrium field does not expose psip()")
+        with cfield._gpu_lock:
+            psip_missing = getattr(cfield, "_psip_cells", None) is None
+        if isinstance(source, InterpolatedBoozerField):
+            needed = psip_missing
+            seen = set()
+            cur = source
+            depth = 0
+            coll_layers = []
+            while (
+                isinstance(cur, InterpolatedBoozerField)
+                and id(cur) not in seen
+                and needed
+            ):
+                seen.add(id(cur))
+                with get_gpu_backend().field_eval_lock(cur):
+                    has_comm = (
+                        bool(cur.has_mpi_comm())
+                        if hasattr(cur, "has_mpi_comm")
+                        else False
+                    )
+                    has_src = (
+                        bool(cur.has_source_field())
+                        if hasattr(cur, "has_source_field")
+                        else True
+                    )
+                    cold = needed and not bool(getattr(cur, "status_psip", True))
+                if not has_src and cold:
+                    raise RuntimeError(
+                        "Cannot compute psip radial cells on a loaded "
+                        "InterpolatedBoozerField without a source field."
+                    )
+                if has_comm and cold:
+                    coll_layers.append(depth)
+                needed = cold
+                depth += 1
+                cur = getattr(cur, "_interpolated_source", None)
+            collective_schedule = tuple(coll_layers)
+    except Exception as exc:
+        local_err = f"{type(exc).__name__}: {exc}"
+        local_exc = exc
+
+    if comm is not None:
+        statuses = comm.allgather((local_err, collective_schedule))
+        failed = [(rank, err) for rank, (err, _) in enumerate(statuses) if err]
+        if failed:
+            rank, err = failed[0]
+            raise RuntimeError(
+                f"{label} failed on {len(failed)} of {comm.size} rank(s); "
+                f"first failure on rank {rank} -- {err}"
+            )
+        if len({sched for _, sched in statuses}) > 1:
+            raise RuntimeError(
+                f"{label} detected mismatched InterpolatedBoozerField lazy-cache "
+                "states across MPI ranks; initialize the equilibrium quantities "
+                "identically on all ranks before tracing."
+            )
+    elif local_exc is not None:
+        raise local_exc
+
+    _mpi_checked(
+        comm,
+        lambda: _validate_radial_cells(cfield, label=label),
+        label=label,
+    )
+
+
+def _allgather_array_chunked(comm, arr, max_chunk_bytes=256 * 1024 * 1024):
+    """Gather numeric rows in rank order using byte-bounded flat MPI buffers."""
+
+    def _prep():
+        local = np.asarray(arr)
+        if local.ndim < 1:
+            raise ValueError("_allgather_array_chunked requires ndim >= 1")
+        local = np.ascontiguousarray(local)
+        if (
+            isinstance(max_chunk_bytes, bool)
+            or not isinstance(max_chunk_bytes, (int, np.integer))
+            or max_chunk_bytes < local.dtype.itemsize
+        ):
+            raise ValueError("max_chunk_bytes must hold at least one whole element")
+        mpi_type_name = {
+            np.dtype(np.float64): "DOUBLE",
+            np.dtype(np.float32): "FLOAT",
+            np.dtype(np.int32): "INT32_T",
+            np.dtype(np.int64): "INT64_T",
+            np.dtype(np.uint8): "UINT8_T",
+            np.dtype(np.bool_): "C_BOOL",
+        }.get(local.dtype)
+        if mpi_type_name is None:
+            raise TypeError(f"_allgather_array_chunked unsupported dtype {local.dtype}")
+        mpi_dtype = None
+        if comm is not None:
+            if MPI is None:
+                raise RuntimeError(
+                    "_allgather_array_chunked requires mpi4py with MPI"
+                )
+            mpi_dtype = getattr(MPI, mpi_type_name)
+        return (
+            local,
+            mpi_dtype,
+            local.shape[0],
+            local.shape[1:],
+            local.dtype.str,
+            int(max_chunk_bytes),
+        )
+
+    arr, mpi_dtype, local_n, trailing_shape, dtype_str, cap = _mpi_checked(
+        comm, _prep, label="_allgather_array_chunked"
+    )
+    if comm is None:
+        return arr
+
+    metadata = comm.allgather((local_n, trailing_shape, dtype_str, cap))
+    if any(
+        shape != trailing_shape or dtype != dtype_str
+        for _, shape, dtype, _ in metadata
+    ):
+        raise ValueError(
+            "_allgather_array_chunked requires matching trailing shapes and dtypes"
+        )
+    counts = [n for n, _, _, _ in metadata]
+    n_total = sum(counts)
+    row_elements = math.prod(trailing_shape)
+    effective_cap = min(cap_r for _, _, _, cap_r in metadata)
+    budget = min(2**31 - 1, effective_cap // arr.dtype.itemsize)
+
+    def _allocate():
+        # Allocate output/scratch buffers and precompute every round's slice
+        # views here so a rank-local failure is reported by _mpi_checked
+        # before any peer enters Allgatherv.
+        send_flat = arr.reshape(-1)
+        out = np.empty((n_total,) + trailing_shape, dtype=arr.dtype)
+        out_flat = out.reshape(-1)
+        total_elems = n_total * row_elements
+        scratch = np.empty(min(budget, total_elems), dtype=arr.dtype)
+        elem_counts = [count * row_elements for count in counts]
+        elem_offsets = [0]
+        for count in elem_counts:
+            elem_offsets.append(elem_offsets[-1] + count)
+        rounds = []
+        if total_elems > 0:
+            cursors = [0] * comm.size
+            remaining_total = total_elems
+            while remaining_total > 0:
+                remaining = budget
+                chunk_counts = [0] * comm.size
+                for rank, count in enumerate(elem_counts):
+                    take = min(count - cursors[rank], remaining)
+                    chunk_counts[rank] = take
+                    remaining -= take
+                    if remaining == 0:
+                        break
+                displs = []
+                pos = 0
+                for count in chunk_counts:
+                    displs.append(pos)
+                    pos += count
+                my_start = cursors[comm.rank]
+                my_count = chunk_counts[comm.rank]
+                sendbuf = send_flat[my_start : my_start + my_count]
+                recvbuf = scratch[:pos]
+                copies = []
+                for rank, count in enumerate(chunk_counts):
+                    if count:
+                        start = elem_offsets[rank] + cursors[rank]
+                        offset = displs[rank]
+                        copies.append(
+                            (
+                                out_flat[start : start + count],
+                                recvbuf[offset : offset + count],
+                            )
+                        )
+                        cursors[rank] += count
+                rounds.append((sendbuf, recvbuf, chunk_counts, displs, copies))
+                remaining_total -= pos
+        return out, rounds
+
+    out, rounds = _mpi_checked(
+        comm, _allocate, label="_allgather_array_chunked allocation"
+    )
+    for sendbuf, recvbuf, chunk_counts, displs, copies in rounds:
+        comm.Allgatherv(sendbuf, (recvbuf, chunk_counts, displs, mpi_dtype))
+        for dst, src in copies:
+            np.copyto(dst, src)
+    return out
+
+
+def _allgather_ragged_float64(comm, arrays, max_chunk_bytes=256 * 1024 * 1024):
+    """Gather rank-ordered lists of one-dimensional float64 arrays."""
+    if comm is None:
+        return [np.asarray(array, dtype=np.float64) for array in arrays]
+
+    def _pack():
+        local = [np.asarray(array, dtype=np.float64) for array in arrays]
+        if any(array.ndim != 1 for array in local):
+            raise ValueError("_allgather_ragged_float64 requires 1D arrays")
+        lengths = np.asarray([len(array) for array in local], dtype=np.int64)
+        values = np.concatenate(local) if local else np.empty(0, dtype=np.float64)
+        return lengths, values
+
+    lengths, values = _mpi_checked(comm, _pack, label="_allgather_ragged_float64")
+    all_lengths = _allgather_array_chunked(
+        comm, lengths, max_chunk_bytes=max_chunk_bytes
+    )
+    all_values = _allgather_array_chunked(comm, values, max_chunk_bytes=max_chunk_bytes)
+    return np.split(all_values, np.cumsum(all_lengths[:-1])) if all_lengths.size else []
+
+
+def _gather_gpu_symplectic_results(comm, local_tys, local_hits):
+    """Gather symplectic trajectories and hits with bounded numeric buffers."""
+    if comm is None:
+        return local_tys, local_hits
+
+    def _pack():
+        tys = [
+            np.asarray(array, dtype=np.float64).reshape(-1, 5)
+            for array in local_tys
+        ]
+        hits = [
+            np.asarray(array, dtype=np.float64).reshape(-1, 6)
+            for array in local_hits
+        ]
+        tys_lens = np.asarray([array.size for array in tys], dtype=np.int64)
+        tys_vals = (
+            np.concatenate([array.reshape(-1) for array in tys])
+            if tys
+            else np.empty(0, dtype=np.float64)
+        )
+        hits_lens = np.asarray([array.size for array in hits], dtype=np.int64)
+        hits_vals = (
+            np.concatenate([array.reshape(-1) for array in hits])
+            if hits
+            else np.empty(0, dtype=np.float64)
+        )
+        return tys_lens, tys_vals, hits_lens, hits_vals
+
+    tys_lens, tys_vals, hits_lens, hits_vals = _mpi_checked(
+        comm, _pack, label="_gather_gpu_symplectic_results"
+    )
+    all_tys_lens = _allgather_array_chunked(comm, tys_lens)
+    all_tys_vals = _allgather_array_chunked(comm, tys_vals)
+    all_hits_lens = _allgather_array_chunked(comm, hits_lens)
+    all_hits_vals = _allgather_array_chunked(comm, hits_vals)
+    tys_splits = (
+        np.split(all_tys_vals, np.cumsum(all_tys_lens[:-1]))
+        if all_tys_lens.size
+        else []
+    )
+    hits_splits = (
+        np.split(all_hits_vals, np.cumsum(all_hits_lens[:-1]))
+        if all_hits_lens.size
+        else []
+    )
+    return (
+        [values.reshape(-1, 5) for values in tys_splits],
+        [values.reshape(-1, 6) for values in hits_splits],
+    )
+
+
+def _mpi_gpu_dispatch_symplectic(comm, nparticles, launch_slice, *, label):
+    """Run a symplectic GPU slice and gather its numeric results collectively."""
+    local_tys = []
+    local_hits = []
+    failure = None
+    failure_exc = None
+    try:
+        first, last = parallel_loop_bounds(comm, nparticles)
+        if first < last:
+            local_tys, local_hits = launch_slice(first, last)
+    except Exception as exc:
+        failure = f"{type(exc).__name__}: {exc}"
+        failure_exc = exc
+
+    if comm is not None:
+        failures = comm.allgather(failure)
+        failed = [(rank, msg) for rank, msg in enumerate(failures) if msg is not None]
+        if failed:
+            rank, msg = failed[0]
+            raise RuntimeError(
+                f"{label} failed on {len(failed)} of {comm.size} "
+                f"rank(s); first failure on rank {rank} -- {msg}"
+            )
+        return _gather_gpu_symplectic_results(comm, local_tys, local_hits)
     if failure_exc is not None:
         raise failure_exc
     return local_tys, local_hits
@@ -785,6 +1456,15 @@ def trace_particles_boozer(
         stopping_criteria: list of stopping criteria, mostly used in
                            combination with the ``LevelsetStoppingCriterion``
                            accessed via :obj:`firm3d.field.tracing.SurfaceClassifier`.
+                           With GPU ``ODE_solver="symplectic"``, only
+                           ``MinToroidalFluxStoppingCriterion`` and
+                           ``MaxToroidalFluxStoppingCriterion`` are supported,
+                           and particles always stop at the radial table domain
+                           bounds ``s = 0.0`` and ``s = 1.0`` even when no
+                           matching criterion is supplied (emitting a
+                           ``RuntimeWarning`` and omitting the unmapped wall hit
+                           from ``res_hits``; CPU symplectic has no implicit
+                           radial walls).
         dt_save: Time interval for saving the results. Only use if
             forget_exact_path = False.
         mode: how to trace the particles. options are
@@ -839,6 +1519,8 @@ def trace_particles_boozer(
     is_catapult_boozer = backend.is_catapult_boozer_field(field)
     if is_catapult_boozer or is_gpu():
 
+        symplectic = ODE_solver == "symplectic"
+
         def _validate_boozer():
             if isinstance(field, (ShearAlfvenWave, sopp.ShearAlfvenWave)):
                 raise TypeError(
@@ -847,61 +1529,252 @@ def trace_particles_boozer(
                     "Alfven waves"
                 )
             require_cuda_available()
-            if _has_gpu_event_options(
-                phases, n_zetas, m_thetas, omegas, vpars, phases_stop, vpars_stop
-            ):
-                raise NotImplementedError(
-                    "GPU tracing does not support phase-plane or vpar hit detection "
-                    "(phases/vpars)."
+            if not symplectic:
+                if _has_gpu_event_options(
+                    phases,
+                    n_zetas,
+                    m_thetas,
+                    omegas,
+                    vpars,
+                    phases_stop,
+                    vpars_stop,
+                ):
+                    raise NotImplementedError(
+                        "GPU tracing does not support phase-plane or vpar hit "
+                        "detection (phases/vpars)."
+                    )
+                _validate_gpu_stopping_criteria(stopping_criteria)
+                _validate_gpu_ode_solver(ODE_solver)
+                if (
+                    dt is not None
+                    or roottol is not None
+                    or predictor_step is not None
+                ):
+                    raise NotImplementedError(
+                        "GPU tracing does not support symplectic solver parameters "
+                        "(dt, roottol, predictor_step)."
+                    )
+                if DP_hmin != 0.0:
+                    raise NotImplementedError(
+                        "GPU tracing does not support non-zero DP_hmin."
+                    )
+                _validate_gpu_axis(axis)
+                gtol = _validate_gpu_tol(tol, abstol, reltol)
+                if dt_save <= 0:
+                    raise ValueError("dt_save must be positive.")
+                stz_a, vpar_a, npart = _validate_gpu_particle_arrays(
+                    stz_inits, parallel_speeds
                 )
-            _validate_gpu_stopping_criteria(stopping_criteria)
-            _validate_gpu_ode_solver(ODE_solver)
-            if dt is not None or roottol is not None or predictor_step is not None:
-                raise NotImplementedError(
-                    "GPU tracing does not support symplectic solver parameters "
-                    "(dt, roottol, predictor_step)."
+                tmax_a = _validate_gpu_tmax(
+                    tmax, npart, require_uniform=not forget_exact_path
+                )
+                ekin_s = _validate_gpu_scalar_ekin(Ekin, npart)
+                resolved_mode = _resolve_gpu_mode(
+                    field, mode, is_catapult=is_catapult_boozer
+                )
+                if npart > 0:
+                    _validate_parallel_speeds(
+                        vpar_a, float(np.sqrt(2.0 * ekin_s / mass))
+                    )
+                return {
+                    "stz": stz_a,
+                    "vpar": vpar_a,
+                    "nparticles": npart,
+                    "tmax": tmax_a,
+                    "ekin": ekin_s,
+                    "mode": resolved_mode,
+                    "tol": gtol,
+                    "symplectic": False,
+                }
+
+            _validate_gpu_ode_solver(
+                ODE_solver, allowed=("boost", "dormand_prince", "symplectic")
+            )
+            if device_config()["precision"] != "double":
+                raise ValueError(
+                    "GPU symplectic tracing requires precision='double'."
+                )
+            if abstol is not None or reltol is not None:
+                warn(
+                    "Symplectic solver does not use absolute or relative "
+                    "tolerance. Use dt and roottol to control timestep.",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+            if axis is not None and axis != 0:
+                warn(
+                    "Symplectic solver must be run with axis = 0.",
+                    RuntimeWarning,
+                    stacklevel=3,
                 )
             if DP_hmin != 0.0:
                 raise NotImplementedError(
                     "GPU tracing does not support non-zero DP_hmin."
                 )
-            _validate_gpu_axis(axis)
-            gtol = _validate_gpu_tol(tol, abstol, reltol)
-            if dt_save <= 0:
-                raise ValueError("dt_save must be positive.")
+            tol_val = _symplectic_finite_float("tol", tol, positive=True)
+            mass_val = _symplectic_finite_float("mass", mass, positive=True)
+            charge_val = _symplectic_finite_float("charge", charge, nonzero=True)
+            dt_val = (
+                1e-7
+                if dt is None
+                else _symplectic_finite_float("dt", dt, positive=True)
+            )
+            roottol_val = (
+                tol_val
+                if roottol is None
+                else _symplectic_finite_float("roottol", roottol, positive=True)
+            )
+            forget_val = _symplectic_bool("forget_exact_path", forget_exact_path)
+            if predictor_step is None:
+                predictor_val = True
+            else:
+                predictor_val = _symplectic_bool("predictor_step", predictor_step)
+            dt_save_val = _symplectic_finite_float(
+                "dt_save", dt_save, positive=True
+            )
+            s_min, s_max, min_index, max_index, criteria_bounds = (
+                _parse_symplectic_stopping_criteria(stopping_criteria)
+            )
+            (
+                phase_values,
+                n_zeta_values,
+                m_theta_values,
+                omega_values,
+                vpar_values,
+                phases_stop_val,
+                vpars_stop_val,
+            ) = _validate_symplectic_events(
+                phases,
+                n_zetas,
+                m_thetas,
+                omegas,
+                vpars,
+                phases_stop,
+                vpars_stop,
+            )
             stz_a, vpar_a, npart = _validate_gpu_particle_arrays(
                 stz_inits, parallel_speeds
             )
-            tmax_a = _validate_gpu_tmax(
-                tmax, npart, require_uniform=not forget_exact_path
-            )
-            ekin_s = _validate_gpu_scalar_ekin(Ekin, npart)
+            tmax_a = _validate_symplectic_tmax(tmax, npart)
+            ekin_s = _validate_symplectic_ekin(Ekin, npart)
+            vtotal = float(np.sqrt(2.0 * ekin_s / mass_val))
+            if not np.isfinite(vtotal) or vtotal <= 0.0:
+                raise ValueError("Ekin and mass must give a finite positive vtotal")
+            if npart > 0:
+                _validate_parallel_speeds(vpar_a, vtotal)
+            has_events = bool(phase_values or vpar_values)
+            has_wall = min_index is not None or max_index is not None
+            if not (has_events or has_wall):
+                max_hits = 0
+            elif (
+                (phases_stop_val and phase_values and not vpar_values)
+                or (vpars_stop_val and vpar_values and not phase_values)
+            ):
+                # Only one crossing family is active and it stops on first hit,
+                # so at most one crossing or wall hit can occur.
+                max_hits = 1
+            elif has_events:
+                # Start compact; trace_particles_boozer_symplectic_gpu retries
+                # overflowing particles 4x with stop_on_max_hits=False.
+                max_hits = 64
+            else:
+                max_hits = 1
             resolved_mode = _resolve_gpu_mode(
                 field, mode, is_catapult=is_catapult_boozer
             )
-            if npart > 0:
-                _validate_parallel_speeds(vpar_a, float(np.sqrt(2.0 * ekin_s / mass)))
-            return stz_a, vpar_a, npart, tmax_a, ekin_s, resolved_mode, gtol
+            # CPU SymplField always reads G, dGds, I, dIds regardless of
+            # mode="gc_vac"; use the 12-column no-K table on non-vacuum fields.
+            if (
+                not is_catapult_boozer
+                and resolved_mode == "gc_vac"
+                and getattr(field, "field_type", "vac") != "vac"
+            ):
+                resolved_mode = "gc_nok"
+            return {
+                "stz": stz_a,
+                "vpar": vpar_a,
+                "nparticles": npart,
+                "tmax": tmax_a,
+                "ekin": ekin_s,
+                "vtotal": vtotal,
+                "mass": mass_val,
+                "charge": charge_val,
+                "mode": resolved_mode,
+                "tol": tol_val,
+                "symplectic": True,
+                "dt": dt_val,
+                "roottol": roottol_val,
+                "forget_exact_path": forget_val,
+                "predictor_step": predictor_val,
+                "dt_save": dt_save_val,
+                "s_min": s_min,
+                "s_max": s_max,
+                "min_index": min_index,
+                "max_index": max_index,
+                "criteria_bounds": criteria_bounds,
+                "phases": phase_values,
+                "n_zetas": n_zeta_values,
+                "m_thetas": m_theta_values,
+                "omegas": omega_values,
+                "vpars": vpar_values,
+                "phases_stop": phases_stop_val,
+                "vpars_stop": vpars_stop_val,
+                "max_hits": max_hits,
+            }
 
-        (
-            stz_arr,
-            vpar_arr,
-            nparticles,
-            tmax_arr,
-            ekin_scalar,
-            resolved_mode,
-            gpu_tol,
-        ) = _mpi_checked(
+        options = _mpi_checked(
             comm,
             _validate_boozer,
             label="GPU Boozer validation",
-            check_equal=lambda r: r[2],
+            check_equal=lambda r: (r["nparticles"], r["symplectic"], r["mode"]),
         )
+        stz_arr = options["stz"]
+        vpar_arr = options["vpar"]
+        nparticles = options["nparticles"]
+        tmax_arr = options["tmax"]
+        ekin_scalar = options["ekin"]
+        resolved_mode = options["mode"]
+        gpu_tol = options["tol"]
         cfield = _mpi_checked(
             comm,
-            lambda: get_catapult_boozer_field(field, mode=resolved_mode),
+            lambda: get_catapult_boozer_field(
+                field,
+                mode=resolved_mode,
+                precision="double" if symplectic else None,
+                comm=comm if symplectic else None,
+            ),
             label="GPU Boozer field setup",
         )
+        if symplectic:
+            def _validate_sympl_field():
+                if cfield.dtype != np.float64:
+                    raise ValueError(
+                        "GPU symplectic tracing requires precision='double'."
+                    )
+                if cfield.vacuum and getattr(cfield, "field_type", "vac") != "vac":
+                    raise ValueError(
+                        "GPU symplectic tracing on a non-vacuum equilibrium "
+                        "requires a 12-column non-vacuum CatapultBoozerField "
+                        "(omit mode='gc_vac')."
+                    )
+                psi0 = _symplectic_finite_float(
+                    "psi0", cfield.psi0, nonzero=True
+                )
+                flux_charge = psi0 * options["charge"]
+                if flux_charge == 0.0 or not np.isfinite(1.0 / flux_charge):
+                    raise ValueError(
+                        "psi0 and charge must be non-zero with a finite "
+                        "reciprocal product"
+                    )
+
+            _mpi_checked(
+                comm,
+                _validate_sympl_field,
+                label="GPU symplectic field validation",
+            )
+            _warm_symplectic_psip_cells(
+                cfield, comm, "GPU symplectic radial setup"
+            )
         if nparticles == 0:
             return [], []
 
@@ -909,28 +1782,94 @@ def trace_particles_boozer(
             stz_s = stz_arr[first:last]
             vpar_s = vpar_arr[first:last]
             tmax_s = tmax_arr[first:last]
-            return _run_active_gpu_slice(
-                tmax_s,
-                lambda mask: backend.trace_particles_boozer_gpu(
+            if not symplectic:
+                return _run_active_gpu_slice(
+                    tmax_s,
+                    lambda mask: backend.trace_particles_boozer_gpu(
+                        cfield,
+                        stz_s[mask],
+                        vpar_s[mask],
+                        tmax=(
+                            tmax_s[mask]
+                            if forget_exact_path
+                            else float(tmax_s[0])
+                        ),
+                        mass=mass,
+                        charge=charge,
+                        Ekin=ekin_scalar,
+                        tol=gpu_tol,
+                        dt_save=dt_save,
+                        forget_exact_path=forget_exact_path,
+                    ),
+                    lambda j: np.array(
+                        [[0.0, stz_s[j, 0], stz_s[j, 1], stz_s[j, 2], vpar_s[j]]]
+                        * (2 if forget_exact_path else 1),
+                        dtype=np.float64,
+                    ),
+                )
+
+            def _launch_symplectic(mask):
+                tys, hits, status = backend.trace_particles_boozer_symplectic_gpu(
                     cfield,
                     stz_s[mask],
                     vpar_s[mask],
-                    tmax=tmax_s[mask] if forget_exact_path else float(tmax_s[0]),
-                    mass=mass,
-                    charge=charge,
+                    tmax=tmax_s[mask],
+                    mass=options["mass"],
+                    charge=options["charge"],
                     Ekin=ekin_scalar,
-                    tol=gpu_tol,
-                    dt_save=dt_save,
-                    forget_exact_path=forget_exact_path,
-                ),
+                    dt=options["dt"],
+                    roottol=options["roottol"],
+                    dt_save=options["dt_save"],
+                    forget_exact_path=options["forget_exact_path"],
+                    predictor_step=options["predictor_step"],
+                    phases=options["phases"],
+                    n_zetas=options["n_zetas"],
+                    m_thetas=options["m_thetas"],
+                    omegas=options["omegas"],
+                    vpars=options["vpars"],
+                    max_hits=options["max_hits"],
+                    s_min=options["s_min"],
+                    s_max=options["s_max"],
+                    phases_stop=options["phases_stop"],
+                    vpars_stop=options["vpars_stop"],
+                    return_status=True,
+                    stop_on_max_hits=False,
+                )
+                return tys, _remap_symplectic_hits(
+                    hits,
+                    options["min_index"],
+                    options["max_index"],
+                    options["criteria_bounds"],
+                    stop_status=status,
+                    warn_stacklevel=7,
+                )
+
+            vtotal_s = options["vtotal"]
+            return _run_active_gpu_slice(
+                tmax_s,
+                _launch_symplectic,
                 lambda j: np.array(
-                    [[0.0, stz_s[j, 0], stz_s[j, 1], stz_s[j, 2], vpar_s[j]]]
-                    * (2 if forget_exact_path else 1),
+                    [
+                        [
+                            0.0,
+                            stz_s[j, 0],
+                            stz_s[j, 1],
+                            stz_s[j, 2],
+                            float(np.clip(vpar_s[j], -vtotal_s, vtotal_s)),
+                        ]
+                    ]
+                    * (2 if options["forget_exact_path"] else 1),
                     dtype=np.float64,
                 ),
+                empty_hit_shape=(0, 6),
             )
 
-        return _mpi_gpu_dispatch(
+        dispatch = (
+            _mpi_gpu_dispatch_symplectic
+            if symplectic
+            else _mpi_gpu_dispatch
+        )
+        return dispatch(
             comm,
             nparticles,
             _launch_boozer_slice,
@@ -1088,7 +2027,10 @@ class MinToroidalFluxStoppingCriterion(sopp.MinToroidalFluxStoppingCriterion):
     where ``s`` is the value of the minimum normalized toroidal flux.
     """
 
-    pass
+    def __init__(self, min_s):
+        self.min_s = float(min_s)
+        self.s_min = self.min_s
+        super().__init__(self.min_s)
 
 
 class MaxToroidalFluxStoppingCriterion(sopp.MaxToroidalFluxStoppingCriterion):

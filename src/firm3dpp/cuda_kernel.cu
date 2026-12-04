@@ -6457,3 +6457,1677 @@ vector<double> test_timestep_saw_nok(py::array_t<double> quad_pts, py::array_t<d
 
     return particle_output;
 }
+
+// ---------------------------------------------------------------------------
+// FP64 symplectic Boozer tracer in canonical coordinates (s, theta, zeta,
+// p_zeta).  One thread integrates one particle; the table evaluation reuses
+// the scalar WBA helpers above and therefore the P5 1D-flux fast path.
+// ---------------------------------------------------------------------------
+struct SymplFieldVals {
+    double Atheta, Azeta, htheta, hzeta, modB, G, I, iota, psip;
+    double dAtheta[3], dAzeta[3], dhtheta[3], dhzeta[3], dmodB[3];
+    double vpar, H, ptheta;
+    double dvpar[4], dH[4], dptheta[4];
+};
+
+struct SymplConfig {
+    double m, q, vtotal, psi0, dt, dt_save, roottol;
+    double s_min, s_max;
+    int max_hits, max_save_pts, n_phases, n_vpars;
+    bool phases_stop, vpars_stop, forget_exact_path, predictor_step;
+    bool stop_on_max_hits;
+};
+
+struct SymplWall {
+    bool hit;
+    double u;
+    int bound;  // -1 = s_max, -2 = s_min
+};
+
+struct SymplEvent {
+    bool found;
+    bool overflow;
+    double u;
+    int type;   // [0, n_phases) phases, [n_phases, n_phases+n_vpars) vpars
+};
+
+template <bool vacuum>
+__device__ __forceinline__ void sympl_eval_field(
+    const double* __restrict__ quadpts, const double* __restrict__ psip_cells,
+    double s, double theta, double zeta, SymplFieldVals& f)
+{
+    constexpr int ncols = vacuum ? 6 : 12;
+    const double two_pi = 2.0 * M_PI;
+    const double inv_two_pi = 1.0 / (2.0 * M_PI);
+
+    // Stellarator symmetry folding: dmodB/dtheta and dmodB/dzeta are odd,
+    // every other field quantity is even.
+    const double th = wrap_periodic_T(theta, two_pi, inv_two_pi);
+    const bool sym = (th > M_PI);
+    const double th_fold = sym ? (two_pi - th) : th;
+    const double period = grid_ranges_d[9];
+    const double z = wrap_periodic_T(zeta, period, inv_grid_end_d[2]);
+    double z_fold = sym ? (period - z) : z;
+    if (z_fold >= period) z_fold = 0.0;
+
+    const WbaScalarAxis ax = wba_axis_weights(s, 0);
+    const WbaScalarAxis ay = wba_axis_weights(th_fold, 1);
+    const WbaScalarAxis az = wba_axis_weights(z_fold, 2);
+    const double* wx = ax.w;
+    const double* wy = ay.w;
+    const double* wz = az.w;
+    const int cell_idx = ax.cell * n_x2_d * n_x3_d
+                       + ay.cell * n_x3_d + az.cell;
+    const unsigned int mask_1d = flux_1d_mask_d;
+
+    f.modB = wba_sum_3d(quadpts, ncols, cell_idx, 0, wx, wy, wz);
+    f.dmodB[0] = wba_sum_3d(quadpts, ncols, cell_idx, 1, wx, wy, wz);
+    f.dmodB[1] = wba_sum_3d(quadpts, ncols, cell_idx, 2, wx, wy, wz);
+    f.dmodB[2] = wba_sum_3d(quadpts, ncols, cell_idx, 3, wx, wy, wz);
+    f.G = (mask_1d & (1u << 4))
+        ? wba_sum_1d(quadpts, ncols, ax.cell, 4, wx)
+        : wba_sum_3d(quadpts, ncols, cell_idx, 4, wx, wy, wz);
+    if (sym) {
+        f.dmodB[1] = -f.dmodB[1];
+        f.dmodB[2] = -f.dmodB[2];
+    }
+
+    double dGds, I, dIds, iota;
+    if constexpr (vacuum) {
+        dGds = 0.0;
+        I = 0.0;
+        dIds = 0.0;
+        iota = (mask_1d & (1u << 5))
+            ? wba_sum_1d(quadpts, ncols, ax.cell, 5, wx)
+            : wba_sum_3d(quadpts, ncols, cell_idx, 5, wx, wy, wz);
+    } else {
+        dGds = (mask_1d & (1u << 5))
+            ? wba_sum_1d(quadpts, ncols, ax.cell, 5, wx)
+            : wba_sum_3d(quadpts, ncols, cell_idx, 5, wx, wy, wz);
+        I = (mask_1d & (1u << 6))
+            ? wba_sum_1d(quadpts, ncols, ax.cell, 6, wx)
+            : wba_sum_3d(quadpts, ncols, cell_idx, 6, wx, wy, wz);
+        dIds = (mask_1d & (1u << 7))
+            ? wba_sum_1d(quadpts, ncols, ax.cell, 7, wx)
+            : wba_sum_3d(quadpts, ncols, cell_idx, 7, wx, wy, wz);
+        iota = (mask_1d & (1u << 8))
+            ? wba_sum_1d(quadpts, ncols, ax.cell, 8, wx)
+            : wba_sum_3d(quadpts, ncols, cell_idx, 8, wx, wy, wz);
+    }
+    // Match CPU SymplField: psip(s) and iota(s) are interpolated from separate
+    // splines (O(h^3) consistency gap between d(psip)/ds and iota*psi0 on the
+    // discrete grid, vanishing with table refinement).
+    f.psip = wba_sum_cells(psip_cells, ax.cell, wx);
+
+    const double psi0 = psi0_d;
+    f.Atheta = s * psi0;
+    f.Azeta = -f.psip;
+    f.dAtheta[0] = psi0;
+    f.dAzeta[0] = -iota * psi0;
+    #pragma unroll
+    for (int i = 1; i < 3; ++i) {
+        f.dAtheta[i] = 0.0;
+        f.dAzeta[i] = 0.0;
+    }
+
+    const double modB2 = f.modB * f.modB;
+    f.I = I;
+    f.iota = iota;
+    f.htheta = I / f.modB;
+    f.hzeta = f.G / f.modB;
+    f.dhtheta[0] = dIds / f.modB - I * f.dmodB[0] / modB2;
+    f.dhzeta[0] = dGds / f.modB - f.G * f.dmodB[0] / modB2;
+    #pragma unroll
+    for (int i = 1; i < 3; ++i) {
+        f.dhtheta[i] = -I * f.dmodB[i] / modB2;
+        f.dhzeta[i] = -f.G * f.dmodB[i] / modB2;
+    }
+}
+
+__device__ __forceinline__ void sympl_derivatives(
+    SymplFieldVals& f, double pzeta, double m, double q, double mu,
+    double vnorm, double tnorm)
+{
+    const double hzeta = f.hzeta;
+    f.vpar = (pzeta * m * vnorm * tnorm - q * f.Azeta / vnorm)
+           / (hzeta * m);
+    f.H = 0.5 * f.vpar * f.vpar + mu * f.modB / (vnorm * vnorm);
+    f.ptheta = (m * f.htheta * f.vpar + q * f.Atheta / vnorm)
+             / (m * vnorm * tnorm);
+
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        f.dvpar[i] = -q * f.dAzeta[i] / (vnorm * hzeta * m)
+                   - (f.vpar / hzeta) * f.dhzeta[i];
+    }
+    f.dvpar[3] = vnorm * tnorm / hzeta;
+
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        f.dH[i] = f.vpar * f.dvpar[i] + mu * f.dmodB[i] / (vnorm * vnorm);
+    }
+    f.dH[3] = f.vpar * f.dvpar[3];
+
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) {
+        f.dptheta[i] = (m * f.dvpar[i] * f.htheta
+                      + m * f.vpar * f.dhtheta[i]
+                      + q * f.dAtheta[i] / vnorm)
+                     / (m * vnorm * tnorm);
+    }
+    f.dptheta[3] = (m * f.htheta * f.dvpar[3]) / (m * vnorm * tnorm);
+}
+
+__device__ __forceinline__ void sympl_rates(
+    const SymplFieldVals& f, double vnorm, double tnorm, double* dy)
+{
+    const double dsdtau = (-f.dH[1] + f.dptheta[3] * f.dH[2]
+                         - f.dptheta[2] * f.dH[3]) / f.dptheta[0];
+    const double dthdtau = f.dH[0] / f.dptheta[0];
+    const double dzedtau = (f.vpar * tnorm * vnorm
+                          - dthdtau * f.htheta) / f.hzeta;
+    const double dpzdtau = -f.dH[2] + f.dH[0] * f.dptheta[2] / f.dptheta[0];
+    dy[0] = dsdtau;
+    dy[1] = dthdtau;
+    dy[2] = dzedtau;
+    dy[3] = f.dvpar[0] * dsdtau + f.dvpar[1] * dthdtau
+          + f.dvpar[2] * dzedtau + f.dvpar[3] * dpzdtau;
+}
+
+template <bool vacuum>
+__device__ __forceinline__ void sympl_residual(
+    const double* __restrict__ quadpts, const double* __restrict__ psip_cells,
+    double s_try, double pz_try, double theta_old, double zeta_old,
+    double ptheta_old, double pz_old, double dtau,
+    double m, double q, double mu, double vnorm, double tnorm,
+    double& f0, double& f1)
+{
+    // Keep the table coordinate inside the range wba_axis_weights can index;
+    // a Newton trial that leaves it this far is a clean failure, not garbage.
+    if (!isfinite(s_try) || fabs(s_try) > 1e6) {
+        f0 = NAN;
+        f1 = NAN;
+        return;
+    }
+    SymplFieldVals f;
+    sympl_eval_field<vacuum>(quadpts, psip_cells, s_try, theta_old, zeta_old, f);
+    sympl_derivatives(f, pz_try, m, q, mu, vnorm, tnorm);
+
+    const double s_norm = fmax(fabs(s_try), 1e-12);
+    const double norm = q * (s_norm * psi0_d) / (m * vnorm * vnorm * tnorm);
+    const double inv_norm2 = 1.0 / (norm * norm);
+    f0 = (f.dptheta[0] * (f.ptheta - ptheta_old)
+        + dtau * (f.dH[1] * f.dptheta[0] - f.dH[0] * f.dptheta[1]))
+       * inv_norm2;
+    f1 = (f.dptheta[0] * (pz_try - pz_old)
+        + dtau * (f.dH[2] * f.dptheta[0] - f.dH[0] * f.dptheta[2]))
+       * inv_norm2;
+}
+
+template <bool vacuum>
+__device__ __forceinline__ bool sympl_newton(
+    const double* __restrict__ quadpts, const double* __restrict__ psip_cells,
+    double theta_old, double zeta_old, double ptheta_old, double pz_old,
+    double dtau, double m, double q, double mu, double vnorm, double tnorm,
+    double roottol, double& s, double& pz)
+{
+    double f0, f1;
+    sympl_residual<vacuum>(quadpts, psip_cells, s, pz, theta_old, zeta_old,
+        ptheta_old, pz_old, dtau, m, q, mu, vnorm, tnorm, f0, f1);
+    double res = fabs(f0) + fabs(f1);
+    int iter = 0;
+    while (isfinite(res) && res >= roottol && iter < 50) {
+        const double s_cur = s;
+        const double pz_cur = pz;
+        const double hs = 1.4901161193847656e-8 * fmax(1.0, fabs(s_cur));
+        const double hp = 1.4901161193847656e-8 * fmax(1.0, fabs(pz_cur));
+
+        double f0s, f1s, f0p, f1p;
+        sympl_residual<vacuum>(quadpts, psip_cells, s_cur + hs, pz_cur,
+            theta_old, zeta_old, ptheta_old, pz_old, dtau, m, q, mu,
+            vnorm, tnorm, f0s, f1s);
+        sympl_residual<vacuum>(quadpts, psip_cells, s_cur, pz_cur + hp,
+            theta_old, zeta_old, ptheta_old, pz_old, dtau, m, q, mu,
+            vnorm, tnorm, f0p, f1p);
+
+        const double J00 = (f0s - f0) / hs;
+        const double J10 = (f1s - f1) / hs;
+        const double J01 = (f0p - f0) / hp;
+        const double J11 = (f1p - f1) / hp;
+        const double det = fma(J00, J11, -J01 * J10);
+        if (!isfinite(det) || det == 0.0) return false;
+
+        const double ds = (-f0 * J11 + J01 * f1) / det;
+        const double dp = (-f1 * J00 + J10 * f0) / det;
+        if (!isfinite(ds) || !isfinite(dp)) return false;
+
+        bool accepted = false;
+        double alpha = 1.0;
+        #pragma unroll 1
+        for (int halving = 0; halving <= 8; ++halving) {
+            const double s_try = s_cur + alpha * ds;
+            const double pz_try = pz_cur + alpha * dp;
+            double t0, t1;
+            sympl_residual<vacuum>(quadpts, psip_cells, s_try, pz_try,
+                theta_old, zeta_old, ptheta_old, pz_old, dtau, m, q, mu,
+                vnorm, tnorm, t0, t1);
+            const double tres = fabs(t0) + fabs(t1);
+            if (isfinite(tres) && (tres < res || tres < roottol)) {
+                s = s_try;
+                pz = pz_try;
+                f0 = t0;
+                f1 = t1;
+                res = tres;
+                accepted = true;
+                break;
+            }
+            alpha *= 0.5;
+        }
+        if (!accepted) return false;
+        ++iter;
+    }
+    return isfinite(s) && isfinite(pz) && isfinite(res) && res < roottol;
+}
+
+__device__ __forceinline__ double sympl_dmul_rn(double a, double b)
+{
+#ifdef __CUDA_ARCH__
+    return __dmul_rn(a, b);
+#else
+    volatile double prod = a * b;
+    return prod;
+#endif
+}
+
+__device__ __forceinline__ double sympl_dadd_rn(double a, double b)
+{
+#ifdef __CUDA_ARCH__
+    return __dadd_rn(a, b);
+#else
+    volatile double sum = a + b;
+    return sum;
+#endif
+}
+
+__device__ __forceinline__ void sympl_hermite_coeffs_from_slopes(
+    double dy, double m0, double m1, double& c2, double& c3)
+{
+    const double two_m0 = sympl_dmul_rn(2.0, m0);
+    const double two_dy = sympl_dmul_rn(2.0, dy);
+    c2 = sympl_dmul_rn(3.0, dy) - sympl_dadd_rn(two_m0, m1);
+    c3 = sympl_dadd_rn(m0, m1) - two_dy;
+}
+
+__device__ __forceinline__ void sympl_hermite_coeffs(
+    double y0, double dy0, double y1, double dy1, double dtau,
+    double& m0, double& c2, double& c3)
+{
+    m0 = sympl_dmul_rn(dtau, dy0);
+    const double m1 = sympl_dmul_rn(dtau, dy1);
+    sympl_hermite_coeffs_from_slopes(y1 - y0, m0, m1, c2, c3);
+}
+
+__device__ __forceinline__ double sympl_hermite_eval(
+    double u, double y0, double dy0, double y1, double dy1, double dtau)
+{
+    if (u == 0.0) return y0;
+    if (u == 1.0) return y1;
+    const double m0 = sympl_dmul_rn(dtau, dy0);
+    const double m1 = sympl_dmul_rn(dtau, dy1);
+    if (y0 == y1 && m0 == 0.0 && m1 == 0.0) return y0;
+    double c2, c3;
+    sympl_hermite_coeffs_from_slopes(y1 - y0, m0, m1, c2, c3);
+    return y0 + u * (m0 + u * (c2 + u * c3));
+}
+
+struct SymplExtrema {
+    double r0;
+    double r1;
+    int n_roots;
+};
+
+// Compute the <= 2 real roots of c1 + 2*c2*u + 3*c3*u^2 = 0 in (u_lo, u_hi)
+// in scalar registers (zero local stack frame).
+__device__ __forceinline__ SymplExtrema sympl_cubic_extrema(
+    double c1, double c2, double c3, double u_lo, double u_hi)
+{
+    SymplExtrema ex{-1.0, -1.0, 0};
+    const double a = 3.0 * c3;
+    const double b = 2.0 * c2;
+    const double c = c1;
+    const double scale = fmax(fabs(a), fmax(fabs(b), fabs(c)));
+    if (scale > 0.0 && isfinite(scale)) {
+        const double as = a / scale;
+        const double bs = b / scale;
+        const double cs = c / scale;
+        if (as != 0.0) {
+            const double disc = fma(bs, bs, -4.0 * as * cs);
+            if (disc >= 0.0) {
+                const double sq = sqrt(disc);
+                double x0, x1;
+                if (bs != 0.0) {
+                    const double q_root = -0.5 * (bs + copysign(sq, bs));
+                    x0 = q_root / as;
+                    x1 = (q_root != 0.0) ? (cs / q_root) : (-bs / as);
+                } else {
+                    const double r = sq / (2.0 * fabs(as));
+                    x0 = -r;
+                    x1 = r;
+                }
+                if (x0 > x1) {
+                    const double tmp = x0;
+                    x0 = x1;
+                    x1 = tmp;
+                }
+                if (x0 > u_lo && x0 < u_hi) {
+                    ex.r0 = x0;
+                    ex.n_roots = 1;
+                }
+                if (x1 > u_lo && x1 < u_hi && (!ex.n_roots || x1 > ex.r0)) {
+                    if (!ex.n_roots) {
+                        ex.r0 = x1;
+                        ex.n_roots = 1;
+                    } else {
+                        ex.r1 = x1;
+                        ex.n_roots = 2;
+                    }
+                }
+            }
+        } else if (bs != 0.0) {
+            const double x = -cs / bs;
+            if (x > u_lo && x < u_hi) {
+                ex.r0 = x;
+                ex.n_roots = 1;
+            }
+        }
+    }
+    return ex;
+}
+
+__device__ __forceinline__ double sympl_seg_pt(
+    const SymplExtrema& ex, int idx, double u_lo, double u_hi)
+{
+    if (idx == 0) return u_lo;
+    if (idx == 1) return (ex.n_roots > 0) ? ex.r0 : u_hi;
+    if (idx == 2) return (ex.n_roots > 1) ? ex.r1 : u_hi;
+    return u_hi;
+}
+
+__device__ __forceinline__ SymplWall sympl_find_wall(
+    double s0, double ds0, double s1, double ds1, double dtau, double u_end,
+    double s_min, double s_max)
+{
+    SymplWall wall{false, 0.0, 0};
+    if (s0 >= s_max) {
+        wall.hit = true;
+        wall.u = 0.0;
+        wall.bound = -1;
+        return wall;
+    }
+    if (s0 <= s_min) {
+        wall.hit = true;
+        wall.u = 0.0;
+        wall.bound = -2;
+        return wall;
+    }
+
+    double c1, c2, c3;
+    sympl_hermite_coeffs(s0, ds0, s1, ds1, dtau, c1, c2, c3);
+
+    const SymplExtrema ex = sympl_cubic_extrema(c1, c2, c3, 0.0, u_end);
+    for (int seg = 0; seg <= ex.n_roots; ++seg) {
+        const double u_prev = sympl_seg_pt(ex, seg, 0.0, u_end);
+        const double u_next = sympl_seg_pt(ex, seg + 1, 0.0, u_end);
+        const double s_next = sympl_hermite_eval(
+            u_next, s0, ds0, s1, ds1, dtau);
+        const bool upper = (s_next >= s_max);
+        const bool lower = (s_next <= s_min);
+        if (upper || lower) {
+            double lo = u_prev;
+            double hi = u_next;
+            #pragma unroll 1
+            for (int it = 0; it < 120; ++it) {
+                const double mid = 0.5 * (lo + hi);
+                if (mid == lo || mid == hi) break;
+                const double sm = sympl_hermite_eval(
+                    mid, s0, ds0, s1, ds1, dtau);
+                const bool out = upper ? (sm >= s_max) : (sm <= s_min);
+                if (out) hi = mid;
+                else lo = mid;
+            }
+            wall.hit = true;
+            wall.u = hi;
+            wall.bound = upper ? -1 : -2;
+            return wall;
+        }
+    }
+    return wall;
+}
+
+__device__ __forceinline__ double sympl_phase_value(
+    double u, double nz, double mt, double omega,
+    double t_step_start, double dt_phys, double dtau,
+    double th0, double dth0, double th1, double dth1,
+    double ze0, double dze0, double ze1, double dze1)
+{
+    const double th = sympl_hermite_eval(u, th0, dth0, th1, dth1, dtau);
+    const double ze = sympl_hermite_eval(u, ze0, dze0, ze1, dze1, dtau);
+    const double t = t_step_start + u * dt_phys;
+    return nz * ze + mt * th - omega * t;
+}
+
+__device__ __forceinline__ void sympl_consider_event(
+    SymplEvent& best, double u, int type, double u_end,
+    double prev_u, int prev_type)
+{
+    if (!isfinite(u) || u < 0.0 || u > u_end) return;
+    if (u < prev_u) return;
+    if (u == prev_u && type <= prev_type) return;
+    if (!best.found || u < best.u
+        || (u == best.u && type < best.type)) {
+        best.found = true;
+        best.u = u;
+        best.type = type;
+    }
+}
+
+__device__ __forceinline__ SymplEvent sympl_next_event(
+    const double* __restrict__ phases, const double* __restrict__ n_zetas,
+    const double* __restrict__ m_thetas, const double* __restrict__ omegas,
+    const double* __restrict__ vpars, int n_phases, int n_vpars,
+    bool check_phases, bool check_vpars,
+    double prev_u, int prev_type, double u_end,
+    double t_step_start, double dt_phys, double dtau, double vnorm,
+    double th0, double dth0, double th1, double dth1,
+    double ze0, double dze0, double ze1, double dze1,
+    double vp0, double dvp0, double vp1, double dvp1)
+{
+    SymplEvent best{false, false, 0.0, 0};
+    const double two_pi = 2.0 * M_PI;
+    // Keep phase index k strictly below 2^52 so k is exact in float64.
+    // Note: phase timing resolution already degrades above |p| ~ 1e15 rad
+    // (ulp(p) >= 0.125 rad, reaching 4.0 rad near |k| = 4.5e15); any sub-ULP
+    // period collapse at u_hit is caught below and reported as stop_status -3.
+    constexpr long long k_safe_limit = 4500000000000000LL;
+
+    bool has_overflow = false;
+    double overflow_u = u_end + 1.0;
+    auto record_overflow = [&](double u_ov) {
+        if (!isfinite(u_ov) || u_ov < 0.0) u_ov = 0.0;
+        if (!has_overflow || u_ov < overflow_u) {
+            has_overflow = true;
+            overflow_u = u_ov;
+        }
+    };
+
+    if (check_phases && n_phases > 0) {
+        double dth_c1, dth_c2, dth_c3;
+        sympl_hermite_coeffs(th0, dth0, th1, dth1, dtau, dth_c1, dth_c2, dth_c3);
+        double dze_c1, dze_c2, dze_c3;
+        sympl_hermite_coeffs(ze0, dze0, ze1, dze1, dtau, dze_c1, dze_c2, dze_c3);
+
+        for (int i = 0; i < n_phases; ++i) {
+            const double phase = __ldg(phases + i);
+            const double nz = __ldg(n_zetas + i);
+            const double mt = __ldg(m_thetas + i);
+            const double omega = __ldg(omegas + i);
+
+            const double c1 = nz * dze_c1 + mt * dth_c1 - omega * dt_phys;
+            const double c2 = nz * dze_c2 + mt * dth_c2;
+            const double c3 = nz * dze_c3 + mt * dth_c3;
+            const SymplExtrema ex = sympl_cubic_extrema(
+                c1, c2, c3, 0.0, u_end);
+
+            for (int seg = 0; seg <= ex.n_roots; ++seg) {
+                const double u_a = sympl_seg_pt(ex, seg, 0.0, u_end);
+                const double u_b = sympl_seg_pt(ex, seg + 1, 0.0, u_end);
+                if (u_b <= u_a || u_b < prev_u
+                    || (u_b == prev_u && i <= prev_type)) {
+                    continue;
+                }
+                const double u_lo = (prev_u > u_a) ? prev_u : u_a;
+                const double p_a = sympl_phase_value(u_a, nz, mt, omega,
+                    t_step_start, dt_phys, dtau, th0, dth0, th1, dth1,
+                    ze0, dze0, ze1, dze1);
+                const double p_b = sympl_phase_value(u_b, nz, mt, omega,
+                    t_step_start, dt_phys, dtau, th0, dth0, th1, dth1,
+                    ze0, dze0, ze1, dze1);
+                const double p_lo = sympl_phase_value(u_lo, nz, mt, omega,
+                    t_step_start, dt_phys, dtau, th0, dth0, th1, dth1,
+                    ze0, dze0, ze1, dze1);
+                const double q_a = (p_a - phase) / two_pi;
+                const double q_b = (p_b - phase) / two_pi;
+                const double q_lo = (p_lo - phase) / two_pi;
+                if (!isfinite(p_a) || !isfinite(p_b) || !isfinite(p_lo)
+                    || !isfinite(q_a) || !isfinite(q_b) || !isfinite(q_lo)) {
+                    record_overflow(u_lo);
+                    break;
+                }
+                if (p_b == p_a) {
+                    if ((c1 != 0.0 || c2 != 0.0 || c3 != 0.0)
+                        && fabs(q_lo) >= static_cast<double>(k_safe_limit)) {
+                        record_overflow(u_lo);
+                        break;
+                    }
+                    continue;
+                }
+                if (fabs(q_lo) >= static_cast<double>(k_safe_limit)) {
+                    record_overflow(u_lo);
+                    break;
+                }
+                if (p_b > p_a) {
+                    const long long k0 = static_cast<long long>(floor(q_lo));
+                    bool plane_done = false;
+                    bool seg_exhausted = false;
+                    #pragma unroll 1
+                    for (int adj = 0; adj < 5; ++adj) {
+                        const long long k = k0 - 1 + adj;
+                        const double shift = static_cast<double>(k) * two_pi
+                            + phase;
+                        if (shift <= p_a) continue;
+                        if (shift > p_b) {
+                            seg_exhausted = true;
+                            break;
+                        }
+                        double lo = u_a, hi = u_b;
+                        #pragma unroll 1
+                        for (int it = 0; it < 120; ++it) {
+                            const double mid = 0.5 * (lo + hi);
+                            if (mid == lo || mid == hi) break;
+                            const double fm = sympl_phase_value(mid, nz, mt,
+                                omega, t_step_start, dt_phys, dtau, th0, dth0,
+                                th1, dth1, ze0, dze0, ze1, dze1) - shift;
+                            if (fm >= 0.0) hi = mid;
+                            else lo = mid;
+                        }
+                        const double u_hit = hi;
+                        if (u_hit < prev_u
+                            || (u_hit == prev_u && i <= prev_type)) {
+                            continue;
+                        }
+                        if (llabs(k) >= k_safe_limit) {
+                            record_overflow(u_hit);
+                            plane_done = true;
+                            break;
+                        }
+                        const double next_shift =
+                            static_cast<double>(k + 1) * two_pi + phase;
+                        if (next_shift <= p_b) {
+                            const double p_hit = sympl_phase_value(u_hit, nz,
+                                mt, omega, t_step_start, dt_phys, dtau, th0,
+                                dth0, th1, dth1, ze0, dze0, ze1, dze1);
+                            if (next_shift <= shift || p_hit >= next_shift) {
+                                record_overflow(u_hit);
+                                plane_done = true;
+                                break;
+                            }
+                        }
+                        sympl_consider_event(best, u_hit, i, u_end,
+                            prev_u, prev_type);
+                        plane_done = true;
+                        break;
+                    }
+                    if (!plane_done && !seg_exhausted) {
+                        record_overflow(u_lo);
+                        plane_done = true;
+                    }
+                    if (plane_done) break;
+                } else {
+                    const long long k0 = static_cast<long long>(ceil(q_lo));
+                    bool plane_done = false;
+                    bool seg_exhausted = false;
+                    #pragma unroll 1
+                    for (int adj = 0; adj < 5; ++adj) {
+                        const long long k = k0 + 1 - adj;
+                        const double shift = static_cast<double>(k) * two_pi
+                            + phase;
+                        if (shift >= p_a) continue;
+                        if (shift < p_b) {
+                            seg_exhausted = true;
+                            break;
+                        }
+                        double lo = u_a, hi = u_b;
+                        #pragma unroll 1
+                        for (int it = 0; it < 120; ++it) {
+                            const double mid = 0.5 * (lo + hi);
+                            if (mid == lo || mid == hi) break;
+                            const double fm = sympl_phase_value(mid, nz, mt,
+                                omega, t_step_start, dt_phys, dtau, th0, dth0,
+                                th1, dth1, ze0, dze0, ze1, dze1) - shift;
+                            if (fm <= 0.0) hi = mid;
+                            else lo = mid;
+                        }
+                        const double u_hit = hi;
+                        if (u_hit < prev_u
+                            || (u_hit == prev_u && i <= prev_type)) {
+                            continue;
+                        }
+                        if (llabs(k) >= k_safe_limit) {
+                            record_overflow(u_hit);
+                            plane_done = true;
+                            break;
+                        }
+                        const double next_shift =
+                            static_cast<double>(k - 1) * two_pi + phase;
+                        if (next_shift >= p_b) {
+                            const double p_hit = sympl_phase_value(u_hit, nz,
+                                mt, omega, t_step_start, dt_phys, dtau, th0,
+                                dth0, th1, dth1, ze0, dze0, ze1, dze1);
+                            if (next_shift >= shift || p_hit <= next_shift) {
+                                record_overflow(u_hit);
+                                plane_done = true;
+                                break;
+                            }
+                        }
+                        sympl_consider_event(best, u_hit, i, u_end,
+                            prev_u, prev_type);
+                        plane_done = true;
+                        break;
+                    }
+                    if (!plane_done && !seg_exhausted) {
+                        record_overflow(u_lo);
+                        plane_done = true;
+                    }
+                    if (plane_done) break;
+                }
+            }
+        }
+    }
+
+    const double vp_m0 = sympl_dmul_rn(dtau, dvp0);
+    const double vp_m1 = sympl_dmul_rn(dtau, dvp1);
+    if (check_vpars && n_vpars > 0
+        && !(vp0 == vp1 && vp_m0 == 0.0 && vp_m1 == 0.0)) {
+        const double vc1 = vp_m0;
+        double vc2, vc3;
+        sympl_hermite_coeffs_from_slopes(vp1 - vp0, vp_m0, vp_m1, vc2, vc3);
+        const SymplExtrema vp_ex = sympl_cubic_extrema(
+            vc1, vc2, vc3, 0.0, u_end);
+
+        for (int i = 0; i < n_vpars; ++i) {
+            const double target = __ldg(vpars + i);
+            const int ev_type = n_phases + i;
+            for (int seg = 0; seg <= vp_ex.n_roots; ++seg) {
+                const double u_a = sympl_seg_pt(vp_ex, seg, 0.0, u_end);
+                const double u_b = sympl_seg_pt(vp_ex, seg + 1, 0.0, u_end);
+                if (u_b <= u_a || u_b < prev_u
+                    || (u_b == prev_u && ev_type <= prev_type)) {
+                    continue;
+                }
+                const double dv_a = sympl_dmul_rn(sympl_hermite_eval(
+                    u_a, vp0, dvp0, vp1, dvp1, dtau), vnorm) - target;
+                const double dv_b = sympl_dmul_rn(sympl_hermite_eval(
+                    u_b, vp0, dvp0, vp1, dvp1, dtau), vnorm) - target;
+                if (!((dv_a > 0.0 && dv_b <= 0.0)
+                      || (dv_a < 0.0 && dv_b >= 0.0))) {
+                    continue;
+                }
+                double lo = u_a, hi = u_b;
+                const bool pos0 = (dv_a > 0.0);
+                #pragma unroll 1
+                for (int it = 0; it < 120; ++it) {
+                    const double mid = 0.5 * (lo + hi);
+                    if (mid == lo || mid == hi) break;
+                    const double vm = sympl_hermite_eval(
+                        mid, vp0, dvp0, vp1, dvp1, dtau);
+                    const double fm = sympl_dmul_rn(vm, vnorm) - target;
+                    if (pos0 ? (fm <= 0.0) : (fm >= 0.0)) hi = mid;
+                    else lo = mid;
+                }
+                const double u_hit = hi;
+                if (u_hit > prev_u
+                    || (u_hit == prev_u && ev_type > prev_type)) {
+                    sympl_consider_event(best, u_hit, ev_type, u_end,
+                        prev_u, prev_type);
+                    break;
+                }
+            }
+        }
+    }
+
+    if (has_overflow && (!best.found || overflow_u <= best.u)) {
+        best.found = false;
+        best.overflow = true;
+        best.u = overflow_u;
+        best.type = 0;
+    }
+    return best;
+}
+
+template <bool vacuum>
+__global__ __launch_bounds__(128, 1) void sympl_trace_kernel(
+    const double* __restrict__ quadpts, const double* __restrict__ psip_cells,
+    const double* __restrict__ stz_init, const double* __restrict__ vtang,
+    const double* __restrict__ tmax, const double* __restrict__ mu_in,
+    const double* __restrict__ phases, const double* __restrict__ n_zetas,
+    const double* __restrict__ m_thetas, const double* __restrict__ omegas,
+    const double* __restrict__ vpars,
+    double* __restrict__ endpoints, double* __restrict__ traj,
+    int* __restrict__ traj_counts, double* __restrict__ hits,
+    int* __restrict__ hit_counts, int* __restrict__ stop_status,
+    int* __restrict__ save_overflow, int* __restrict__ hit_overflow_out,
+    SymplConfig cfg, int nparticles)
+{
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= nparticles) return;
+
+    const double m = cfg.m;
+    const double q = cfg.q;
+    const double vtotal = cfg.vtotal;
+    const double roottol = cfg.roottol;
+
+    int hit_count = 0;
+    int save_count = 0;
+    int overflow = 0;
+    int hit_overflow = 0;
+    int status = 0;
+
+    const double s0 = __ldg(stz_init + 3 * p);
+    const double th0 = __ldg(stz_init + 3 * p + 1);
+    const double ze0 = __ldg(stz_init + 3 * p + 2);
+    const double vpar0 = fmin(vtotal, fmax(-vtotal, __ldg(vtang + p)));
+    const double tmax_p = __ldg(tmax + p);
+
+    SymplFieldVals f;
+    sympl_eval_field<vacuum>(quadpts, psip_cells, s0, th0, ze0, f);
+
+    double mu;
+    if (__ldg(mu_in + p) >= 0.0) {
+        mu = __ldg(mu_in + p);
+    } else {
+        const double vv = (vtotal * vtotal - vpar0 * vpar0)
+                        / (2.0 * f.modB);
+        mu = vv > 0.0 ? vv : 0.0;
+    }
+
+    const double vnorm = vtotal;
+    const double r0 = fabs(f.G) / f.modB;
+    const double tnorm = r0 * 2.0 * M_PI / vtotal;
+    const double vpar_n = vpar0 / vnorm;
+
+    auto write_init_row = [&]() {
+        if (!cfg.forget_exact_path) {
+            if (cfg.max_save_pts > 0) {
+                const size_t base = ((size_t)p * (size_t)cfg.max_save_pts) * 5u;
+                traj[base + 0] = 0.0;
+                traj[base + 1] = s0;
+                traj[base + 2] = th0;
+                traj[base + 3] = ze0;
+                traj[base + 4] = vpar0;
+                save_count = 1;
+            } else {
+                overflow = 1;
+            }
+        }
+    };
+
+    if (!isfinite(f.modB) || !(f.modB > 0.0) || !isfinite(f.G)
+        || !isfinite(r0) || !(r0 > 0.0) || !isfinite(tnorm)
+        || !(tnorm > 0.0) || !isfinite(mu) || !isfinite(vpar_n)
+        || !isfinite(tmax_p) || tmax_p < 0.0) {
+        write_init_row();
+        endpoints[5 * p + 0] = 0.0;
+        endpoints[5 * p + 1] = s0;
+        endpoints[5 * p + 2] = th0;
+        endpoints[5 * p + 3] = ze0;
+        endpoints[5 * p + 4] = vpar0;
+        hit_counts[p] = 0;
+        traj_counts[p] = save_count;
+        stop_status[p] = -3;
+        save_overflow[p] = overflow;
+        hit_overflow_out[p] = 0;
+        return;
+    }
+
+    const double dtau = cfg.dt / tnorm;
+    if (!isfinite(dtau) || !(dtau > 0.0)) {
+        write_init_row();
+        endpoints[5 * p + 0] = 0.0;
+        endpoints[5 * p + 1] = s0;
+        endpoints[5 * p + 2] = th0;
+        endpoints[5 * p + 3] = ze0;
+        endpoints[5 * p + 4] = vpar0;
+        hit_counts[p] = 0;
+        traj_counts[p] = save_count;
+        stop_status[p] = -3;
+        save_overflow[p] = overflow;
+        hit_overflow_out[p] = 0;
+        return;
+    }
+
+    double pzeta = (m * f.hzeta * vpar_n + q * f.Azeta / vnorm)
+                 / (m * vnorm * tnorm);
+    sympl_derivatives(f, pzeta, m, q, mu, vnorm, tnorm);
+    double ptheta_old = f.ptheta;
+
+    double y_prev[4] = {s0, th0, ze0, vpar_n};
+    double dy_prev[4];
+    sympl_rates(f, vnorm, tnorm, dy_prev);
+
+    double s_guess = s0;
+    double pz_guess = pzeta;
+    double pz_prev = pzeta;
+    long long step_idx = 0;
+    long long next_save_idx = 1;
+    double t_final = 0.0;
+    double t_last_saved = 0.0;
+
+    write_init_row();
+
+    bool stopped = false;
+    bool newton_err = false;
+    double y_final[4] = {s0, th0, ze0, vpar_n};
+
+    // Check initial radial wall before the first implicit solve so an
+    // already-met wall takes precedence over any Newton failure at t = 0.
+    if (tmax_p > 0.0 && (s0 >= cfg.s_max || s0 <= cfg.s_min)) {
+        const int bound = (s0 >= cfg.s_max) ? -1 : -2;
+        if (cfg.max_hits > 0 && hit_count < cfg.max_hits) {
+            double* row = hits
+                + ((size_t)p * (size_t)cfg.max_hits + (size_t)hit_count) * 6u;
+            row[0] = 0.0;
+            row[1] = static_cast<double>(bound);
+            row[2] = s0;
+            row[3] = th0;
+            row[4] = ze0;
+            row[5] = vpar0;
+            ++hit_count;
+        } else if (!cfg.stop_on_max_hits && cfg.max_hits > 0) {
+            hit_overflow = 1;
+        }
+        stopped = true;
+        status = bound;
+    }
+
+    while (!stopped && t_final < tmax_p) {
+        const double t_step_start = static_cast<double>(step_idx) * cfg.dt;
+        const double t_step_end = static_cast<double>(step_idx + 1) * cfg.dt;
+        if (!(t_step_end > t_step_start)) {
+            newton_err = true;
+            status = -3;
+            break;
+        }
+        const bool last_step = (t_step_end >= tmax_p);
+        const double u_end = last_step
+            ? fmin(1.0, fmax(0.0, (tmax_p - t_step_start) / cfg.dt)) : 1.0;
+
+        double s_new = s_guess;
+        double pz_new = pz_guess;
+        if (!sympl_newton<vacuum>(quadpts, psip_cells, y_prev[1], y_prev[2],
+                ptheta_old, pz_prev, dtau, m, q, mu, vnorm, tnorm, roottol,
+                s_new, pz_new)) {
+            newton_err = true;
+            status = -3;
+            break;
+        }
+
+        // Explicit angle update at (s_new, theta_old, zeta_old, pzeta_new).
+        SymplFieldVals f_ang;
+        sympl_eval_field<vacuum>(quadpts, psip_cells, s_new, y_prev[1],
+            y_prev[2], f_ang);
+        sympl_derivatives(f_ang, pz_new, m, q, mu, vnorm, tnorm);
+        const double dthdtau = f_ang.dH[0] / f_ang.dptheta[0];
+        const double th_new = y_prev[1] + dtau * dthdtau;
+        const double ze_new = y_prev[2] + dtau
+            * (f_ang.vpar * tnorm * vnorm - dthdtau * f_ang.htheta)
+            / f_ang.hzeta;
+        if (!isfinite(th_new) || !isfinite(ze_new)) {
+            newton_err = true;
+            status = -3;
+            break;
+        }
+
+        // End-of-step state and derivatives for the C1 dense output.
+        SymplFieldVals f_cur;
+        sympl_eval_field<vacuum>(quadpts, psip_cells, s_new, th_new, ze_new,
+            f_cur);
+        sympl_derivatives(f_cur, pz_new, m, q, mu, vnorm, tnorm);
+        double y_cur[4] = {s_new, th_new, ze_new, f_cur.vpar};
+        double dy_cur[4];
+        sympl_rates(f_cur, vnorm, tnorm, dy_cur);
+
+        if (!isfinite(s_new) || !isfinite(th_new) || !isfinite(ze_new)
+            || !isfinite(y_cur[3]) || !isfinite(dy_cur[0])
+            || !isfinite(dy_cur[1]) || !isfinite(dy_cur[2])
+            || !isfinite(dy_cur[3])) {
+            newton_err = true;
+            status = -3;
+            break;
+        }
+
+        // Capture everything the predictor and the next residual need so the
+        // full field evaluation dies before the event search.
+        const double pred_s_rate = dy_cur[0];
+        const double pred_pz_rate = -f_cur.dH[2]
+            + f_cur.dH[0] * f_cur.dptheta[2] / f_cur.dptheta[0];
+        const double ptheta_cur = f_cur.ptheta;
+
+        const bool events_enabled = (cfg.max_hits > 0 || cfg.phases_stop
+            || cfg.vpars_stop) && (cfg.n_phases > 0 || cfg.n_vpars > 0);
+
+        SymplWall wall = sympl_find_wall(y_prev[0], dy_prev[0], y_cur[0],
+            dy_cur[0], dtau, u_end, cfg.s_min, cfg.s_max);
+        const bool have_wall = wall.hit && wall.u <= u_end;
+        const double wall_u = have_wall ? wall.u : 2.0;
+
+        double u_stop = u_end;
+        int step_status = 0;
+        bool step_stopped = false;
+
+        if (events_enabled) {
+            double prev_u = -1.0;
+            int prev_type = -1;
+            const double u_search_end = have_wall ? wall_u : u_end;
+            while (true) {
+                const bool can_record_hits = (cfg.max_hits > 0 && !hit_overflow);
+                const bool check_phases = cfg.phases_stop || can_record_hits;
+                const bool check_vpars = cfg.vpars_stop || can_record_hits;
+                if (!check_phases && !check_vpars) break;
+                SymplEvent ev = sympl_next_event(phases, n_zetas, m_thetas,
+                    omegas, vpars, cfg.n_phases, cfg.n_vpars, check_phases,
+                    check_vpars, prev_u,
+                    prev_type, u_search_end, t_step_start, cfg.dt, dtau, vnorm,
+                    y_prev[1], dy_prev[1], y_cur[1], dy_cur[1],
+                    y_prev[2], dy_prev[2], y_cur[2], dy_cur[2],
+                    y_prev[3], dy_prev[3], y_cur[3], dy_cur[3]);
+                if (ev.overflow) {
+                    if (have_wall && wall_u <= ev.u) break;
+                    newton_err = true;
+                    status = -3;
+                    break;
+                }
+                if (!ev.found) break;
+                if (have_wall && wall_u <= ev.u) break;
+
+                const bool is_phase = ev.type < cfg.n_phases;
+                const bool flag_stop = is_phase ? cfg.phases_stop
+                                                : cfg.vpars_stop;
+                if (cfg.max_hits > 0 && hit_count < cfg.max_hits) {
+                    const double u = ev.u;
+                    const double t_hit = t_step_start + u * cfg.dt;
+                    const double sh = sympl_hermite_eval(u, y_prev[0],
+                        dy_prev[0], y_cur[0], dy_cur[0], dtau);
+                    const double thh = sympl_hermite_eval(u, y_prev[1],
+                        dy_prev[1], y_cur[1], dy_cur[1], dtau);
+                    const double zeh = sympl_hermite_eval(u, y_prev[2],
+                        dy_prev[2], y_cur[2], dy_cur[2], dtau);
+                    const double vph = sympl_hermite_eval(u, y_prev[3],
+                        dy_prev[3], y_cur[3], dy_cur[3], dtau) * vnorm;
+                    double* row = hits
+                        + ((size_t)p * (size_t)cfg.max_hits + (size_t)hit_count)
+                          * 6u;
+                    row[0] = t_hit;
+                    row[1] = static_cast<double>(ev.type);
+                    row[2] = sh;
+                    row[3] = thh;
+                    row[4] = zeh;
+                    row[5] = vph;
+                    ++hit_count;
+                    if (cfg.stop_on_max_hits && hit_count >= cfg.max_hits) {
+                        step_stopped = true;
+                        step_status = 1;
+                        u_stop = u;
+                        break;
+                    }
+                } else if (!cfg.stop_on_max_hits && cfg.max_hits > 0) {
+                    hit_overflow = 1;
+                    if (!cfg.phases_stop && !cfg.vpars_stop) {
+                        break;
+                    }
+                }
+                if (flag_stop) {
+                    step_stopped = true;
+                    step_status = 1;
+                    u_stop = ev.u;
+                    break;
+                }
+                prev_u = ev.u;
+                prev_type = ev.type;
+            }
+            if (newton_err) {
+                break;
+            }
+        }
+
+        if (!step_stopped && have_wall) {
+            if (cfg.max_hits > 0 && hit_count < cfg.max_hits) {
+                const double u = wall_u;
+                const double t_hit = t_step_start + u * cfg.dt;
+                const double sh = sympl_hermite_eval(u, y_prev[0], dy_prev[0],
+                    y_cur[0], dy_cur[0], dtau);
+                const double thh = sympl_hermite_eval(u, y_prev[1], dy_prev[1],
+                    y_cur[1], dy_cur[1], dtau);
+                const double zeh = sympl_hermite_eval(u, y_prev[2], dy_prev[2],
+                    y_cur[2], dy_cur[2], dtau);
+                const double vph = sympl_hermite_eval(u, y_prev[3], dy_prev[3],
+                    y_cur[3], dy_cur[3], dtau) * vnorm;
+                double* row = hits
+                    + ((size_t)p * (size_t)cfg.max_hits + (size_t)hit_count)
+                      * 6u;
+                row[0] = t_hit;
+                row[1] = static_cast<double>(wall.bound);
+                row[2] = sh;
+                row[3] = thh;
+                row[4] = zeh;
+                row[5] = vph;
+                ++hit_count;
+            } else if (!cfg.stop_on_max_hits && cfg.max_hits > 0) {
+                hit_overflow = 1;
+            }
+            step_stopped = true;
+            step_status = wall.bound;
+            u_stop = wall_u;
+        }
+
+        const double t_valid_end = step_stopped
+            ? (t_step_start + u_stop * cfg.dt)
+            : (last_step ? tmax_p : t_step_end);
+
+        if (!cfg.forget_exact_path && overflow == 0) {
+            while (true) {
+                const double t_save = static_cast<double>(next_save_idx)
+                    * cfg.dt_save;
+                if (!(t_save > t_last_saved)) {
+                    overflow = 1;
+                    break;
+                }
+                if (t_save > t_valid_end) {
+                    break;
+                }
+                if (save_count >= cfg.max_save_pts) {
+                    overflow = 1;
+                    break;
+                }
+                double u = (t_save - t_step_start) / cfg.dt;
+                if (u < 0.0) u = 0.0;
+                if (u > 1.0) u = 1.0;
+                const size_t base = ((size_t)p * (size_t)cfg.max_save_pts
+                                   + (size_t)save_count) * 5u;
+                traj[base + 0] = t_save;
+                traj[base + 1] = sympl_hermite_eval(u, y_prev[0],
+                    dy_prev[0], y_cur[0], dy_cur[0], dtau);
+                traj[base + 2] = sympl_hermite_eval(u, y_prev[1],
+                    dy_prev[1], y_cur[1], dy_cur[1], dtau);
+                traj[base + 3] = sympl_hermite_eval(u, y_prev[2],
+                    dy_prev[2], y_cur[2], dy_cur[2], dtau);
+                traj[base + 4] = sympl_hermite_eval(u, y_prev[3],
+                    dy_prev[3], y_cur[3], dy_cur[3], dtau) * vnorm;
+                ++save_count;
+                t_last_saved = t_save;
+                ++next_save_idx;
+            }
+        }
+
+        const double u_final = u_stop;
+        y_final[0] = sympl_hermite_eval(u_final, y_prev[0], dy_prev[0],
+            y_cur[0], dy_cur[0], dtau);
+        y_final[1] = sympl_hermite_eval(u_final, y_prev[1], dy_prev[1],
+            y_cur[1], dy_cur[1], dtau);
+        y_final[2] = sympl_hermite_eval(u_final, y_prev[2], dy_prev[2],
+            y_cur[2], dy_cur[2], dtau);
+        y_final[3] = sympl_hermite_eval(u_final, y_prev[3], dy_prev[3],
+            y_cur[3], dy_cur[3], dtau);
+
+        t_final = t_valid_end;
+        stopped = step_stopped;
+        status = step_status;
+        ++step_idx;
+
+        if (stopped || last_step) {
+            break;
+        }
+
+        y_prev[0] = y_cur[0];
+        y_prev[1] = y_cur[1];
+        y_prev[2] = y_cur[2];
+        y_prev[3] = y_cur[3];
+        dy_prev[0] = dy_cur[0];
+        dy_prev[1] = dy_cur[1];
+        dy_prev[2] = dy_cur[2];
+        dy_prev[3] = dy_cur[3];
+        pz_prev = pz_new;
+        ptheta_old = ptheta_cur;
+
+        if (cfg.predictor_step) {
+            s_guess = s_new + dtau * pred_s_rate;
+            pz_guess = pz_new + dtau * pred_pz_rate;
+        } else {
+            s_guess = s_new;
+            pz_guess = pz_new;
+        }
+    }
+
+    if (newton_err) {
+        y_final[0] = y_prev[0];
+        y_final[1] = y_prev[1];
+        y_final[2] = y_prev[2];
+        y_final[3] = y_prev[3];
+    }
+
+    if (!cfg.forget_exact_path && !newton_err) {
+        const bool need_final = (t_final > t_last_saved);
+        if (need_final) {
+            if (save_count < cfg.max_save_pts) {
+                const size_t base = ((size_t)p * (size_t)cfg.max_save_pts
+                                   + (size_t)save_count) * 5u;
+                traj[base + 0] = t_final;
+                traj[base + 1] = y_final[0];
+                traj[base + 2] = y_final[1];
+                traj[base + 3] = y_final[2];
+                traj[base + 4] = y_final[3] * vnorm;
+                ++save_count;
+            } else {
+                overflow = 1;
+            }
+        } else if (stopped && save_count > 0 && t_final == t_last_saved) {
+            const size_t base = ((size_t)p * (size_t)cfg.max_save_pts
+                               + (size_t)(save_count - 1)) * 5u;
+            traj[base + 0] = t_final;
+            traj[base + 1] = y_final[0];
+            traj[base + 2] = y_final[1];
+            traj[base + 3] = y_final[2];
+            traj[base + 4] = y_final[3] * vnorm;
+        }
+    }
+
+    endpoints[5 * p + 0] = t_final;
+    endpoints[5 * p + 1] = y_final[0];
+    endpoints[5 * p + 2] = y_final[1];
+    endpoints[5 * p + 3] = y_final[2];
+    endpoints[5 * p + 4] = y_final[3] * vnorm;
+    hit_counts[p] = hit_count;
+    traj_counts[p] = save_count;
+    stop_status[p] = status;
+    save_overflow[p] = overflow;
+    hit_overflow_out[p] = hit_overflow;
+}
+
+static void upload_sympl_grid(DeviceInterpolantTable<double> const& table)
+{
+    double ext[3][4];
+    const double* ranges[3] = {table.x1_range(), table.x2_range(), table.x3_range()};
+    for (int d = 0; d < 3; ++d) {
+        for (int i = 0; i < 3; ++i) ext[d][i] = ranges[d][i];
+        ext[d][3] = (ext[d][2] - 1.0) / (ext[d][1] - ext[d][0]);
+    }
+    double grid_ranges[12];
+    for (int d = 0; d < 3; ++d) {
+        for (int i = 0; i < 4; ++i) grid_ranges[4 * d + i] = ext[d][i];
+    }
+    upload_grid_ranges(grid_ranges);
+    const int n_x2 = table.n_x2();
+    const int n_x3 = table.n_x3();
+    const int n_x23 = 64 * table.n_x1() * n_x2 * n_x3;
+    cuda_throw(cudaMemcpyToSymbol(n_x2_d, &n_x2, sizeof(int)), "cudaMemcpyToSymbol(n_x2_d)");
+    cuda_throw(cudaMemcpyToSymbol(n_x3_d, &n_x3, sizeof(int)), "cudaMemcpyToSymbol(n_x3_d)");
+    cuda_throw(cudaMemcpyToSymbol(n_x23_d, &n_x23, sizeof(int)), "cudaMemcpyToSymbol(n_x23_d)");
+    const unsigned int flux_1d_mask = table.flux_1d_mask();
+    cuda_throw(cudaMemcpyToSymbol(flux_1d_mask_d, &flux_1d_mask, sizeof(unsigned int)),
+        "cudaMemcpyToSymbol(flux_1d_mask_d)");
+}
+
+static SymplArrays empty_sympl_arrays(int nparticles, int64_t max_hits,
+    int64_t max_save_pts, bool forget_exact_path)
+{
+    const py::ssize_t np = static_cast<py::ssize_t>(nparticles);
+    const py::ssize_t nh = static_cast<py::ssize_t>(max_hits);
+    const py::ssize_t ns = forget_exact_path ? 0
+        : static_cast<py::ssize_t>(max_save_pts);
+    py::array_t<double> endpoints({np, static_cast<py::ssize_t>(5)});
+    py::array_t<double> traj({np, ns, static_cast<py::ssize_t>(5)});
+    py::array_t<int> traj_counts(np);
+    py::array_t<double> hits({np, nh, static_cast<py::ssize_t>(6)});
+    py::array_t<int> hit_counts(np);
+    py::array_t<int> stop_status(np);
+    py::array_t<int> save_overflow(np);
+    py::array_t<int> hit_overflow(np);
+    return SymplArrays(endpoints, traj, traj_counts, hits, hit_counts,
+        stop_status, save_overflow, hit_overflow);
+}
+
+struct SymplValidated {
+    int n_x1 = 0;
+    int max_hits = 0;
+    int max_save_pts = 0;
+};
+
+static SymplValidated validate_sympl_inputs(
+    py::array_t<double> const& srange, py::array_t<double> const& psip_cells,
+    py::array_t<double> const& stz_init, double m, double q, double vtotal,
+    py::array_t<double> const& vtang, py::array_t<double> const& tmax,
+    double dt, double roottol, double dt_save, py::array_t<double> const& mu_in,
+    double psi0, int nparticles, const vector<double>& phases,
+    const vector<double>& n_zetas, const vector<double>& m_thetas,
+    const vector<double>& omegas, const vector<double>& vpars,
+    int64_t max_hits, double s_min, double s_max, bool vpars_stop,
+    int64_t max_save_pts)
+{
+    if (nparticles < 0) {
+        throw std::invalid_argument("nparticles must be non-negative");
+    }
+    if (nparticles > std::numeric_limits<int>::max() / 8) {
+        throw std::invalid_argument("nparticles exceeds 32-bit kernel indexing");
+    }
+    if (!std::isfinite(m) || !(m > 0.0)) {
+        throw std::invalid_argument("m must be finite and positive");
+    }
+    if (!std::isfinite(q) || q == 0.0) {
+        throw std::invalid_argument("q must be finite and non-zero");
+    }
+    if (!std::isfinite(vtotal) || !(vtotal > 0.0)) {
+        throw std::invalid_argument("vtotal must be finite and positive");
+    }
+    if (!std::isfinite(dt) || !(dt > 0.0)) {
+        throw std::invalid_argument("dt must be finite and positive");
+    }
+    if (!std::isfinite(roottol) || !(roottol > 0.0)) {
+        throw std::invalid_argument("roottol must be finite and positive");
+    }
+    if (!std::isfinite(dt_save) || !(dt_save > 0.0)) {
+        throw std::invalid_argument("dt_save must be finite and positive");
+    }
+    if (!std::isfinite(psi0) || psi0 == 0.0) {
+        throw std::invalid_argument("psi0 must be finite and non-zero");
+    }
+    if (!std::isfinite(1.0 / (psi0 * q))) {
+        throw std::invalid_argument("1 / (psi0 * q) must be finite");
+    }
+    if (!std::isfinite(s_min) || !std::isfinite(s_max)
+        || s_min < 0.0 || s_max > 1.0 || !(s_min < s_max)) {
+        throw std::invalid_argument(
+            "s_min and s_max must be finite with 0 <= s_min < s_max <= 1");
+    }
+    if (max_hits < 0 || max_hits > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("max_hits must be in [0, INT_MAX]");
+    }
+    if (max_save_pts < 0
+        || max_save_pts > std::numeric_limits<int>::max() / 5) {
+        throw std::invalid_argument("max_save_pts must be in [0, INT_MAX/5]");
+    }
+    if (phases.size() != n_zetas.size() || phases.size() != m_thetas.size()
+        || phases.size() != omegas.size()) {
+        throw std::invalid_argument(
+            "phases, n_zetas, m_thetas and omegas must have matching lengths");
+    }
+    if (vpars_stop && vpars.empty()) {
+        throw std::invalid_argument(
+            "No vpars provided for the vpar stopping criterion");
+    }
+    auto require_finite = [](const vector<double>& values, const char* name) {
+        for (double v : values) {
+            if (!std::isfinite(v)) {
+                throw std::invalid_argument(std::string(name)
+                    + " must hold finite values");
+            }
+        }
+    };
+    require_finite(phases, "phases");
+    require_finite(n_zetas, "n_zetas");
+    require_finite(m_thetas, "m_thetas");
+    require_finite(omegas, "omegas");
+    require_finite(vpars, "vpars");
+    if (phases.size() > static_cast<size_t>(std::numeric_limits<int>::max())
+        || vpars.size() > static_cast<size_t>(std::numeric_limits<int>::max())
+        || phases.size()
+               > static_cast<size_t>(std::numeric_limits<int>::max())
+                 - vpars.size()) {
+        throw std::invalid_argument("too many phase or vpar planes");
+    }
+
+    SymplValidated out;
+    double srange_ext[3];
+    out.n_x1 = read_grid_range(srange, srange_ext, "srange");
+    if (psip_cells.ndim() != 2 || psip_cells.shape(0) != out.n_x1
+        || psip_cells.shape(1) != 4) {
+        throw std::invalid_argument("psip_cells must have shape (n_x1, 4)");
+    }
+    require_buffer(psip_cells, 4u * static_cast<size_t>(out.n_x1),
+        "psip_cells", " must hold exactly 4*n_x1 finite values");
+    validate_wba_cell_buffer(psip_cells, out.n_x1, "psip_cells");
+
+    const size_t n = static_cast<size_t>(nparticles);
+    const py::ssize_t np = static_cast<py::ssize_t>(nparticles);
+    if (stz_init.ndim() != 2 || stz_init.shape(1) != 3
+        || stz_init.shape(0) != np) {
+        throw std::invalid_argument("stz_init must have shape (nparticles, 3)");
+    }
+    if (vtang.ndim() != 1 || vtang.shape(0) != np) {
+        throw std::invalid_argument("vtang must have shape (nparticles,)");
+    }
+    if (tmax.ndim() != 1 || tmax.shape(0) != np) {
+        throw std::invalid_argument("tmax must have shape (nparticles,)");
+    }
+    if (mu_in.ndim() != 1 || mu_in.shape(0) != np) {
+        throw std::invalid_argument("mu_in must have shape (nparticles,)");
+    }
+    require_buffer(stz_init, 3u * n, "stz_init",
+        " must hold at least 3*nparticles elements");
+    require_buffer(vtang, n, "vtang", " must have at least one entry per particle");
+    require_buffer(tmax, n, "tmax", " must have at least one entry per particle");
+    require_buffer(mu_in, n, "mu_in", " must have at least one entry per particle");
+    validate_wba_finite_values(stz_init, 3u * n, "stz_init");
+    validate_wba_finite_values(vtang, n, "vtang");
+    {
+        py::buffer_info info = vtang.request();
+        const unsigned char* bytes =
+            static_cast<const unsigned char*>(info.ptr);
+        const double vtang_limit = vtotal
+            * (1.0 + 4.0 * std::numeric_limits<double>::epsilon());
+        for (size_t i = 0; i < n; ++i) {
+            double val;
+            std::memcpy(&val, bytes + i * sizeof(double), sizeof(double));
+            if (std::fabs(val) > vtang_limit) {
+                throw std::invalid_argument(
+                    "|vtang| must not exceed vtotal, else mu is negative");
+            }
+        }
+    }
+    validate_wba_finite_values(tmax, n, "tmax", true);
+    validate_wba_finite_values(mu_in, n, "mu_in");
+
+    out.max_hits = static_cast<int>(max_hits);
+    out.max_save_pts = static_cast<int>(max_save_pts);
+    checked_mul_size(checked_mul_size(n, static_cast<size_t>(5)),
+        sizeof(double));
+    checked_mul_size(
+        checked_mul_size(checked_mul_size(n, static_cast<size_t>(out.max_hits)),
+            static_cast<size_t>(6)),
+        sizeof(double));
+    checked_mul_size(
+        checked_mul_size(
+            checked_mul_size(n, static_cast<size_t>(out.max_save_pts)),
+            static_cast<size_t>(5)),
+        sizeof(double));
+    return out;
+}
+
+static bool sympl_launch_needed(DeviceInterpolantTable<double> const& table,
+    py::array_t<double> const& srange, py::array_t<double> const& trange,
+    py::array_t<double> const& zrange, int ncols, int nparticles)
+{
+    if (nparticles < 0) {
+        throw std::invalid_argument("nparticles must be non-negative");
+    }
+    if (nparticles > std::numeric_limits<int>::max() / 8) {
+        throw std::invalid_argument("nparticles exceeds 32-bit kernel indexing");
+    }
+    table.check_compatible(srange, trange, zrange, ncols, nparticles > 0);
+    return nparticles > 0;
+}
+
+static SymplArrays sympl_gpu_tracing_launch(
+    DeviceInterpolantTable<double> const& table,
+    py::array_t<double> psip_cells,
+    py::array_t<double> stz_init, double m, double q, double vtotal,
+    py::array_t<double> vtang, py::array_t<double> tmax, double dt,
+    double roottol, double dt_save, py::array_t<double> mu_in, double psi0,
+    int nparticles, const vector<double>& phases,
+    const vector<double>& n_zetas, const vector<double>& m_thetas,
+    const vector<double>& omegas, const vector<double>& vpars,
+    int64_t max_hits, double s_min, double s_max, bool phases_stop,
+    bool vpars_stop, bool vacuum, bool forget_exact_path,
+    bool predictor_step, int64_t max_save_pts, bool stop_on_max_hits,
+    SymplValidated const& v)
+{
+    const int n_phases = static_cast<int>(phases.size());
+    const int n_vpars = static_cast<int>(vpars.size());
+    const size_t n = static_cast<size_t>(nparticles);
+    if (v.max_hits > 0 || (!forget_exact_path && v.max_save_pts > 0)) {
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess
+            && total_bytes > 0) {
+            const size_t per_particle_hits_bytes = checked_mul_size(
+                checked_mul_size(static_cast<size_t>(v.max_hits),
+                    static_cast<size_t>(6)),
+                sizeof(double));
+            if (per_particle_hits_bytes > total_bytes) {
+                throw std::invalid_argument(
+                    "max_hits requires more device memory per particle than "
+                    "total GPU VRAM");
+            }
+            if (!forget_exact_path && v.max_save_pts > 0) {
+                const size_t per_particle_save_bytes = checked_mul_size(
+                    checked_mul_size(static_cast<size_t>(v.max_save_pts),
+                        static_cast<size_t>(5)),
+                    sizeof(double));
+                if (per_particle_save_bytes > total_bytes) {
+                    throw std::invalid_argument(
+                        "max_save_pts requires more device memory per particle "
+                        "than total GPU VRAM");
+                }
+                if (per_particle_save_bytes
+                    > total_bytes - per_particle_hits_bytes) {
+                    throw std::invalid_argument(
+                        "max_hits and max_save_pts combined require more "
+                        "device memory per particle than total GPU VRAM");
+                }
+            }
+        }
+    }
+    SymplConfig cfg{};
+    cfg.m = m;
+    cfg.q = q;
+    cfg.vtotal = vtotal;
+    cfg.psi0 = psi0;
+    cfg.dt = dt;
+    cfg.dt_save = dt_save;
+    cfg.roottol = roottol;
+    cfg.s_min = s_min;
+    cfg.s_max = s_max;
+    cfg.max_hits = v.max_hits;
+    cfg.max_save_pts = v.max_save_pts;
+    cfg.n_phases = n_phases;
+    cfg.n_vpars = n_vpars;
+    cfg.phases_stop = phases_stop;
+    cfg.vpars_stop = vpars_stop;
+    cfg.forget_exact_path = forget_exact_path;
+    cfg.predictor_step = predictor_step;
+    cfg.stop_on_max_hits = stop_on_max_hits;
+
+    upload_sympl_grid(table);
+    upload_psi0(psi0, q, true);
+    cuda_throw(cudaMemcpyToSymbol(mass_d, &m, sizeof(double)),
+        "cudaMemcpyToSymbol(mass_d)");
+    cuda_throw(cudaMemcpyToSymbol(charge_d, &q, sizeof(double)),
+        "cudaMemcpyToSymbol(charge_d)");
+
+    LaunchDeviceBuffer<double> psip_d;
+    psip_d.upload(static_cast<const double*>(psip_cells.request().ptr),
+        4u * static_cast<size_t>(v.n_x1), "uploading psip_cells_d");
+
+    LaunchDeviceBuffer<double> stz_d, vtang_d, tmax_d, mu_d;
+    stz_d.upload(static_cast<const double*>(stz_init.request().ptr), 3u * n,
+        "uploading stz_init_d");
+    vtang_d.upload(static_cast<const double*>(vtang.request().ptr), n,
+        "uploading vtang_d");
+    tmax_d.upload(static_cast<const double*>(tmax.request().ptr), n,
+        "uploading tmax_d");
+    mu_d.upload(static_cast<const double*>(mu_in.request().ptr), n,
+        "uploading mu_in_d");
+
+    LaunchDeviceBuffer<double> phases_d, n_zetas_d, m_thetas_d, omegas_d, vpars_d;
+    if (n_phases > 0) {
+        constexpr double two_pi = 2.0 * M_PI;
+        vector<double> phases_reduced(phases.size());
+        for (size_t i = 0; i < phases.size(); ++i) {
+            double ph = std::fmod(phases[i], two_pi);
+            if (ph < 0.0) ph += two_pi;
+            if (ph >= two_pi) ph = 0.0;
+            phases_reduced[i] = ph;
+        }
+        phases_d.upload(phases_reduced.data(), static_cast<size_t>(n_phases),
+            "uploading phases_d");
+        n_zetas_d.upload(n_zetas.data(), static_cast<size_t>(n_phases),
+            "uploading n_zetas_d");
+        m_thetas_d.upload(m_thetas.data(), static_cast<size_t>(n_phases),
+            "uploading m_thetas_d");
+        omegas_d.upload(omegas.data(), static_cast<size_t>(n_phases),
+            "uploading omegas_d");
+    }
+    if (n_vpars > 0) {
+        vpars_d.upload(vpars.data(), static_cast<size_t>(n_vpars),
+            "uploading vpars_d");
+    }
+
+    const size_t n_endpoints = checked_mul_size(n, static_cast<size_t>(5));
+    LaunchDeviceBuffer<double> endpoints_d, traj_d, hits_d;
+    LaunchDeviceBuffer<int> traj_counts_d, hit_counts_d, stop_status_d,
+        save_overflow_d, hit_overflow_d;
+
+    endpoints_d.allocate(n_endpoints, "cudaMalloc(endpoints_d)");
+    traj_counts_d.allocate(n, "cudaMalloc(traj_counts_d)");
+    hit_counts_d.allocate(n, "cudaMalloc(hit_counts_d)");
+    stop_status_d.allocate(n, "cudaMalloc(stop_status_d)");
+    save_overflow_d.allocate(n, "cudaMalloc(save_overflow_d)");
+    hit_overflow_d.allocate(n, "cudaMalloc(hit_overflow_d)");
+    cuda_throw(cudaMemset(hit_counts_d.get(), 0, n * sizeof(int)),
+        "cudaMemset(hit_counts_d)");
+
+    if (!forget_exact_path && v.max_save_pts > 0) {
+        const size_t traj_count = checked_mul_size(
+            checked_mul_size(n, static_cast<size_t>(v.max_save_pts)),
+            static_cast<size_t>(5));
+        traj_d.allocate(traj_count, "cudaMalloc(traj_d)");
+        cuda_throw(cudaMemset(traj_d.get(), 0, traj_count * sizeof(double)),
+            "cudaMemset(traj_d)");
+    }
+    if (v.max_hits > 0) {
+        const size_t hits_count = checked_mul_size(
+            checked_mul_size(n, static_cast<size_t>(v.max_hits)),
+            static_cast<size_t>(6));
+        hits_d.allocate(hits_count, "cudaMalloc(hits_d)");
+        cuda_throw(cudaMemset(hits_d.get(), 0, hits_count * sizeof(double)),
+            "cudaMemset(hits_d)");
+    }
+
+    const int nthreads = 128;
+    const int nblocks = static_cast<int>((n + nthreads - 1) / nthreads);
+    if (vacuum) {
+        sympl_trace_kernel<true><<<nblocks, nthreads>>>(table.data(),
+            psip_d.get(), stz_d.get(), vtang_d.get(), tmax_d.get(), mu_d.get(),
+            phases_d.get(), n_zetas_d.get(), m_thetas_d.get(), omegas_d.get(),
+            vpars_d.get(), endpoints_d.get(), traj_d.get(),
+            traj_counts_d.get(), hits_d.get(), hit_counts_d.get(),
+            stop_status_d.get(), save_overflow_d.get(), hit_overflow_d.get(),
+            cfg, nparticles);
+    } else {
+        sympl_trace_kernel<false><<<nblocks, nthreads>>>(table.data(),
+            psip_d.get(), stz_d.get(), vtang_d.get(), tmax_d.get(), mu_d.get(),
+            phases_d.get(), n_zetas_d.get(), m_thetas_d.get(), omegas_d.get(),
+            vpars_d.get(), endpoints_d.get(), traj_d.get(),
+            traj_counts_d.get(), hits_d.get(), hit_counts_d.get(),
+            stop_status_d.get(), save_overflow_d.get(), hit_overflow_d.get(),
+            cfg, nparticles);
+    }
+    cuda_throw(cudaPeekAtLastError(), "sympl_trace_kernel launch");
+
+    const py::ssize_t np = static_cast<py::ssize_t>(nparticles);
+    const py::ssize_t ns = forget_exact_path ? 0
+        : static_cast<py::ssize_t>(v.max_save_pts);
+    py::array_t<double> endpoints({np, static_cast<py::ssize_t>(5)});
+    py::array_t<double> traj({np, ns, static_cast<py::ssize_t>(5)});
+    py::array_t<int> traj_counts(np);
+    py::array_t<double> hits({np, static_cast<py::ssize_t>(v.max_hits),
+                              static_cast<py::ssize_t>(6)});
+    py::array_t<int> hit_counts(np);
+    py::array_t<int> stop_status(np);
+    py::array_t<int> save_overflow(np);
+    py::array_t<int> hit_overflow(np);
+
+    cuda_throw(cudaMemcpy(endpoints.mutable_data(), endpoints_d.get(),
+        n_endpoints * sizeof(double), cudaMemcpyDeviceToHost),
+        "cudaMemcpy(endpoints)");
+    if (traj_d.get() != nullptr) {
+        const size_t traj_count = checked_mul_size(
+            checked_mul_size(n, static_cast<size_t>(v.max_save_pts)),
+            static_cast<size_t>(5));
+        cuda_throw(cudaMemcpy(traj.mutable_data(), traj_d.get(),
+            traj_count * sizeof(double), cudaMemcpyDeviceToHost),
+            "cudaMemcpy(traj)");
+    }
+    cuda_throw(cudaMemcpy(traj_counts.mutable_data(), traj_counts_d.get(),
+        n * sizeof(int), cudaMemcpyDeviceToHost), "cudaMemcpy(traj_counts)");
+    if (hits_d.get() != nullptr) {
+        const size_t hits_count = checked_mul_size(
+            checked_mul_size(n, static_cast<size_t>(v.max_hits)),
+            static_cast<size_t>(6));
+        cuda_throw(cudaMemcpy(hits.mutable_data(), hits_d.get(),
+            hits_count * sizeof(double), cudaMemcpyDeviceToHost),
+            "cudaMemcpy(hits)");
+    }
+    cuda_throw(cudaMemcpy(hit_counts.mutable_data(), hit_counts_d.get(),
+        n * sizeof(int), cudaMemcpyDeviceToHost), "cudaMemcpy(hit_counts)");
+    cuda_throw(cudaMemcpy(stop_status.mutable_data(), stop_status_d.get(),
+        n * sizeof(int), cudaMemcpyDeviceToHost), "cudaMemcpy(stop_status)");
+    cuda_throw(cudaMemcpy(save_overflow.mutable_data(), save_overflow_d.get(),
+        n * sizeof(int), cudaMemcpyDeviceToHost), "cudaMemcpy(save_overflow)");
+    cuda_throw(cudaMemcpy(hit_overflow.mutable_data(), hit_overflow_d.get(),
+        n * sizeof(int), cudaMemcpyDeviceToHost), "cudaMemcpy(hit_overflow)");
+
+    return SymplArrays(endpoints, traj, traj_counts, hits, hit_counts,
+        stop_status, save_overflow, hit_overflow);
+}
+
+SymplArrays boozer_sympl_gpu_tracing_with_table(
+    DeviceInterpolantTable<double> const& table, py::array_t<double> srange,
+    py::array_t<double> trange, py::array_t<double> zrange,
+    py::array_t<double> psip_cells, py::array_t<double> stz_init, double m,
+    double q, double vtotal, py::array_t<double> vtang,
+    py::array_t<double> tmax, double dt, double roottol, double dt_save,
+    py::array_t<double> mu_in, double psi0, int nparticles,
+    const vector<double>& phases, const vector<double>& n_zetas,
+    const vector<double>& m_thetas, const vector<double>& omegas,
+    const vector<double>& vpars, int64_t max_hits, double s_min,
+    double s_max, bool phases_stop, bool vpars_stop, bool vacuum,
+    bool forget_exact_path, bool predictor_step, int64_t max_save_pts,
+    bool stop_on_max_hits)
+{
+    SymplValidated v = validate_sympl_inputs(srange, psip_cells, stz_init, m,
+        q, vtotal, vtang, tmax, dt, roottol, dt_save, mu_in, psi0,
+        nparticles, phases, n_zetas, m_thetas, omegas, vpars, max_hits,
+        s_min, s_max, vpars_stop, max_save_pts);
+    if (!sympl_launch_needed(table, srange, trange, zrange,
+            vacuum ? 6 : 12, nparticles)) {
+        return empty_sympl_arrays(nparticles, max_hits, max_save_pts,
+            forget_exact_path);
+    }
+    return sympl_gpu_tracing_launch(table, psip_cells, stz_init, m, q, vtotal,
+        vtang, tmax, dt, roottol, dt_save, mu_in, psi0, nparticles, phases,
+        n_zetas, m_thetas, omegas, vpars, max_hits, s_min, s_max,
+        phases_stop, vpars_stop, vacuum, forget_exact_path, predictor_step,
+        max_save_pts, stop_on_max_hits, v);
+}
+
+SymplArrays boozer_sympl_gpu_tracing(
+    py::array_t<double> quad_pts, py::array_t<double> srange,
+    py::array_t<double> trange, py::array_t<double> zrange,
+    py::array_t<double> psip_cells, py::array_t<double> stz_init, double m,
+    double q, double vtotal, py::array_t<double> vtang,
+    py::array_t<double> tmax, double dt, double roottol, double dt_save,
+    py::array_t<double> mu_in, double psi0, int nparticles,
+    const vector<double>& phases, const vector<double>& n_zetas,
+    const vector<double>& m_thetas, const vector<double>& omegas,
+    const vector<double>& vpars, int64_t max_hits, double s_min,
+    double s_max, bool phases_stop, bool vpars_stop, bool vacuum,
+    bool forget_exact_path, bool predictor_step, int64_t max_save_pts,
+    bool stop_on_max_hits)
+{
+    SymplValidated v = validate_sympl_inputs(srange, psip_cells, stz_init, m,
+        q, vtotal, vtang, tmax, dt, roottol, dt_save, mu_in, psi0,
+        nparticles, phases, n_zetas, m_thetas, omegas, vpars, max_hits,
+        s_min, s_max, vpars_stop, max_save_pts);
+    // Validate C-contiguity and shape before scanning raw quad_pts for finiteness,
+    // including for empty particle batches.
+    if (!wba_raw_launch_needed(quad_pts, srange, trange, zrange,
+            vacuum ? 6 : 12, nparticles)) {
+        return empty_sympl_arrays(nparticles, max_hits, max_save_pts,
+            forget_exact_path);
+    }
+    DeviceInterpolantTable<double> table(quad_pts, srange, trange, zrange);
+    return sympl_gpu_tracing_launch(table, psip_cells, stz_init, m, q, vtotal,
+        vtang, tmax, dt, roottol, dt_save, mu_in, psi0, nparticles, phases,
+        n_zetas, m_thetas, omegas, vpars, max_hits, s_min, s_max,
+        phases_stop, vpars_stop, vacuum, forget_exact_path, predictor_step,
+        max_save_pts, stop_on_max_hits, v);
+}

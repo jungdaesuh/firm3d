@@ -373,6 +373,76 @@ static void bind_wba_saw(py::module_ &m, const char* name, WbaArrays (*fn)(First
         py::arg("saw_phases") = py::none());
 }
 
+static bool strict_bool(py::handle obj, const char* name)
+{
+    if (!PyBool_Check(obj.ptr())) {
+        throw py::type_error(std::string(name) + " must be a bool");
+    }
+    return obj.ptr() == Py_True;
+}
+
+template <typename First, typename... Args>
+static void bind_sympl(py::module_ &m, const char* name, SymplArrays (*fn)(First, Args...),
+    const char* first_arg, bool noconvert_first = false)
+{
+    auto arg0 = py::arg(first_arg);
+    if (noconvert_first) {
+        arg0.noconvert();
+    }
+    m.def(name, [fn](First source, py::array_t<double> srange,
+            py::array_t<double> trange, py::array_t<double> zrange,
+            py::array_t<double> psip_cells, py::array_t<double> stz_init,
+            py::object m, py::object q, py::object vtotal,
+            py::array_t<double> vtang, py::array_t<double> tmax,
+            py::object dt, py::object roottol, py::object dt_save,
+            py::array_t<double> mu_in, py::object psi0, py::object nparticles,
+            py::object phases, py::object n_zetas, py::object m_thetas,
+            py::object omegas, py::object vpars, py::object max_hits,
+            py::object s_min, py::object s_max, py::object phases_stop,
+            py::object vpars_stop, py::object vacuum,
+            py::object forget_exact_path, py::object predictor_step,
+            py::object max_save_pts, py::object stop_on_max_hits) {
+            return fn(source, srange, trange, zrange, psip_cells, stz_init,
+                strict_bool_reject_double(m, "m"),
+                strict_bool_reject_double(q, "q"),
+                strict_bool_reject_double(vtotal, "vtotal"), vtang, tmax,
+                strict_bool_reject_double(dt, "dt"),
+                strict_bool_reject_double(roottol, "roottol"),
+                strict_bool_reject_double(dt_save, "dt_save"), mu_in,
+                strict_bool_reject_double(psi0, "psi0"),
+                strict_int32(nparticles, "nparticles"),
+                strict_double_vec(phases, "phases"),
+                strict_double_vec(n_zetas, "n_zetas"),
+                strict_double_vec(m_thetas, "m_thetas"),
+                strict_double_vec(omegas, "omegas"),
+                strict_double_vec(vpars, "vpars"),
+                strict_int64(max_hits, "max_hits"),
+                strict_bool_reject_double(s_min, "s_min"),
+                strict_bool_reject_double(s_max, "s_max"),
+                strict_bool(phases_stop, "phases_stop"),
+                strict_bool(vpars_stop, "vpars_stop"),
+                strict_bool(vacuum, "vacuum"),
+                strict_bool(forget_exact_path, "forget_exact_path"),
+                strict_bool(predictor_step, "predictor_step"),
+                strict_int64(max_save_pts, "max_save_pts"),
+                strict_bool(stop_on_max_hits, "stop_on_max_hits"));
+        },
+        arg0, py::arg("srange"), py::arg("trange"), py::arg("zrange"),
+        py::arg("psip_cells").noconvert(), py::arg("stz_init").noconvert(),
+        py::arg("m"), py::arg("q"), py::arg("vtotal"),
+        py::arg("vtang").noconvert(), py::arg("tmax").noconvert(),
+        py::arg("dt"), py::arg("roottol"), py::arg("dt_save"),
+        py::arg("mu_in").noconvert(), py::arg("psi0"), py::arg("nparticles"),
+        py::arg("phases"), py::arg("n_zetas"), py::arg("m_thetas"),
+        py::arg("omegas"), py::arg("vpars"), py::arg("max_hits"),
+        py::arg("s_min"), py::arg("s_max"), py::arg("phases_stop"),
+        py::arg("vpars_stop"), py::arg("vacuum"),
+        py::arg("forget_exact_path"),
+        py::arg("predictor_step") = py::bool_(true),
+        py::arg("max_save_pts") = py::int_(0),
+        py::arg("stop_on_max_hits") = py::bool_(true));
+}
+
 template <typename T>
 using SawTestDerivFn = py::array_t<T> (*)(py::array_t<T>, py::array_t<double>, py::array_t<double>, py::array_t<double>,
     py::array_t<double>, py::array_t<double>, py::array_t<int>, py::array_t<int>, py::array_t<T>, int,
@@ -437,9 +507,11 @@ void init_tracing(py::module_ &m){
     py::class_<IterationStoppingCriterion, shared_ptr<IterationStoppingCriterion>, StoppingCriterion>(m, "IterationStoppingCriterion", py::module_local())
         .def(py::init<int>());
     py::class_<MaxToroidalFluxStoppingCriterion, shared_ptr<MaxToroidalFluxStoppingCriterion>, StoppingCriterion>(m, "MaxToroidalFluxStoppingCriterion", py::module_local())
-        .def(py::init<double>());
+        .def(py::init<double>())
+        .def("get_max_s", &MaxToroidalFluxStoppingCriterion::get_max_s);
     py::class_<MinToroidalFluxStoppingCriterion, shared_ptr<MinToroidalFluxStoppingCriterion>, StoppingCriterion>(m, "MinToroidalFluxStoppingCriterion", py::module_local())
-        .def(py::init<double>());
+        .def(py::init<double>())
+        .def("get_min_s", &MinToroidalFluxStoppingCriterion::get_min_s);
     py::class_<ToroidalTransitStoppingCriterion, shared_ptr<ToroidalTransitStoppingCriterion>, StoppingCriterion>(m, "ToroidalTransitStoppingCriterion", py::module_local())
         .def(py::init<int>());
     py::class_<StepSizeStoppingCriterion, shared_ptr<StepSizeStoppingCriterion>, StoppingCriterion>(m, "StepSizeStoppingCriterion", py::module_local())
@@ -869,6 +941,11 @@ void init_tracing(py::module_ &m){
         &boozer_saw_nok_wba_gpu_tracing_with_table, "table", false);
     bind_wba_saw(m, "boozer_saw_nok_wba_gpu_tracing",
         &boozer_saw_nok_wba_gpu_tracing, "quad_pts", true);
+
+    bind_sympl(m, "boozer_sympl_gpu_tracing_with_table",
+        &boozer_sympl_gpu_tracing_with_table, "table", false);
+    bind_sympl(m, "boozer_sympl_gpu_tracing",
+        &boozer_sympl_gpu_tracing, "quad_pts", true);
 
     m.def("test_gpu_interpolation", &test_gpu_interpolation<double>,
         py::arg("quad_pts").noconvert(),

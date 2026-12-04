@@ -515,6 +515,51 @@ WbaArrays boozer_saw_nok_wba_gpu_tracing(
         double seg_tmax, bool record_energy,
         std::optional<py::array_t<double>> saw_phases = std::nullopt);
 
+// Symplectic FP64 Boozer tracing in canonical (s, theta, zeta, p_zeta)
+// coordinates.  Returns
+//   (endpoints [N,5], traj [N,max_save_pts,5] or [N,0,5], traj_counts [N],
+//    hits [N,max_hits,6], hit_counts [N], stop_status [N],
+//    save_overflow [N], hit_overflow [N]).
+// stop_status is 0 at tmax, -1 at s_max, -2 at s_min, 1 on a
+// phase/vpar/max_hits stop, and -3 on a Newton convergence failure,
+// non-finite state/step, or phase-index overflow/sub-ULP crossing collapse.
+using SymplArrays = std::tuple<
+    py::array_t<double>,  // 0: endpoints
+    py::array_t<double>,  // 1: traj
+    py::array_t<int>,     // 2: traj_counts
+    py::array_t<double>,  // 3: hits
+    py::array_t<int>,     // 4: hit_counts
+    py::array_t<int>,     // 5: stop_status
+    py::array_t<int>,     // 6: save_overflow
+    py::array_t<int>      // 7: hit_overflow
+>;
+
+SymplArrays boozer_sympl_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double dt,
+        double roottol, double dt_save, py::array_t<double> mu_in, double psi0,
+        int nparticles, const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop, bool vacuum, bool forget_exact_path,
+        bool predictor_step, int64_t max_save_pts, bool stop_on_max_hits = true);
+
+SymplArrays boozer_sympl_gpu_tracing(
+        py::array_t<double> quad_pts,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double dt,
+        double roottol, double dt_save, py::array_t<double> mu_in, double psi0,
+        int nparticles, const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop, bool vacuum, bool forget_exact_path,
+        bool predictor_step, int64_t max_save_pts, bool stop_on_max_hits = true);
+
 #define POINCARE_DECL_TAIL \
     const vector<double>& phases, const vector<double>& n_zetas, \
     const vector<double>& m_thetas, const vector<double>& omegas, \
