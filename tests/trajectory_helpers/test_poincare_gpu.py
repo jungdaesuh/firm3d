@@ -352,11 +352,38 @@ class TestCpuCollisionalPoincare(unittest.TestCase):
                 self._peer_trace_failure = peer_trace_failure
                 self._init_payloads = [[0.5 * V0], [0.3], [0.2]]
                 self._init_idx = 0
+                self._peer_buffer = np.empty(0)
+                self._peer_offset = 0
+                self._allocation_pending = False
                 self.status_gathers = 0
                 self.result_gathers = 0
 
             def allgather(self, x):
+                if isinstance(x, tuple) and len(x) == 5 and x[0] == "interp_prewarm":
+                    return [x, x]
+                if isinstance(x, tuple) and len(x) == 4:
+                    _, trailing_shape, dtype, cap = x
+                    if self._init_idx == 0:
+                        peer = np.asarray(self._init_payloads, dtype=dtype).T
+                        self._init_idx = len(self._init_payloads)
+                    else:
+                        peer = np.empty((0,) + trailing_shape, dtype=dtype)
+                        self.result_gathers += 1
+                    self._peer_buffer = peer.ravel()
+                    self._peer_offset = 0
+                    self._allocation_pending = True
+                    return [x, (len(peer), peer.shape[1:], peer.dtype.str, cap)]
                 if isinstance(x, tuple) and len(x) == 2:
+                    if self._allocation_pending:
+                        self._allocation_pending = False
+                        return [x, x]
+                    # Constructor, seed, and buffer preparation checks do not
+                    # count toward the two tracing-phase status exchanges.
+                    if (
+                        self._init_idx < len(self._init_payloads)
+                        or self.status_gathers == 2
+                    ):
+                        return [x, x]
                     self.status_gathers += 1
                     # Call 1 is validation _mpi_checked; call 2 is tracing _mpi_checked.
                     if (
@@ -371,6 +398,15 @@ class TestCpuCollisionalPoincare(unittest.TestCase):
                     return [x, peer]
                 self.result_gathers += 1
                 return [x, []]
+
+            def Allgatherv(self, send, receive):
+                recv, counts, displs, _ = receive
+                recv[displs[0] : displs[0] + counts[0]] = send
+                end = self._peer_offset + counts[1]
+                recv[displs[1] : displs[1] + counts[1]] = self._peer_buffer[
+                    self._peer_offset : end
+                ]
+                self._peer_offset = end
 
         comm_val = _FakeEmptyRankComm()
         with self.assertRaisesRegex(RuntimeError, "backgrounds is empty"):
@@ -845,7 +881,12 @@ class TestBatchedGpuPoincare(unittest.TestCase):
         firm3d.set_device("gpu", precision="double", resolution=RES)
         with self.assertRaises(NotImplementedError):
             PassingPoincare(
-                eq, helicity_M=1, helicity_N=0, chaos_detection=True, **base_kw
+                eq,
+                helicity_M=1,
+                helicity_N=0,
+                chaos_detection=True,
+                backgrounds=ZERO,
+                **base_kw,
             )
         with self.assertRaises(NotImplementedError):
             PassingPoincare(

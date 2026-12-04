@@ -227,10 +227,11 @@ public:
     bool is_valid() const;
 
     // Throws std::invalid_argument unless this table was uploaded for these
-    // grid ranges with exactly ncols columns, and std::runtime_error if the
-    // device allocation is no longer valid.
+    // grid ranges with exactly ncols columns, and std::runtime_error if
+    // check_device is true and the device allocation is no longer valid.
     void check_compatible(py::array_t<double> x1_range, py::array_t<double> x2_range,
-                          py::array_t<double> x3_range, int ncols) const;
+                          py::array_t<double> x3_range, int ncols,
+                          bool check_device = true) const;
 
 private:
     bool is_valid_on_owning_device() const noexcept;
@@ -379,6 +380,140 @@ SAW_COLLISION_DECL(boozer_saw_nok_collision_gpu_tracing)
 //   Setting max_hits == 0 records no rows while still honoring stop flags.
 //   s_max <= 0 defaults to the domain boundary 1.0; s_max > 1.0 is rejected.
 using PoincareArrays = std::tuple<py::array_t<double>, py::array_t<double>, py::array_t<int>>;
+
+// Query (free_bytes, total_bytes) of the active CUDA device via cudaMemGetInfo.
+std::pair<size_t, size_t> cuda_mem_get_info();
+
+// Weighted-Birkhoff-average launches.  Besides the usual endpoints / Poincare
+// hits, they return the per-particle sample counts and overflow flags (the
+// full peta buffer stays in VRAM), the requested DA evaluations, and a compact
+// 12-column summary:
+//   [peta_0, E_0, t_last, s_last, th_last, ze_last, vp_last,
+//    peta_last, E_last, s_mean, peta_mean, E_mean]
+using WbaArrays = std::tuple<
+    py::array_t<double>,  // 0: endpoints      (nparticles, 7)
+    py::array_t<double>,  // 1: hits           (nparticles, max_hits, 7)
+    py::array_t<int>,     // 2: hit_counts     (nparticles,)
+    py::array_t<int>,     // 3: sample_counts  (nparticles,)
+    py::array_t<int>,     // 4: sample_overflow(nparticles,)
+    py::array_t<double>,  // 5: da_values      (nparticles, n_evals)
+    py::array_t<double>,  // 6: da_times       (nparticles, n_evals)
+    py::array_t<double>,  // 7: eval_petas     (nparticles, n_evals)
+    py::array_t<double>,  // 8: eval_energies  (nparticles, n_evals)
+    py::array_t<double>   // 9: summary        (nparticles, 12)
+>;
+
+WbaArrays boozer_wba_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells, std::optional<py::array_t<double>> I_cells,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles,
+        const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop, bool vacuum,
+        double dt_save, int64_t max_samples,
+        int64_t helicity_M, int64_t helicity_N, int64_t helicity_Mp, int64_t helicity_Np,
+        int eval_mode, const vector<int>& eval_indices, int64_t hits_per_map,
+        double seg_tmax, bool record_energy);
+
+WbaArrays boozer_wba_gpu_tracing(
+        py::array_t<double> quad_pts,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells, std::optional<py::array_t<double>> I_cells,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles,
+        const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop, bool vacuum,
+        double dt_save, int64_t max_samples,
+        int64_t helicity_M, int64_t helicity_N, int64_t helicity_Mp, int64_t helicity_Np,
+        int eval_mode, const vector<int>& eval_indices, int64_t hits_per_map,
+        double seg_tmax, bool record_energy);
+
+WbaArrays boozer_saw_wba_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange,
+        py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats,
+        int saw_nharmonics,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles,
+        const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop,
+        double dt_save, int64_t max_samples,
+        int64_t helicity_M, int64_t helicity_N, int64_t helicity_Mp, int64_t helicity_Np,
+        int eval_mode, const vector<int>& eval_indices, int64_t hits_per_map,
+        double seg_tmax, bool record_energy,
+        std::optional<py::array_t<double>> saw_phases = std::nullopt);
+
+WbaArrays boozer_saw_wba_gpu_tracing(
+        py::array_t<double> quad_pts,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange,
+        py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats,
+        int saw_nharmonics,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles,
+        const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop,
+        double dt_save, int64_t max_samples,
+        int64_t helicity_M, int64_t helicity_N, int64_t helicity_Mp, int64_t helicity_Np,
+        int eval_mode, const vector<int>& eval_indices, int64_t hits_per_map,
+        double seg_tmax, bool record_energy,
+        std::optional<py::array_t<double>> saw_phases = std::nullopt);
+
+WbaArrays boozer_saw_nok_wba_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange,
+        py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats,
+        int saw_nharmonics,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles,
+        const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop,
+        double dt_save, int64_t max_samples,
+        int64_t helicity_M, int64_t helicity_N, int64_t helicity_Mp, int64_t helicity_Np,
+        int eval_mode, const vector<int>& eval_indices, int64_t hits_per_map,
+        double seg_tmax, bool record_energy,
+        std::optional<py::array_t<double>> saw_phases = std::nullopt);
+
+WbaArrays boozer_saw_nok_wba_gpu_tracing(
+        py::array_t<double> quad_pts,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange,
+        py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats,
+        int saw_nharmonics,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles,
+        const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop,
+        double dt_save, int64_t max_samples,
+        int64_t helicity_M, int64_t helicity_N, int64_t helicity_Mp, int64_t helicity_Np,
+        int eval_mode, const vector<int>& eval_indices, int64_t hits_per_map,
+        double seg_tmax, bool record_energy,
+        std::optional<py::array_t<double>> saw_phases = std::nullopt);
 
 #define POINCARE_DECL_TAIL \
     const vector<double>& phases, const vector<double>& n_zetas, \

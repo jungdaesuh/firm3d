@@ -18,6 +18,7 @@ from firm3d.catapult.field import (
     CatapultBoozerField,
     CatapultPerturbedBoozerField,
 )
+from firm3d.catapult.tracing import _to_boozer
 from firm3d.field import boozermagneticfield as bmf
 from firm3d.field.collisions import (
     ThermalBackground,
@@ -476,9 +477,15 @@ class TestEquilibriumCrossings(unittest.TestCase, HitParity):
             phases_stop=True, max_hits=4, tmax=dt_one,
         )
         self.assertEqual(int(cnt_one[0]), 1)
-        # Single accepted step: endpoint sits at dt_one while hit sits at pi/omega.
-        np.testing.assert_allclose(ep_one[0, 0], dt_one, rtol=1e-12, atol=0)
         np.testing.assert_allclose(hits_one[0, 0, 0], np.pi / omega, rtol=1e-12, atol=0)
+        # Convert the native Cartesian pair to the radius used in hit rows.
+        ep_one = _to_boozer(ep_one)
+        # The terminal state is localized at the first crossing within the step.
+        np.testing.assert_allclose(ep_one[0, 0], expected_ts[0], rtol=1e-12, atol=0)
+        np.testing.assert_allclose(ep_one[0, 0], hits_one[0, 0, 0], rtol=1e-12, atol=0)
+        np.testing.assert_allclose(
+            ep_one[0, 1], hits_one[0, 0, 2], rtol=1e-12, atol=1e-12
+        )
 
         # Two distinct planes crossed in one step, listed in reverse time order:
         # plane 1 hits at 0.5*pi/omega before plane 0 at 1.5*pi/omega.

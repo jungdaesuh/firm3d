@@ -404,6 +404,8 @@ void init_boozermagneticfields(py::module_ &m){
         "Boozer coordinates `(s,theta,zeta)`."
     );
 
+  py::class_<DetachedBoozerInterpolant>(m, "DetachedBoozerInterpolant", py::module_local());
+
   auto ifield = py::class_<
       InterpolatedBoozerField,
       BoozerMagneticField,
@@ -534,6 +536,10 @@ void init_boozermagneticfields(py::module_ &m){
       .def("get_field_type", &InterpolatedBoozerField::get_field_type)
       .def("has_mpi_comm", &InterpolatedBoozerField::has_mpi_comm)
       .def("has_source_field", &InterpolatedBoozerField::has_source_field)
+      .def("build_detached_interpolant", &InterpolatedBoozerField::build_detached_interpolant,
+           py::arg("quantity"))
+      .def("commit_interpolant", &InterpolatedBoozerField::commit_interpolant,
+           py::arg("quantity"), py::arg("built"))
       ;
 
     // ShearAlfvenWave:

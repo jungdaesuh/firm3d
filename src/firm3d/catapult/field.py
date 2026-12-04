@@ -11,15 +11,58 @@ import numpy as np
 
 import firm3dpp
 from firm3d.catapult.utils import (
+    _SAW_INTERP_STATUS_ATTRS,
+    _boozer_orbit_status_attrs,
+    boozer_1d_radial_cells,
     boozer_interpolant,
     boozer_saw_interpolant,
     cartesian_interpolant,
 )
 from firm3d.field.boozermagneticfield import (
+    BoozerRadialInterpolant,
     InterpolatedBoozerField,
     ShearAlfvenWave,
     ShearAlfvenWavesSuperposition,
+    _effective_quantity_token,
 )
+
+
+def _is_immutable_equilibrium(field):
+    """Return True if lazy 1D radial profiles on ``field`` cannot mutate later."""
+    if isinstance(field, BoozerRadialInterpolant):
+        return True
+    if isinstance(field, InterpolatedBoozerField):
+        return bool(getattr(field, "_immutable_source", False)) or (
+            hasattr(field, "has_source_field") and not field.has_source_field()
+        )
+    return False
+
+
+def _check_consistent_equilibrium_generation(field, required_status_attrs):
+    """Require all quantities needed by a table to use the same generation."""
+    if not isinstance(field, InterpolatedBoozerField) or _is_immutable_equilibrium(
+        field
+    ):
+        return
+    tokens = {_effective_quantity_token(field, attr) for attr in required_status_attrs}
+    if len(tokens) > 1:
+        raise ValueError(
+            "InterpolatedBoozerField wraps a mutable source whose parameters "
+            "changed between quantity materializations; create a new "
+            "InterpolatedBoozerField from the updated source."
+        )
+
+
+def _snapshot_optional_radial_profile(build):
+    """Snapshot a radial profile when the custom equilibrium implements it."""
+    try:
+        build()
+    except (NotImplementedError, AttributeError):
+        return
+    except RuntimeError as exc:
+        if "not implemented" not in str(exc).lower():
+            raise
+
 
 _PRECISIONS = {"double": np.float64, "single": np.float32}
 
@@ -512,6 +555,56 @@ class _CatapultBoozerTable(_CatapultTable):
         self.nfp = B0.nfp
         self.psi0 = B0.psi0
 
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        for name in ("_psip_cells", "_I_cells"):
+            cells = getattr(self, name, None)
+            if isinstance(cells, np.ndarray):
+                cells = np.ascontiguousarray(cells, dtype=np.float64)
+                cells.flags.writeable = False
+                setattr(self, name, cells)
+
+    def _radial_source_field(self):
+        """The equilibrium field the 1D radial helpers tabulate."""
+        field = getattr(self, "field", None)
+        if field is not None:
+            return field
+        return self.B0
+
+    def psip_cells(self):
+        r"""
+        The radial :math:`\psi_p` spline cells the WBA kernels read.
+
+        Mutable equilibria, including an :class:`InterpolatedBoozerField`
+        wrapping a mutable source such as
+        :class:`~firm3d.field.boozermagneticfield.BoozerAnalytic`, eagerly
+        snapshot the cells at construction time so WBA diagnostics always match
+        the orbit table even if the source is mutated later. Immutable
+        equilibria (:class:`BoozerRadialInterpolant` and
+        :class:`InterpolatedBoozerField.from_json`) compute the cells lazily on
+        the first call outside ``_gpu_lock`` and cache them as a read-only
+        ``(ns, 4)`` float64 array, so constructing a field never evaluates
+        ``psip()`` and concurrent GPU launches are not blocked during host
+        spline evaluation.
+        """
+        with self._gpu_lock:
+            cells = getattr(self, "_psip_cells", None)
+        if cells is not None:
+            return cells
+        built = boozer_1d_radial_cells(
+            self._radial_source_field(),
+            self.ns,
+            "psip",
+            srange=(float(self.srange[0]), float(self.srange[1])),
+        )
+        built.flags.writeable = False
+        with self._gpu_lock:
+            cells = getattr(self, "_psip_cells", None)
+            if cells is None:
+                self._psip_cells = built
+                cells = built
+            return cells
+
     @property
     def srange(self):
         return self._ranges[0]
@@ -587,6 +680,12 @@ class CatapultBoozerField(_CatapultBoozerTable):
         else:
             self.vacuum = field.field_type == "vac"
             self.no_K = field.field_type == "nok"
+        required_status_attrs = (
+            *_boozer_orbit_status_attrs(self.vacuum, self.no_K), "status_psip"
+        )
+        if self.vacuum and self.field_type != "vac":
+            required_status_attrs += ("status_I",)
+        _check_consistent_equilibrium_generation(field, required_status_attrs)
         srange, trange, zrange, quad_info, maxJ = boozer_interpolant(
             field,
             field.nfp,
@@ -599,9 +698,52 @@ class CatapultBoozerField(_CatapultBoozerTable):
         )
         self._set_table(quad_info, (srange, trange, zrange))
         self.maxJ = maxJ
+        # Snapshot 1D radial profiles at construction for mutable equilibria
+        # (including InterpolatedBoozerField wrapping a mutable source such as
+        # BoozerAnalytic) so WBA diagnostics always match the orbit table even
+        # if setters mutate the source field later.
+        if not _is_immutable_equilibrium(field):
+            self._psip_cells = None
+            _snapshot_optional_radial_profile(self.psip_cells)
+            if self.vacuum and self.field_type != "vac":
+                self._I_cells = None
+                _snapshot_optional_radial_profile(self.I_cells)
+            _check_consistent_equilibrium_generation(field, required_status_attrs)
 
     def _expected_ncols(self):
         return 6 if self.vacuum else 12
+
+    def I_cells(self):
+        r"""
+        The radial :math:`I` spline cells when ``quad_pts`` omits :math:`I`.
+
+        Returns ``None`` when ``quad_pts`` already stores :math:`I`
+        (``vacuum=False``) or when the equilibrium is a vacuum field
+        (``field_type="vac"``, where :math:`I = 0`). Mutable equilibria
+        snapshot the cells at construction. Immutable equilibria compute
+        them lazily on the first call. In both cases, evaluation occurs
+        outside ``_gpu_lock`` and the cached cells are a read-only
+        ``(ns, 4)`` float64 array.
+        """
+        if not self.vacuum or self.field_type == "vac":
+            return None
+        with self._gpu_lock:
+            cells = getattr(self, "_I_cells", None)
+        if cells is not None:
+            return cells
+        built = boozer_1d_radial_cells(
+            self.field,
+            self.ns,
+            "I",
+            srange=(float(self.srange[0]), float(self.srange[1])),
+        )
+        built.flags.writeable = False
+        with self._gpu_lock:
+            cells = getattr(self, "_I_cells", None)
+            if cells is None:
+                self._I_cells = built
+                cells = built
+            return cells
 
     @property
     def mode(self):
@@ -701,6 +843,8 @@ class CatapultPerturbedBoozerField(_CatapultBoozerTable):
             self.vacuum = mode == "gc_vac"
         else:
             self.vacuum = B0.field_type == "vac"
+        required_status_attrs = (*_SAW_INTERP_STATUS_ATTRS, "status_psip")
+        _check_consistent_equilibrium_generation(B0, required_status_attrs)
         srange, trange, zrange, quad_info, maxJ = boozer_saw_interpolant(
             B0, B0.nfp, ns, ntheta, nzeta, dtype=self.dtype
         )
@@ -716,6 +860,10 @@ class CatapultPerturbedBoozerField(_CatapultBoozerTable):
         self.saw_n = list(_wave_snapshot["n"])
         self.saw_phihats = _wave_snapshot["phihats"].copy()
         self.saw_phihats.flags.writeable = False
+        if not _is_immutable_equilibrium(B0):
+            self._psip_cells = None
+            _snapshot_optional_radial_profile(self.psip_cells)
+            _check_consistent_equilibrium_generation(B0, required_status_attrs)
 
     @property
     def saw_nharmonics(self):

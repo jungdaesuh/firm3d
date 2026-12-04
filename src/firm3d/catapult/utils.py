@@ -1,4 +1,11 @@
-__all__ = ["boozer_interpolant", "cartesian_interpolant"]
+__all__ = [
+    "boozer_1d_radial_cells",
+    "boozer_interpolant",
+    "cartesian_interpolant",
+    "field_eval_lock",
+    "field_warm_lock",
+    "warm_mpi_collective_quantities",
+]
 
 
 import threading
@@ -6,13 +13,31 @@ import weakref
 
 import numpy as np
 
+from firm3d.field.boozermagneticfield import (
+    _capture_source_quantity_token,
+    _record_interpolated_quantity_generation,
+)
+
+_SAW_INTERP_STATUS_ATTRS = (
+    "status_G",
+    "status_iota",
+    "status_modB",
+    "status_modB_derivs",
+    "status_dGds",
+    "status_I",
+    "status_dIds",
+    "status_diotads",
+)
+
 # Per-equilibrium locks serialize stateful ``field.set_points()`` evaluations
 # across concurrent table builds and tracing setup without blocking unrelated
-# equilibria. Lock order against ``_device_backend._CACHE_LOCK`` is always
-# field_eval_lock -> _CACHE_LOCK (never inverted).
+# equilibria. Lock order is field_warm_lock -> field_eval_lock -> _CACHE_LOCK.
 _FIELD_LOCKS = weakref.WeakKeyDictionary()
 _FIELD_LOCKS_GUARD = threading.Lock()
 _FALLBACK_FIELD_LOCK = threading.RLock()
+_FIELD_WARM_LOCKS = weakref.WeakKeyDictionary()
+_FIELD_WARM_LOCKS_GUARD = threading.Lock()
+_FALLBACK_WARM_LOCK = threading.RLock()
 
 
 def field_eval_lock(field):
@@ -26,6 +51,129 @@ def field_eval_lock(field):
             return lock
         except TypeError:
             return _FALLBACK_FIELD_LOCK
+
+
+def field_warm_lock(field):
+    """Return the lock that serializes cold MPI warm-up for this field."""
+    with _FIELD_WARM_LOCKS_GUARD:
+        try:
+            lock = _FIELD_WARM_LOCKS.get(field)
+            if lock is None:
+                lock = threading.RLock()
+                _FIELD_WARM_LOCKS[field] = lock
+            return lock
+        except TypeError:
+            return _FALLBACK_WARM_LOCK
+
+
+def _has_mpi_comm(field):
+    return hasattr(field, "has_mpi_comm") and bool(field.has_mpi_comm())
+
+
+def _warm_source_mpi_quantities(field, status_attrs):
+    source = getattr(field, "_interpolated_source", None)
+    if source is None:
+        return
+    with field_eval_lock(field):
+        cold = tuple(attr for attr in status_attrs if not getattr(field, attr, True))
+    if cold:
+        _warm_table_quantities(source, cold)
+
+
+def _warm_table_quantities(field, status_attrs):
+    if _has_mpi_comm(field):
+        warm_mpi_collective_quantities(field, status_attrs)
+    else:
+        _warm_source_mpi_quantities(field, status_attrs)
+
+
+def warm_mpi_collective_quantities(field, status_attrs):
+    r"""
+    Warm cold MPI-collective quantities on ``field`` before taking its lock.
+
+    One thread builds a cold interpolant outside ``field_eval_lock(field)``
+    and publishes it under that lock. Callers may then hold the evaluation
+    lock across ``field.set_points(...)`` and the warm reads.
+
+    Args:
+        field: A ``BoozerMagneticField``; fields without an MPI communicator
+            are left untouched.
+        status_attrs: Names of the ``status_*`` attributes the caller is about
+            to read, e.g. ``("status_modB", "status_G")``.
+    """
+    if not _has_mpi_comm(field):
+        return
+    with field_warm_lock(field):
+        for attr in status_attrs:
+            with field_eval_lock(field):
+                already_warm = bool(getattr(field, attr, True))
+            if already_warm:
+                continue
+            # A native callback may read a nested interpolant on only part of
+            # the rank group. Complete its collectives before building here.
+            _warm_source_mpi_quantities(field, (attr,))
+            method = attr[len("status_") :]
+            if hasattr(field, "build_detached_interpolant") and hasattr(
+                field, "commit_interpolant"
+            ):
+                token = _capture_source_quantity_token(field, attr)
+                built = field.build_detached_interpolant(method)
+                if built is not None:
+                    with field_eval_lock(field):
+                        if not bool(getattr(field, attr, True)):
+                            field.commit_interpolant(method, built)
+                            _record_interpolated_quantity_generation(field, attr, token)
+            else:
+                getattr(field, method)()
+
+
+def boozer_1d_radial_cells(field, ns, quantity="psip", srange=(0.0, 1.0)):
+    r"""
+    Tabulate a 1D radial Boozer quantity as contiguous spline cells.
+
+    Evaluates ``quantity`` on the ``3*ns + 1`` uniformly spaced radial grid
+    points over ``srange`` at ``(s, 0, 0)`` and packs the values into ``ns``
+    overlapping cells of four nodes each, the layout the GPU WBA kernels read.
+
+    Args:
+        field: A BoozerMagneticField, evaluated at ``(s, 0, 0)``.
+        ns: Number of radial cells; must be a positive integer.
+        quantity: Name of the quantity to evaluate, ``"psip"`` or ``"I"``.
+        srange: Pair ``(s_min, s_max)`` matching the 3D table's radial domain.
+
+    Returns:
+        A contiguous ``(ns, 4)`` float64 array of the cell node values.
+    """
+    if isinstance(ns, bool) or not isinstance(ns, (int, np.integer)):
+        raise TypeError(f"ns must be an integer, got {type(ns).__name__}")
+    ns = int(ns)
+    if ns < 1:
+        raise ValueError(f"ns must be at least 1, got {ns}")
+    s_min, s_max = float(srange[0]), float(srange[1])
+    if not (np.isfinite(s_min) and np.isfinite(s_max) and s_max > s_min):
+        raise ValueError(f"srange must be finite with s_max > s_min, got {srange!r}")
+
+    s_grid = np.linspace(s_min, s_max, 3 * ns + 1, dtype=np.float64)
+    points = np.zeros((s_grid.size, 3), dtype=np.float64)
+    points[:, 0] = s_grid
+    _warm_table_quantities(field, (f"status_{quantity}",))
+    with field_eval_lock(field):
+        field.set_points(points)
+        vals = np.asarray(getattr(field, quantity)(), dtype=np.float64).reshape(-1)
+
+    expected = 3 * ns + 1
+    if vals.shape != (expected,):
+        raise ValueError(
+            f"{quantity}() returned {vals.size} values for {expected} radial "
+            "grid points"
+        )
+    if not np.all(np.isfinite(vals)):
+        raise ValueError(
+            f"{quantity}() returned NaN or infinite values on the radial grid"
+        )
+    return np.ascontiguousarray(
+        np.lib.stride_tricks.sliding_window_view(vals, 4)[::3], dtype=np.float64
+    )
 
 
 def _grid3(x1, x2, x3):
@@ -75,6 +223,15 @@ def _repack_cells(quad_info, n1, n2, n3, dtype):
     return np.ascontiguousarray(cells, dtype=np.float64).astype(dtype)
 
 
+def _boozer_orbit_status_attrs(vacuum, no_K):
+    attrs = ("status_G", "status_iota", "status_modB", "status_modB_derivs")
+    if not vacuum:
+        attrs += ("status_I", "status_dGds", "status_dIds")
+        if not no_K:
+            attrs += ("status_K", "status_K_derivs")
+    return attrs
+
+
 def boozer_interpolant(
     field, nfp, ns, ntheta, nzeta, vacuum=False, dtype=np.float64, no_K=False
 ):
@@ -112,6 +269,7 @@ def boozer_interpolant(
 
     quad_pts = _grid3(s_grid, theta_grid, zeta_grid)
 
+    _warm_table_quantities(field, _boozer_orbit_status_attrs(vacuum, no_K))
     with field_eval_lock(field):
         field.set_points(quad_pts)
 
@@ -205,6 +363,7 @@ def boozer_saw_interpolant(field, nfp, ns, ntheta, nzeta, dtype=np.float64):
 
     quad_pts = _grid3(s_grid, theta_grid, zeta_grid)
 
+    _warm_table_quantities(field, _SAW_INTERP_STATUS_ATTRS)
     with field_eval_lock(field):
         field.set_points(quad_pts)
 

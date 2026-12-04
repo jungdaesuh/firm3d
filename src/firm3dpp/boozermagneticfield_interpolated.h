@@ -6,6 +6,8 @@
 #ifdef USE_MPI
 #include <mpi.h>
 #endif
+#include <exception>
+#include <optional>
 #include <string>
 #include <nlohmann/json.hpp>  // JSON serialization for save/load
 #include <fstream>
@@ -15,6 +17,11 @@
 #include <iomanip>
 #endif
 using std::string;
+
+struct DetachedBoozerInterpolant {
+    shared_ptr<RegularGridInterpolant3D<BoozerMagneticField::Array2>> interp;
+    const char* quantity = nullptr;
+};
 
 class InterpolatedBoozerField : public BoozerMagneticField {
     public:
@@ -53,6 +60,73 @@ class InterpolatedBoozerField : public BoozerMagneticField {
           interp_dZdtheta, interp_dZdzeta, interp_dZds, interp_dnudtheta, \
           interp_dnudzeta, interp_dnuds, interp_dKdtheta, interp_dKdzeta, interp_K_derivs, \
           interp_nu_derivs, interp_R_derivs, interp_Z_derivs, interp_modB_derivs;
+        struct InterpolantQuantity {
+            const char* name;
+            shared_ptr<RegularGridInterpolant3D<Array2>> InterpolatedBoozerField::*interp;
+            bool InterpolatedBoozerField::*status;
+            bool radial;
+            int value_size;
+        };
+
+        static const InterpolantQuantity& interpolant_quantity(const std::string& name) {
+            static constexpr InterpolantQuantity quantities[] = {
+                {"psip", &InterpolatedBoozerField::interp_psip, &InterpolatedBoozerField::status_psip, true, 1},
+                {"G", &InterpolatedBoozerField::interp_G, &InterpolatedBoozerField::status_G, true, 1},
+                {"I", &InterpolatedBoozerField::interp_I, &InterpolatedBoozerField::status_I, true, 1},
+                {"iota", &InterpolatedBoozerField::interp_iota, &InterpolatedBoozerField::status_iota, true, 1},
+                {"dGds", &InterpolatedBoozerField::interp_dGds, &InterpolatedBoozerField::status_dGds, true, 1},
+                {"dIds", &InterpolatedBoozerField::interp_dIds, &InterpolatedBoozerField::status_dIds, true, 1},
+                {"diotads", &InterpolatedBoozerField::interp_diotads, &InterpolatedBoozerField::status_diotads, true, 1},
+                {"K", &InterpolatedBoozerField::interp_K, &InterpolatedBoozerField::status_K, false, 1},
+                {"dKdtheta", &InterpolatedBoozerField::interp_dKdtheta, &InterpolatedBoozerField::status_dKdtheta, false, 1},
+                {"dKdzeta", &InterpolatedBoozerField::interp_dKdzeta, &InterpolatedBoozerField::status_dKdzeta, false, 1},
+                {"K_derivs", &InterpolatedBoozerField::interp_K_derivs, &InterpolatedBoozerField::status_K_derivs, false, 2},
+                {"nu", &InterpolatedBoozerField::interp_nu, &InterpolatedBoozerField::status_nu, false, 1},
+                {"dnudtheta", &InterpolatedBoozerField::interp_dnudtheta, &InterpolatedBoozerField::status_dnudtheta, false, 1},
+                {"dnudzeta", &InterpolatedBoozerField::interp_dnudzeta, &InterpolatedBoozerField::status_dnudzeta, false, 1},
+                {"dnuds", &InterpolatedBoozerField::interp_dnuds, &InterpolatedBoozerField::status_dnuds, false, 1},
+                {"nu_derivs", &InterpolatedBoozerField::interp_nu_derivs, &InterpolatedBoozerField::status_nu_derivs, false, 3},
+                {"R", &InterpolatedBoozerField::interp_R, &InterpolatedBoozerField::status_R, false, 1},
+                {"dRdtheta", &InterpolatedBoozerField::interp_dRdtheta, &InterpolatedBoozerField::status_dRdtheta, false, 1},
+                {"dRdzeta", &InterpolatedBoozerField::interp_dRdzeta, &InterpolatedBoozerField::status_dRdzeta, false, 1},
+                {"dRds", &InterpolatedBoozerField::interp_dRds, &InterpolatedBoozerField::status_dRds, false, 1},
+                {"R_derivs", &InterpolatedBoozerField::interp_R_derivs, &InterpolatedBoozerField::status_R_derivs, false, 3},
+                {"Z", &InterpolatedBoozerField::interp_Z, &InterpolatedBoozerField::status_Z, false, 1},
+                {"dZdtheta", &InterpolatedBoozerField::interp_dZdtheta, &InterpolatedBoozerField::status_dZdtheta, false, 1},
+                {"dZdzeta", &InterpolatedBoozerField::interp_dZdzeta, &InterpolatedBoozerField::status_dZdzeta, false, 1},
+                {"dZds", &InterpolatedBoozerField::interp_dZds, &InterpolatedBoozerField::status_dZds, false, 1},
+                {"Z_derivs", &InterpolatedBoozerField::interp_Z_derivs, &InterpolatedBoozerField::status_Z_derivs, false, 3},
+                {"modB", &InterpolatedBoozerField::interp_modB, &InterpolatedBoozerField::status_modB, false, 1},
+                {"dmodBdtheta", &InterpolatedBoozerField::interp_dmodBdtheta, &InterpolatedBoozerField::status_dmodBdtheta, false, 1},
+                {"dmodBdzeta", &InterpolatedBoozerField::interp_dmodBdzeta, &InterpolatedBoozerField::status_dmodBdzeta, false, 1},
+                {"dmodBds", &InterpolatedBoozerField::interp_dmodBds, &InterpolatedBoozerField::status_dmodBds, false, 1},
+                {"modB_derivs", &InterpolatedBoozerField::interp_modB_derivs, &InterpolatedBoozerField::status_modB_derivs, false, 3},
+            };
+            for (const auto& quantity : quantities) {
+                if (name == quantity.name) {
+                    return quantity;
+                }
+            }
+            throw std::invalid_argument("Unknown Boozer interpolant quantity: " + name);
+        }
+
+        struct RestoreSourcePoints {
+            BoozerMagneticField& source;
+            Array2 old_points;
+
+            ~RestoreSourcePoints() noexcept(false) {
+                if (std::uncaught_exceptions() == 0) {
+                    source.set_points(old_points);
+                } else {
+                    try {
+                        source.set_points(old_points);
+                    } catch (...) {
+                        // Preserve the original exception if the source point callback also fails.
+                    }
+                }
+            }
+        };
+
         const bool extrapolate;
         const bool stellsym = false;
         const int nfp = 1;
@@ -968,6 +1042,66 @@ class InterpolatedBoozerField : public BoozerMagneticField {
         const RangeTriplet s_range, theta_range, zeta_range, angle0_range = {0., M_PI, 1};
         using BoozerMagneticField::npoints;
         const InterpolationRule rule;
+
+        // The caller serializes builders and agrees on cold MPI quantities across ranks.
+        std::optional<DetachedBoozerInterpolant> build_detached_interpolant(const std::string& quantity) {
+            const auto& spec = interpolant_quantity(quantity);
+            if (this->*spec.status) {
+                return std::nullopt;
+            }
+
+            shared_ptr<RegularGridInterpolant3D<Array2>> tmp;
+            std::function<Vec(Vec, Vec, Vec)> fbatch;
+            std::exception_ptr setup_error;
+            try {
+                require_field();
+                tmp = std::make_shared<RegularGridInterpolant3D<Array2>>(
+                    rule, s_range, spec.radial ? angle0_range : theta_range,
+                    spec.radial ? angle0_range : zeta_range, spec.value_size, extrapolate);
+                fbatch = [this, &quantity](Vec s, Vec theta, Vec zeta) {
+                    pybind11::gil_scoped_acquire acquire;
+                    // Restore the source before releasing the GIL between batches.
+                    RestoreSourcePoints restore{*field, field->get_points()};
+                    return fbatch_scalar(std::move(s), std::move(theta), std::move(zeta), quantity);
+                };
+            } catch (...) {
+                setup_error = std::current_exception();
+            }
+
+#ifdef USE_MPI
+            if (mpi_comm_set) {
+                const int local_ok = setup_error ? 0 : 1;
+                int all_ok = 1;
+                pybind11::gil_scoped_release release;
+                MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_LAND, mpi_comm);
+                if (!all_ok) {
+                    if (setup_error) {
+                        std::rethrow_exception(setup_error);
+                    }
+                    throw std::runtime_error("Detached Boozer interpolant setup failed on another MPI rank");
+                }
+                interpolate_batch_with_comm(tmp, fbatch);
+                return DetachedBoozerInterpolant{std::move(tmp), spec.name};
+            }
+#endif
+            if (setup_error) {
+                std::rethrow_exception(setup_error);
+            }
+            interpolate_batch_with_comm(tmp, fbatch);
+            return DetachedBoozerInterpolant{std::move(tmp), spec.name};
+        }
+
+        // Publish under the same evaluation lock used by point readers.
+        void commit_interpolant(const std::string& quantity, const DetachedBoozerInterpolant& built) {
+            const auto& spec = interpolant_quantity(quantity);
+            if (!(this->*spec.status) && built.interp) {
+                if (built.quantity != spec.name) {
+                    throw std::invalid_argument("Detached interpolant was built for a different quantity");
+                }
+                this->*spec.interp = built.interp;
+                this->*spec.status = true;
+            }
+        }
 
         InterpolatedBoozerField(
                 shared_ptr<BoozerMagneticField> field, InterpolationRule rule,
