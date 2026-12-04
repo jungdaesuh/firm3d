@@ -7,9 +7,13 @@ __all__ = [
     "trace_particles_cartesian_with_collisions_gpu",
     "trace_poincare_boozer_gpu",
     "trace_poincare_boozer_perturbed_gpu",
+    "trace_wba_boozer_gpu",
+    "trace_wba_boozer_perturbed_gpu",
     "save_trajectories_boozer_gpu",
     "save_trajectories_cartesian_gpu",
 ]
+
+from numbers import Real
 
 import numpy as np
 
@@ -523,6 +527,24 @@ def _cpu_format(inits, parallel_speeds, bodies, tmax, *, boozer=False):
     return res_tys, res_hits
 
 
+def _validate_mus_array(mus, nparticles, dtype, *, required):
+    """Validate optional/required per-particle mu/mass array."""
+    if mus is None:
+        if required:
+            raise ValueError("mus must be provided for perturbed GPU tracing")
+        return None
+    mu_arr = np.ascontiguousarray(mus, dtype=dtype)
+    if mu_arr.shape != (nparticles,):
+        raise ValueError(
+            f"mus must have shape ({nparticles},), got {mu_arr.shape}"
+        )
+    if nparticles > 0 and (
+        not np.all(np.isfinite(mu_arr)) or np.any(mu_arr < 0.0)
+    ):
+        raise ValueError("mus must contain finite non-negative values")
+    return mu_arr
+
+
 def trace_particles_boozer_gpu(
     field,
     stz_inits,
@@ -534,6 +556,7 @@ def trace_particles_boozer_gpu(
     tol=1e-9,
     dt_save=1e-6,
     forget_exact_path=False,
+    mus=None,
 ):
     """
     Trace particles in an equilibrium field in Boozer coordinates using
@@ -557,6 +580,10 @@ def trace_particles_boozer_gpu(
         particle, in a single launch; if False, save the trajectory every
         dt_save (see save_trajectories_boozer_gpu for how the save times
         relate to the kernel's steps)
+    mus: optional per-particle magnetic moment divided by mass,
+        ``vperp^2 / (2 |B|)``. If omitted, the kernel derives it from Ekin and
+        the parallel speed. Supplying it preserves a per-particle mu when the
+        particles do not share one Ekin.
 
     Returns: 2 element tuple containing
         - res_tys: a list with one (ntimesteps, 5) array per particle of rows
@@ -582,6 +609,7 @@ def trace_particles_boozer_gpu(
     dtype = field.dtype
     nparticles = stz_inits.shape[0]
     tmax = _per_particle(tmax, nparticles, np.float64, None)
+    mu_input = _validate_mus_array(mus, nparticles, dtype, required=False)
     kwargs = {
         "mass": mass,
         "charge": charge,
@@ -590,16 +618,20 @@ def trace_particles_boozer_gpu(
     }
     if forget_exact_path:
         # one launch, in the pseudo-Cartesian coordinates the kernel
-        # integrates in, and back. The step and the magnetic moment are the
-        # kernel's to choose: mu follows from Ekin and the parallel speed,
-        # as it does for trace_particles_boozer.
+        # integrates in, and back. Unless mus is supplied, the step and the
+        # magnetic moment are the kernel's to choose: mu follows from Ekin and
+        # the parallel speed, as it does for trace_particles_boozer.
         final = _launch_boozer(
             field,
             _to_pseudo_cartesian(stz_inits, dtype),
             parallel_speeds,
             tmax,
             _per_particle(None, nparticles, dtype, -1.0),
-            _per_particle(None, nparticles, dtype, -1.0),
+            (
+                _per_particle(None, nparticles, dtype, -1.0)
+                if mu_input is None
+                else mu_input
+            ),
             mass,
             charge,
             kwargs["vtotal"],
@@ -608,7 +640,13 @@ def trace_particles_boozer_gpu(
         bodies = _to_boozer(final)[:, None, :]
     else:
         bodies = save_trajectories_boozer_gpu(
-            field, stz_inits, parallel_speeds, _one_tmax(tmax), dt_save, **kwargs
+            field,
+            stz_inits,
+            parallel_speeds,
+            _one_tmax(tmax),
+            dt_save,
+            mu=mu_input,
+            **kwargs,
         )
     return _cpu_format(stz_inits, parallel_speeds, bodies, tmax, boozer=True)
 
@@ -845,6 +883,11 @@ def _check_poincare_inputs(
     max_hits = int(max_hits)
     if max_hits < 0:
         raise ValueError(f"max_hits must be non-negative, got {max_hits}")
+    if max_hits > _INT32_MAX:
+        raise ValueError(
+            f"max_hits must be at most {_INT32_MAX} (32-bit int limit), "
+            f"got {max_hits}"
+        )
     return stz, vpar, tmax_arr, nparticles, max_hits
 
 
@@ -950,6 +993,791 @@ def _launch_poincare(
     )
 
 
+_MAX_EXACT_FLOAT64_INT = 1 << 53
+
+
+def _wba_integer(name, value):
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    return int(value)
+
+
+def _wba_finite_float(name, value):
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise ValueError(f"{name} must be a finite real number, got {value!r}")
+    try:
+        value = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be representable in float64") from exc
+    if not np.isfinite(value):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return value
+
+
+def _wba_helicities(helicity_M, helicity_N, helicity_Mp, helicity_Np):
+    """Resolve the WBA mapping helicities exactly as ``compute_peta`` does."""
+    if helicity_M is None or helicity_N is None:
+        raise ValueError("helicity_M and helicity_N are required for WBA tracing.")
+
+    def _integer(name, value):
+        value = _wba_integer(name, value)
+        if abs(value) > _MAX_EXACT_FLOAT64_INT:
+            raise ValueError(f"{name} must have magnitude at most 2**53, got {value}")
+        return value
+
+    helicity_M = _integer("helicity_M", helicity_M)
+    helicity_N = _integer("helicity_N", helicity_N)
+    if helicity_Mp is None and helicity_Np is None:
+        if helicity_M == 0:
+            helicity_Mp, helicity_Np = 1, 0
+        else:
+            helicity_Mp, helicity_Np = 0, -1
+    elif helicity_Mp is None or helicity_Np is None:
+        raise ValueError(
+            "helicity_Mp and helicity_Np must both be provided or both be None."
+        )
+    else:
+        helicity_Mp = _integer("helicity_Mp", helicity_Mp)
+        helicity_Np = _integer("helicity_Np", helicity_Np)
+    det = helicity_Np * helicity_M - helicity_N * helicity_Mp
+    if det == 0 or not np.isfinite(1.0 / float(det)):
+        raise ValueError(
+            "Chosen helicities (N, M, N', M') do not create a well defined "
+            "Jacobian."
+        )
+    return helicity_M, helicity_N, helicity_Mp, helicity_Np
+
+
+def _wba_eval_indices(eval_mode, eval_indices):
+    eval_mode = _wba_integer("eval_mode", eval_mode)
+    if eval_mode not in (0, 1):
+        raise ValueError(f"eval_mode must be 0 or 1, got {eval_mode}")
+    indices = []
+    for value in eval_indices:
+        value = _wba_integer("eval_indices entries", value)
+        if value < 0 and not (eval_mode == 0 and value == -1):
+            raise ValueError(
+                f"eval_indices must be non-negative in eval_mode={eval_mode}, "
+                f"got {value}"
+            )
+        if value > _INT32_MAX:
+            raise ValueError(
+                f"eval_indices entries must be at most {_INT32_MAX} "
+                f"(32-bit int limit), got {value}"
+            )
+        indices.append(value)
+    return eval_mode, indices
+
+
+def _wba_common_options(
+    *,
+    eval_mode,
+    eval_indices,
+    hits_per_map,
+    seg_tmax,
+    max_hits,
+    phases,
+    n_zetas,
+    m_thetas,
+    omegas,
+    vpars,
+    s_min,
+    s_max,
+    phases_stop,
+    vpars_stop,
+    record_energy,
+    max_samples,
+    dt_save,
+):
+    """Validate the arguments shared by the two WBA entry points."""
+    eval_mode, eval_indices = _wba_eval_indices(eval_mode, eval_indices)
+    hits_per_map = _wba_integer("hits_per_map", hits_per_map)
+    if not 1 <= hits_per_map <= _INT32_MAX:
+        raise ValueError(
+            f"hits_per_map must be in [1, {_INT32_MAX}], got {hits_per_map}"
+        )
+    max_hits = _wba_integer("max_hits", max_hits)
+    if not 0 <= max_hits <= _INT32_MAX:
+        raise ValueError(f"max_hits must be in [0, {_INT32_MAX}], got {max_hits}")
+    dt_save = _wba_finite_float("dt_save", dt_save)
+    _check_finite_scalar("dt_save", dt_save)
+    if seg_tmax is None and eval_mode == 0:
+        seg_tmax = 0.0
+    seg_tmax = _wba_finite_float("seg_tmax", seg_tmax)
+    if eval_mode == 1 and seg_tmax <= 0.0:
+        raise ValueError("seg_tmax must be positive when eval_mode == 1")
+    if seg_tmax < 0.0:
+        raise ValueError("seg_tmax must be non-negative when eval_mode == 0")
+    if max_samples is not None:
+        max_samples = _wba_integer("max_samples", max_samples)
+        if not 1 <= max_samples <= _INT32_MAX:
+            raise ValueError(
+                f"max_samples must be in [1, {_INT32_MAX}], got {max_samples}"
+            )
+    s_min = _wba_finite_float("s_min", s_min)
+    s_max = _wba_finite_float("s_max", s_max)
+    if s_max > 1.0:
+        raise ValueError("s_max must not exceed 1.0")
+    effective_s_max = s_max if s_max > 0.0 else 1.0
+    if s_min > 0.0 and s_min >= effective_s_max:
+        raise ValueError("s_min must be smaller than the effective s_max")
+    phase_arrays = (
+        ("phases", phases), ("n_zetas", n_zetas),
+        ("m_thetas", m_thetas), ("omegas", omegas),
+    )
+    planes = {
+        name: [_wba_finite_float(f"{name} entries", value) for value in values]
+        for name, values in (*phase_arrays, ("vpars", vpars))
+    }
+    if len({len(planes[name]) for name, _ in phase_arrays}) != 1:
+        raise ValueError(
+            "phases, n_zetas, m_thetas and omegas must have matching lengths"
+        )
+    if len(planes["phases"]) > 4:
+        raise ValueError("at most 4 phase planes are supported")
+    if len(planes["vpars"]) > 2:
+        raise ValueError("at most 2 vpar planes are supported")
+    return {
+        "eval_mode": eval_mode,
+        "eval_indices": eval_indices,
+        "hits_per_map": hits_per_map,
+        "seg_tmax": seg_tmax,
+        "max_hits": max_hits,
+        "phases": planes["phases"],
+        "n_zetas": planes["n_zetas"],
+        "m_thetas": planes["m_thetas"],
+        "omegas": planes["omegas"],
+        "vpars": planes["vpars"],
+        "s_min": s_min,
+        "s_max": s_max,
+        "phases_stop": bool(phases_stop),
+        "vpars_stop": bool(vpars_stop),
+        "record_energy": bool(record_energy),
+        "max_samples": max_samples,
+        "dt_save": dt_save,
+    }
+
+
+_DEFAULT_WBA_FALLBACK_BUDGET = 512 * 1024 * 1024
+_DEFAULT_WBA_MAX_BUDGET = 8 * 1024 * 1024 * 1024
+_INT32_MAX = 2**31 - 1
+
+
+def _resolve_wba_vram_budget(vram_budget_bytes):
+    """Validate an explicit VRAM budget or size default from free device memory."""
+    if vram_budget_bytes is not None:
+        if isinstance(vram_budget_bytes, bool) or not isinstance(
+            vram_budget_bytes, (int, np.integer)
+        ):
+            raise TypeError(
+                "vram_budget_bytes must be a positive integer or None, "
+                f"got {type(vram_budget_bytes).__name__}"
+            )
+        budget = int(vram_budget_bytes)
+        if budget <= 0:
+            raise ValueError(
+                f"vram_budget_bytes must be positive, got {vram_budget_bytes!r}"
+            )
+        return budget
+    if hasattr(firm3dpp, "cuda_mem_get_info"):
+        try:
+            free_bytes, _ = firm3dpp.cuda_mem_get_info()
+            mark_cuda_initialized()
+            # Use half of free VRAM (capped at 8 GiB) and never exceed free_bytes.
+            return min(_DEFAULT_WBA_MAX_BUDGET, max(0, int(free_bytes) // 2))
+        except RuntimeError:
+            pass
+    return _DEFAULT_WBA_FALLBACK_BUDGET
+
+
+def _wba_raw_exact_max_samples(tmax_arr, dt_save):
+    """Exact nominal sample count, before any bounded-buffer padding."""
+    if tmax_arr.size == 0:
+        return 1
+    max_t = float(np.max(tmax_arr))
+    return int(np.ceil(max_t / float(dt_save))) + 1
+
+
+def _wba_full_max_samples(tmax_arr, dt_save):
+    raw_exact = _wba_raw_exact_max_samples(tmax_arr, dt_save)
+    if raw_exact > _INT32_MAX:
+        return _INT32_MAX
+    return min(raw_exact + 3, _INT32_MAX)
+
+
+def _wba_initial_max_samples(tmax_arr, dt_save, max_hits, eval_mode, override):
+    raw_exact = _wba_raw_exact_max_samples(tmax_arr, dt_save)
+    full = _wba_full_max_samples(tmax_arr, dt_save)
+    if override is not None:
+        initial = int(override)
+    elif eval_mode == 1:
+        # Start from a compact per-crossing guess (~64 samples per crossing,
+        # floor 1024) so large Poincare batches saturate GPU SMs in one wave;
+        # any slow orbits automatically retry at 4x up to ``full``.
+        initial = min(full, max(1024, max(1, int(max_hits)) * 64))
+    else:
+        # Always start bounded, even when the nominal horizon exceeds INT_MAX:
+        # early stopping (crossings, vpar, or the s=1 radial wall) usually ends
+        # the orbit long before the nominal sample count, and an actual
+        # overflow retries up to ``full`` before raising.
+        initial = min(full, 65536)
+    return max(1, initial), max(full, max(1, initial)), raw_exact
+
+
+def _wba_empty(nparticles, max_hits, n_evals):
+    return (
+        np.empty((nparticles, 7), dtype=np.float64),
+        np.empty((nparticles, max_hits, 7), dtype=np.float64),
+        np.zeros(nparticles, dtype=np.int32),
+        np.zeros(nparticles, dtype=np.int32),
+        np.zeros(nparticles, dtype=np.int32),
+        np.empty((nparticles, n_evals), dtype=np.float64),
+        np.empty((nparticles, n_evals), dtype=np.float64),
+        np.empty((nparticles, n_evals), dtype=np.float64),
+        np.empty((nparticles, n_evals), dtype=np.float64),
+        np.empty((nparticles, 12), dtype=np.float64),
+    )
+
+
+def _wba_run_batches(
+    execute,
+    nparticles,
+    max_hits,
+    n_evals,
+    *,
+    tmax_arr,
+    dt_save,
+    eval_mode,
+    record_energy,
+    max_samples,
+    vram_budget_bytes,
+):
+    """
+    Run ``execute(indices, max_samples)`` in VRAM-sized batches.
+
+    Particles whose sample buffer overflowed are retried on their own with
+    four times the samples, up to the full trajectory length, so a fast
+    Poincare orbit does not force every particle in the batch to allocate the
+    worst-case buffer.
+    """
+    if nparticles == 0:
+        return _wba_empty(0, max_hits, n_evals)
+    initial, full, raw_exact = _wba_initial_max_samples(
+        tmax_arr, dt_save, max_hits, eval_mode, max_samples
+    )
+    budget = _resolve_wba_vram_budget(vram_budget_bytes)
+    per_particle = [None] * nparticles
+    remaining = np.arange(nparticles, dtype=np.int64)
+    current = initial
+    # Account for hits_d (7*8B) + hit_sample_counts_d (4B), the four DA eval
+    # device buffers (4*8B per eval), and per-particle endpoints/summary (~256B).
+    fixed_bytes = int(max_hits) * (7 * 8 + 4) + int(n_evals) * 32 + 256
+    while remaining.size > 0:
+        bytes_per_particle = max(
+            current * (16 if record_energy else 8) + fixed_bytes, 1
+        )
+        batch_size = max(1, budget // bytes_per_particle)
+        retry = []
+        start = 0
+        while start < remaining.size:
+            chunk = remaining[start : start + batch_size]
+            try:
+                out = execute(chunk, current)
+            except RuntimeError as exc:
+                if chunk.size > 1 and "out of memory" in str(exc).lower():
+                    batch_size = max(1, chunk.size // 2)
+                    continue
+                raise
+            overflow = out[4]
+            for local, index in enumerate(chunk):
+                index = int(index)
+                if overflow[local]:
+                    if current < full:
+                        retry.append(index)
+                    elif full >= _INT32_MAX:
+                        raise ValueError(
+                            "WBA sample count overflowed 32-bit int max_samples "
+                            f"limit ({_INT32_MAX}) after {raw_exact} nominal "
+                            "samples; increase dt_save or reduce tmax."
+                        )
+                    else:
+                        per_particle[index] = tuple(array[local] for array in out)
+                else:
+                    per_particle[index] = tuple(array[local] for array in out)
+            start += chunk.size
+        if not retry:
+            break
+        next_max = min(full, max(current * 4, current + 1))
+        if next_max == current:
+            break
+        current = next_max
+        remaining = np.asarray(retry, dtype=np.int64)
+
+    def _stack(position):
+        return np.stack([per_particle[i][position] for i in range(nparticles)])
+
+    return (
+        _stack(0).astype(np.float64, copy=False),
+        _stack(1).astype(np.float64, copy=False),
+        _stack(2).astype(np.int32, copy=False),
+        _stack(3).astype(np.int32, copy=False),
+        _stack(4).astype(np.int32, copy=False),
+        _stack(5).astype(np.float64, copy=False),
+        _stack(6).astype(np.float64, copy=False),
+        _stack(7).astype(np.float64, copy=False),
+        _stack(8).astype(np.float64, copy=False),
+        _stack(9).astype(np.float64, copy=False),
+    )
+
+
+def _trace_wba_boozer_impl(
+    cfield,
+    stz_inits,
+    parallel_speeds,
+    mus,
+    *,
+    perturbed,
+    tmax,
+    dt_save,
+    helicity_M,
+    helicity_N,
+    helicity_Mp,
+    helicity_Np,
+    eval_mode,
+    eval_indices,
+    hits_per_map,
+    seg_tmax,
+    record_energy,
+    mass,
+    charge,
+    Ekin,
+    tol,
+    phases,
+    n_zetas,
+    m_thetas,
+    omegas,
+    vpars,
+    max_hits,
+    s_min,
+    s_max,
+    phases_stop,
+    vpars_stop,
+    vram_budget_bytes,
+    max_samples,
+):
+    if cfield.dtype != np.float64:
+        raise NotImplementedError(
+            "GPU WBA chaos detection requires double precision "
+            "(precision='double')."
+        )
+    options = _wba_common_options(
+        eval_mode=eval_mode,
+        eval_indices=eval_indices,
+        hits_per_map=hits_per_map,
+        seg_tmax=seg_tmax,
+        max_hits=max_hits,
+        phases=phases,
+        n_zetas=n_zetas,
+        m_thetas=m_thetas,
+        omegas=omegas,
+        vpars=vpars,
+        s_min=s_min,
+        s_max=s_max,
+        phases_stop=phases_stop,
+        vpars_stop=vpars_stop,
+        record_energy=record_energy,
+        max_samples=max_samples,
+        dt_save=dt_save,
+    )
+    mass = _wba_finite_float("mass", mass)
+    charge = _wba_finite_float("charge", charge)
+    tol = _wba_finite_float("tol", tol)
+    psi0 = _wba_finite_float("psi0", cfield.psi0)
+    flux_charge = psi0 * charge
+    if flux_charge == 0.0 or not np.isfinite(1.0 / flux_charge):
+        raise ValueError(
+            "psi0 and charge must be non-zero with a finite reciprocal product"
+        )
+    stz_shape = np.shape(stz_inits)
+    if len(stz_shape) == 2 and stz_shape[0] > _INT32_MAX // 8:
+        raise ValueError("nparticles exceeds 32-bit kernel indexing")
+    stz, vpar, tmax_arr, nparticles, max_hits = _check_poincare_inputs(
+        stz_inits, parallel_speeds, tmax, mass, charge, tol, options["max_hits"]
+    )
+    hM, hN, hMp, hNp = _wba_helicities(
+        helicity_M, helicity_N, helicity_Mp, helicity_Np
+    )
+    if vram_budget_bytes is not None:
+        _resolve_wba_vram_budget(vram_budget_bytes)
+    n_evals = len(options["eval_indices"])
+
+    validated_mus = _validate_mus_array(
+        mus, nparticles, np.float64, required=perturbed
+    )
+    mus_arr = (
+        np.full(nparticles, -1.0, dtype=np.float64)
+        if validated_mus is None
+        else validated_mus
+    )
+
+    if not perturbed or Ekin is not None:
+        Ekin = _wba_finite_float("Ekin", Ekin)
+        _check_finite_scalar("Ekin", Ekin)
+        vtotal = _vtotal(Ekin, mass)
+        _check_finite_scalar("vtotal", vtotal)
+        if not perturbed and np.any(mus_arr < 0):
+            _validate_parallel_speeds(vpar, vtotal)
+    elif nparticles == 0:
+        vtotal = 1.0
+    else:
+        active = tmax_arr > 0.0
+        if not np.any(active):
+            vtotal = 1.0
+        else:
+            with field_eval_lock(cfield.B0):
+                cfield.B0.set_points(stz)
+                B0 = np.abs(
+                    np.asarray(cfield.B0.modB(), dtype=np.float64).reshape(-1)
+                )
+            v0 = np.sqrt(vpar**2 + 2.0 * mus_arr * B0)
+            positive = np.flatnonzero(active & np.isfinite(v0) & (v0 > 0.0))
+            if len(positive) == 0:
+                raise ValueError(
+                    "could not derive a positive speed from the active particles' "
+                    "vpar, mu and |B|; pass Ekin"
+                )
+            vtotal = float(v0[int(positive[0])])
+
+    if nparticles == 0:
+        return _wba_empty(0, max_hits, n_evals)
+
+    psip_cells = cfield.psip_cells()
+    I_cells = None if (perturbed or hN == 0) else cfield.I_cells()
+
+    def _execute(indices, batch_max_samples):
+        count = len(indices)
+        stz_batch = _to_pseudo_cartesian(stz[indices], np.float64)
+        vpar_batch = np.ascontiguousarray(vpar[indices], dtype=np.float64)
+        tmax_batch = np.ascontiguousarray(tmax_arr[indices], dtype=np.float64)
+        mu_batch = np.ascontiguousarray(mus_arr[indices], dtype=np.float64)
+        dt_batch = np.full(count, -1.0, dtype=np.float64)
+        common = [
+            cfield.srange,
+            cfield.trange,
+            cfield.zrange,
+            psip_cells,
+        ]
+        if perturbed:
+            common.extend(
+                [
+                    cfield.saw_omegas,
+                    cfield.saw_srange,
+                    cfield.saw_m,
+                    cfield.saw_n,
+                    cfield.saw_phihats,
+                    cfield.saw_nharmonics,
+                ]
+            )
+        else:
+            common.append(I_cells)
+        common.extend(
+            [
+                stz_batch,
+                mass,
+                charge,
+                vtotal,
+                vpar_batch,
+                tmax_batch,
+                tol,
+                dt_batch,
+                mu_batch,
+                psi0,
+                count,
+                options["phases"],
+                options["n_zetas"],
+                options["m_thetas"],
+                options["omegas"],
+                options["vpars"],
+                options["max_hits"],
+                options["s_min"],
+                options["s_max"],
+                options["phases_stop"],
+                options["vpars_stop"],
+            ]
+        )
+        if not perturbed:
+            common.append(cfield.vacuum)
+        common.extend(
+            [
+                options["dt_save"],
+                int(batch_max_samples),
+                hM,
+                hN,
+                hMp,
+                hNp,
+                options["eval_mode"],
+                options["eval_indices"],
+                options["hits_per_map"],
+                options["seg_tmax"],
+                options["record_energy"],
+            ]
+        )
+        if perturbed:
+            common.append(cfield.saw_phases)
+        mark_cuda_initialized()
+        with cfield._launch_quad_pts() as quad_pts:
+            is_table = isinstance(quad_pts, firm3dpp.DeviceInterpolantTable)
+            if perturbed:
+                if cfield.vacuum:
+                    trace = (
+                        firm3dpp.boozer_saw_wba_gpu_tracing_with_table
+                        if is_table
+                        else firm3dpp.boozer_saw_wba_gpu_tracing
+                    )
+                else:
+                    trace = (
+                        firm3dpp.boozer_saw_nok_wba_gpu_tracing_with_table
+                        if is_table
+                        else firm3dpp.boozer_saw_nok_wba_gpu_tracing
+                    )
+            else:
+                trace = (
+                    firm3dpp.boozer_wba_gpu_tracing_with_table
+                    if is_table
+                    else firm3dpp.boozer_wba_gpu_tracing
+                )
+            return trace(quad_pts, *common)
+
+    return _wba_run_batches(
+        _execute,
+        nparticles,
+        options["max_hits"],
+        n_evals,
+        tmax_arr=tmax_arr,
+        dt_save=options["dt_save"],
+        eval_mode=options["eval_mode"],
+        record_energy=options["record_energy"],
+        max_samples=options["max_samples"],
+        vram_budget_bytes=vram_budget_bytes,
+    )
+
+
+def trace_wba_boozer_gpu(
+    field,
+    stz_inits,
+    parallel_speeds,
+    *,
+    tmax,
+    dt_save,
+    helicity_M,
+    helicity_N,
+    helicity_Mp=None,
+    helicity_Np=None,
+    eval_mode=0,
+    eval_indices=(),
+    hits_per_map=1,
+    seg_tmax=None,
+    record_energy=False,
+    mass=ALPHA_PARTICLE_MASS,
+    charge=ALPHA_PARTICLE_CHARGE,
+    Ekin=FUSION_ALPHA_PARTICLE_ENERGY,
+    mus=None,
+    tol=1e-8,
+    phases=(),
+    n_zetas=(),
+    m_thetas=(),
+    omegas=(),
+    vpars=(),
+    max_hits=0,
+    s_min=0.0,
+    s_max=1.0,
+    phases_stop=False,
+    vpars_stop=False,
+    vram_budget_bytes=None,
+    max_samples=None,
+):
+    r"""
+    Trace an equilibrium field on the GPU and return WBA chaos diagnostics.
+
+    This is the batched WBA entry point behind
+    :class:`~firm3d.trajectory_helpers.poincare.PassingPoincare` and
+    :class:`~firm3d.trajectory_helpers.phase_space.MapEquilibrium`. It records
+    Poincare crossings, samples the trajectory on the uniform ``k * dt_save``
+    grid, and evaluates the Weighted Birkhoff Average at ``eval_indices``.
+
+    Args:
+        field: A :class:`~firm3d.catapult.field.CatapultBoozerField` in double
+            precision.
+        stz_inits: ``(nparticles, 3)`` initial ``(s, theta, zeta)``.
+        parallel_speeds: ``(nparticles,)`` initial parallel velocities.
+        tmax: Maximum integration time, scalar or per particle.
+        dt_save: Trajectory sampling interval.
+        helicity_M, helicity_N: Field-strength helicity ``(M, N)``. Each
+            helicity entry is an exact integer of magnitude at most ``2**53``.
+        helicity_Mp, helicity_Np: Mapping-coordinate helicity ``(M', N')``;
+            defaults follow ``compute_peta``.
+        eval_mode: ``0`` for sample-index evaluations, ``1`` for Poincare
+            hit-step evaluations.
+        eval_indices: Sample indices (mode 0, ``-1`` for the final sample) or
+            zero-based map steps (mode 1).
+        hits_per_map: Positive crossing count in either mode. A return map
+            typically uses ``1`` for passing and ``2`` for trapped particles.
+        seg_tmax: Segment horizon, positive in mode 1 and nonnegative in mode 0.
+        record_energy: Also evaluate the energy at each WBA point.
+        mass, charge, Ekin: Particle parameters; ``Ekin`` sets the speed scale.
+        mus: Optional per-particle ``mu/mass = vperp^2 / (2 |B|)``. If omitted,
+            the kernel derives it from ``Ekin`` and the parallel speed.
+        tol: Adaptive-solver tolerance.
+        phases, n_zetas, m_thetas, omegas, vpars: Crossing-plane definition.
+        max_hits: Maximum crossings recorded per particle; ``0`` disables hits.
+        s_min, s_max: Radial stopping bounds for the Poincare plane.
+        phases_stop, vpars_stop: Whether a phase/parallel-speed crossing stops
+            the particle.
+        vram_budget_bytes: Approximate per-launch sample-buffer budget. The
+            launch is split into batches to stay below it, and overflowed
+            particles are retried with a larger buffer.
+        max_samples: Optional initial sample-buffer override, mainly for tests.
+
+    Returns:
+        The ten WBA arrays ``endpoints, hits, hit_counts, sample_counts,
+        sample_overflow, da_values, da_times, eval_petas, eval_energies,
+        summary``. ``endpoints`` has shape ``(nparticles, 7)`` in native
+        pseudo-Cartesian coordinates ``(t, x1, x2, zeta, vpar, dt, mu)`` where
+        ``s = hypot(x1, x2)`` and ``theta = atan2(x2, x1)`` (unlike
+        :func:`trace_poincare_boozer_gpu`, which converts endpoints to Boozer
+        ``(t, s, theta, zeta, ...)``).
+
+    Note:
+        MPI callers that invoke this function directly with potentially empty
+        per-rank shards over a lazy MPI :class:`InterpolatedBoozerField` must
+        warm ``field.psip_cells()`` (and ``field.I_cells()`` when ``vacuum``
+        mode omits ``I`` on a non-vacuum field) collectively before sharding.
+    """
+    if not isinstance(field, CatapultBoozerField):
+        raise TypeError(
+            f"field must be a CatapultBoozerField, got {type(field).__name__}"
+        )
+    return _trace_wba_boozer_impl(
+        field,
+        stz_inits,
+        parallel_speeds,
+        mus,
+        perturbed=False,
+        tmax=tmax,
+        dt_save=dt_save,
+        helicity_M=helicity_M,
+        helicity_N=helicity_N,
+        helicity_Mp=helicity_Mp,
+        helicity_Np=helicity_Np,
+        eval_mode=eval_mode,
+        eval_indices=eval_indices,
+        hits_per_map=hits_per_map,
+        seg_tmax=seg_tmax,
+        record_energy=record_energy,
+        mass=mass,
+        charge=charge,
+        Ekin=Ekin,
+        tol=tol,
+        phases=phases,
+        n_zetas=n_zetas,
+        m_thetas=m_thetas,
+        omegas=omegas,
+        vpars=vpars,
+        max_hits=max_hits,
+        s_min=s_min,
+        s_max=s_max,
+        phases_stop=phases_stop,
+        vpars_stop=vpars_stop,
+        vram_budget_bytes=vram_budget_bytes,
+        max_samples=max_samples,
+    )
+
+
+def trace_wba_boozer_perturbed_gpu(
+    perturbed_field,
+    stz_inits,
+    parallel_speeds,
+    mus,
+    *,
+    tmax,
+    dt_save,
+    helicity_M,
+    helicity_N,
+    helicity_Mp=None,
+    helicity_Np=None,
+    eval_mode=0,
+    eval_indices=(),
+    hits_per_map=1,
+    seg_tmax=None,
+    record_energy=False,
+    mass=ALPHA_PARTICLE_MASS,
+    charge=ALPHA_PARTICLE_CHARGE,
+    Ekin=None,
+    tol=1e-8,
+    phases=(),
+    n_zetas=(),
+    m_thetas=(),
+    omegas=(),
+    vpars=(),
+    max_hits=0,
+    s_min=0.0,
+    s_max=1.0,
+    phases_stop=False,
+    vpars_stop=False,
+    vram_budget_bytes=None,
+    max_samples=None,
+):
+    r"""
+    Trace a shear Alfven wave field on the GPU and return WBA diagnostics.
+
+    The arguments and return value follow :func:`trace_wba_boozer_gpu`
+    (including pseudo-Cartesian ``endpoints`` layout and collective pre-warm
+    of ``perturbed_field.psip_cells()`` before sharded MPI calls with empty
+    ranks), with ``mu`` given per particle because the waves do work on the
+    particles and ``Ekin`` optional (when omitted, the speed scale comes from
+    the first active particle).
+    """
+    if not isinstance(perturbed_field, CatapultPerturbedBoozerField):
+        raise TypeError(
+            "perturbed_field must be a CatapultPerturbedBoozerField, got "
+            f"{type(perturbed_field).__name__}"
+        )
+    return _trace_wba_boozer_impl(
+        perturbed_field,
+        stz_inits,
+        parallel_speeds,
+        mus,
+        perturbed=True,
+        tmax=tmax,
+        dt_save=dt_save,
+        helicity_M=helicity_M,
+        helicity_N=helicity_N,
+        helicity_Mp=helicity_Mp,
+        helicity_Np=helicity_Np,
+        eval_mode=eval_mode,
+        eval_indices=eval_indices,
+        hits_per_map=hits_per_map,
+        seg_tmax=seg_tmax,
+        record_energy=record_energy,
+        mass=mass,
+        charge=charge,
+        Ekin=Ekin,
+        tol=tol,
+        phases=phases,
+        n_zetas=n_zetas,
+        m_thetas=m_thetas,
+        omegas=omegas,
+        vpars=vpars,
+        max_hits=max_hits,
+        s_min=s_min,
+        s_max=s_max,
+        phases_stop=phases_stop,
+        vpars_stop=vpars_stop,
+        vram_budget_bytes=vram_budget_bytes,
+        max_samples=max_samples,
+    )
+
+
 def trace_poincare_boozer_gpu(
     field,
     stz_inits,
@@ -959,6 +1787,7 @@ def trace_poincare_boozer_gpu(
     mass=ALPHA_PARTICLE_MASS,
     charge=ALPHA_PARTICLE_CHARGE,
     Ekin=FUSION_ALPHA_PARTICLE_ENERGY,
+    mus=None,
     tol=1e-9,
     phases=(),
     n_zetas=(),
@@ -1000,7 +1829,20 @@ def trace_poincare_boozer_gpu(
     )
     _check_finite_scalar("Ekin", Ekin)
     vtotal = _vtotal(Ekin, mass)
-    if nparticles > 0:
+    if mus is not None and backgrounds is not None:
+        raise NotImplementedError(
+            "Explicit per-particle mus is not supported with collisional "
+            "Poincare tracing."
+        )
+    validated_mus = _validate_mus_array(
+        mus, nparticles, np.float64, required=False
+    )
+    mu_in = (
+        _per_particle(None, nparticles, np.float64, -1.0)
+        if validated_mus is None
+        else validated_mus
+    )
+    if nparticles > 0 and validated_mus is None:
         _validate_parallel_speeds(vpar, vtotal)
     cpp_backgrounds = (
         None
@@ -1026,7 +1868,7 @@ def trace_poincare_boozer_gpu(
         s_max,
         phases_stop,
         vpars_stop,
-        _per_particle(None, nparticles, np.float64, -1.0),
+        mu_in,
         cpp_backgrounds,
         rng_seed,
     )

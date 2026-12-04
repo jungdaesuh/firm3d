@@ -249,10 +249,13 @@ def resolve_gpu_resolution(field, resolution=None):
     return get_gpu_backend().resolve_gpu_resolution(field, resolution=resolution)
 
 
-def get_catapult_boozer_field(field, *, mode=None, precision=None, resolution=None):
+def get_catapult_boozer_field(
+    field, *, mode=None, precision=None, resolution=None, comm=None
+):
     """Return the cached :class:`CatapultBoozerField` for ``field``."""
+    kwargs = {} if comm is None else {"comm": comm}
     return get_gpu_backend().get_catapult_boozer_field(
-        field, mode=mode, precision=precision, resolution=resolution
+        field, mode=mode, precision=precision, resolution=resolution, **kwargs
     )
 
 
@@ -260,10 +263,11 @@ def get_catapult_perturbed_field(
     perturbed_field, *, mode=None, precision=None, resolution=None, comm=None
 ):
     """Return the cached :class:`CatapultPerturbedBoozerField` for a SAW."""
+    kwargs = {} if comm is None else {"comm": comm}
     return get_gpu_backend().get_catapult_perturbed_field(
         perturbed_field,
         mode=mode,
         precision=precision,
         resolution=resolution,
-        comm=comm,
+        **kwargs,
     )

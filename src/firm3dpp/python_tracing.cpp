@@ -1,6 +1,7 @@
 #include "pybind11/pybind11.h"
 #include "pybind11/stl.h"
 #include "pybind11/functional.h"
+#include <limits>
 namespace py = pybind11;
 using std::shared_ptr;
 using std::vector;
@@ -161,6 +162,216 @@ using SawCollisionPoincareFn = PoincareArrays (*)(FirstArg, py::array_t<double>,
     py::array_t<double>, double, int, const vector<ThermalBackground>&, const vector<double>&, const vector<double>&,
     const vector<double>&, const vector<double>&, const vector<double>&, int, double, double, bool, bool,
     unsigned long long, std::optional<py::array_t<double>>);
+
+static double strict_bool_reject_double(py::handle obj, const char* name)
+{
+    if (PyBool_Check(obj.ptr())) {
+        throw std::invalid_argument(std::string(name) + " must be numeric, not bool");
+    }
+    if (PyFloat_Check(obj.ptr())) {
+        return PyFloat_AsDouble(obj.ptr());
+    }
+    if (PyLong_Check(obj.ptr())) {
+        const double val = PyLong_AsDouble(obj.ptr());
+        if (val == -1.0 && PyErr_Occurred()) {
+            PyErr_Clear();
+            throw std::invalid_argument(std::string(name) + " must fit in float64");
+        }
+        return val;
+    }
+    py::module_ np = py::module_::import("numpy");
+    if (py::isinstance(obj, np.attr("bool_"))) {
+        throw std::invalid_argument(std::string(name) + " must be numeric, not bool");
+    }
+    if (!py::isinstance(obj, np.attr("floating"))
+        && !py::isinstance(obj, np.attr("integer"))) {
+        throw std::invalid_argument(std::string(name) + " must be a real scalar");
+    }
+    try {
+        return py::cast<double>(obj);
+    } catch (const py::cast_error&) {
+        throw std::invalid_argument(std::string(name) + " must be numeric");
+    }
+}
+
+static int64_t strict_int64(py::handle obj, const char* name)
+{
+    if (PyBool_Check(obj.ptr())) {
+        throw std::invalid_argument(std::string(name) + " must be an integer");
+    }
+    if (!PyLong_Check(obj.ptr())) {
+        py::module_ np = py::module_::import("numpy");
+        if (py::isinstance(obj, np.attr("bool_"))
+            || !py::isinstance(obj, np.attr("integer"))) {
+            throw std::invalid_argument(std::string(name) + " must be an integer");
+        }
+    }
+    py::object index = py::reinterpret_steal<py::object>(PyNumber_Index(obj.ptr()));
+    if (!index) {
+        PyErr_Clear();
+        throw std::invalid_argument(std::string(name) + " must be an integer");
+    }
+    int overflow = 0;
+    const long long value = PyLong_AsLongLongAndOverflow(index.ptr(), &overflow);
+    if (overflow || PyErr_Occurred()
+        || value < std::numeric_limits<int64_t>::min()
+        || value > std::numeric_limits<int64_t>::max()) {
+        PyErr_Clear();
+        throw std::invalid_argument(std::string(name) + " must fit in a signed 64-bit integer");
+    }
+    return static_cast<int64_t>(value);
+}
+
+static int strict_int32(py::handle obj, const char* name)
+{
+    const int64_t value = strict_int64(obj, name);
+    if (value < std::numeric_limits<int32_t>::min()
+        || value > std::numeric_limits<int32_t>::max()) {
+        throw std::invalid_argument(std::string(name) + " must fit in a signed 32-bit integer");
+    }
+    return static_cast<int>(value);
+}
+
+template <typename T>
+static vector<T> strict_wba_vec(py::handle obj, const char* name, T (*extract)(py::handle, const char*))
+{
+    if (PyUnicode_Check(obj.ptr()) || PyBytes_Check(obj.ptr())) {
+        throw std::invalid_argument(std::string(name) + " must be a sequence of numbers");
+    }
+    auto iterator = py::reinterpret_steal<py::iterator>(PyObject_GetIter(obj.ptr()));
+    if (!iterator) {
+        PyErr_Clear();
+        throw std::invalid_argument(std::string(name) + " must be a sequence of numbers");
+    }
+    vector<T> values;
+    for (py::handle value : iterator) {
+        values.push_back(extract(value, name));
+    }
+    return values;
+}
+
+static vector<int> strict_int_vec(py::handle obj, const char* name)
+{
+    return strict_wba_vec(obj, name, strict_int32);
+}
+
+static vector<double> strict_double_vec(py::handle obj, const char* name)
+{
+    return strict_wba_vec(obj, name, strict_bool_reject_double);
+}
+
+template <typename First, typename... Args>
+static void bind_wba_equilibrium(py::module_ &m, const char* name, WbaArrays (*fn)(First, Args...),
+    const char* first_arg, bool noconvert_first = false)
+{
+    auto arg0 = py::arg(first_arg);
+    if (noconvert_first) {
+        arg0.noconvert();
+    }
+    m.def(name, [fn](First source, py::array_t<double> srange, py::array_t<double> trange,
+            py::array_t<double> zrange, py::array_t<double> psip_cells,
+            std::optional<py::array_t<double>> I_cells,
+            py::array_t<double> stz_init, py::object m, py::object q,
+            py::object vtotal, py::array_t<double> vtang, py::array_t<double> tmax,
+            py::object tol, py::array_t<double> dt_in, py::array_t<double> mu_in,
+            py::object psi0, py::object nparticles, py::object phases, py::object n_zetas,
+            py::object m_thetas, py::object omegas, py::object vpars, py::object max_hits,
+            py::object s_min, py::object s_max, bool phases_stop, bool vpars_stop, bool vacuum,
+            py::object dt_save, py::object max_samples,
+            py::object helicity_M, py::object helicity_N, py::object helicity_Mp,
+            py::object helicity_Np, py::object eval_mode, py::object eval_indices,
+            py::object hits_per_map, py::object seg_tmax, bool record_energy) {
+            return fn(source, srange, trange, zrange, psip_cells, I_cells,
+                stz_init, strict_bool_reject_double(m, "m"), strict_bool_reject_double(q, "q"),
+                strict_bool_reject_double(vtotal, "vtotal"), vtang, tmax,
+                strict_bool_reject_double(tol, "tol"), dt_in, mu_in,
+                strict_bool_reject_double(psi0, "psi0"), strict_int32(nparticles, "nparticles"),
+                strict_double_vec(phases, "phases"), strict_double_vec(n_zetas, "n_zetas"),
+                strict_double_vec(m_thetas, "m_thetas"), strict_double_vec(omegas, "omegas"),
+                strict_double_vec(vpars, "vpars"), strict_int64(max_hits, "max_hits"),
+                strict_bool_reject_double(s_min, "s_min"), strict_bool_reject_double(s_max, "s_max"),
+                phases_stop, vpars_stop, vacuum,
+                strict_bool_reject_double(dt_save, "dt_save"), strict_int64(max_samples, "max_samples"),
+                strict_int64(helicity_M, "helicity_M"), strict_int64(helicity_N, "helicity_N"),
+                strict_int64(helicity_Mp, "helicity_Mp"), strict_int64(helicity_Np, "helicity_Np"),
+                strict_int32(eval_mode, "eval_mode"), strict_int_vec(eval_indices, "eval_indices"),
+                strict_int64(hits_per_map, "hits_per_map"), strict_bool_reject_double(seg_tmax, "seg_tmax"),
+                record_energy);
+        },
+        arg0, py::arg("srange"), py::arg("trange"), py::arg("zrange"),
+        py::arg("psip_cells"), py::arg("I_cells"),
+        py::arg("stz_init").noconvert(), py::arg("m"), py::arg("q"),
+        py::arg("vtotal"), py::arg("vtang").noconvert(), py::arg("tmax"),
+        py::arg("tol"), py::arg("dt_in").noconvert(),
+        py::arg("mu_in").noconvert(), py::arg("psi0"), py::arg("nparticles"),
+        py::arg("phases"), py::arg("n_zetas"), py::arg("m_thetas"),
+        py::arg("omegas"), py::arg("vpars"), py::arg("max_hits"),
+        py::arg("s_min"), py::arg("s_max"),
+        py::arg("phases_stop"), py::arg("vpars_stop"),
+        py::arg("vacuum"), py::arg("dt_save"), py::arg("max_samples"),
+        py::arg("helicity_M"), py::arg("helicity_N"), py::arg("helicity_Mp"),
+        py::arg("helicity_Np"), py::arg("eval_mode"), py::arg("eval_indices"),
+        py::arg("hits_per_map"), py::arg("seg_tmax"), py::arg("record_energy"));
+}
+
+template <typename First, typename... Args>
+static void bind_wba_saw(py::module_ &m, const char* name, WbaArrays (*fn)(First, Args...),
+    const char* first_arg, bool noconvert_first = false)
+{
+    auto arg0 = py::arg(first_arg);
+    if (noconvert_first) {
+        arg0.noconvert();
+    }
+    m.def(name, [fn](First source, py::array_t<double> srange, py::array_t<double> trange,
+            py::array_t<double> zrange, py::array_t<double> psip_cells,
+            py::array_t<double> saw_omega, py::array_t<double> saw_srange,
+            py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats,
+            int saw_nharmonics, py::array_t<double> stz_init, py::object m, py::object q,
+            py::object vtotal, py::array_t<double> vtang, py::array_t<double> tmax,
+            py::object tol, py::array_t<double> dt_in, py::array_t<double> mu_in,
+            py::object psi0, py::object nparticles, py::object phases, py::object n_zetas,
+            py::object m_thetas, py::object omegas, py::object vpars, py::object max_hits,
+            py::object s_min, py::object s_max, bool phases_stop, bool vpars_stop,
+            py::object dt_save, py::object max_samples,
+            py::object helicity_M, py::object helicity_N, py::object helicity_Mp,
+            py::object helicity_Np, py::object eval_mode, py::object eval_indices,
+            py::object hits_per_map, py::object seg_tmax, bool record_energy,
+            std::optional<py::array_t<double>> saw_phases) {
+            return fn(source, srange, trange, zrange, psip_cells, saw_omega, saw_srange,
+                saw_m, saw_n, saw_phihats, saw_nharmonics,
+                stz_init, strict_bool_reject_double(m, "m"), strict_bool_reject_double(q, "q"),
+                strict_bool_reject_double(vtotal, "vtotal"), vtang, tmax,
+                strict_bool_reject_double(tol, "tol"), dt_in, mu_in,
+                strict_bool_reject_double(psi0, "psi0"), strict_int32(nparticles, "nparticles"),
+                strict_double_vec(phases, "phases"), strict_double_vec(n_zetas, "n_zetas"),
+                strict_double_vec(m_thetas, "m_thetas"), strict_double_vec(omegas, "omegas"),
+                strict_double_vec(vpars, "vpars"), strict_int64(max_hits, "max_hits"),
+                strict_bool_reject_double(s_min, "s_min"), strict_bool_reject_double(s_max, "s_max"),
+                phases_stop, vpars_stop,
+                strict_bool_reject_double(dt_save, "dt_save"), strict_int64(max_samples, "max_samples"),
+                strict_int64(helicity_M, "helicity_M"), strict_int64(helicity_N, "helicity_N"),
+                strict_int64(helicity_Mp, "helicity_Mp"), strict_int64(helicity_Np, "helicity_Np"),
+                strict_int32(eval_mode, "eval_mode"), strict_int_vec(eval_indices, "eval_indices"),
+                strict_int64(hits_per_map, "hits_per_map"), strict_bool_reject_double(seg_tmax, "seg_tmax"),
+                record_energy, saw_phases);
+        },
+        arg0, py::arg("srange"), py::arg("trange"), py::arg("zrange"),
+        py::arg("psip_cells"), py::arg("saw_omega"), py::arg("saw_srange"),
+        py::arg("saw_m"), py::arg("saw_n"), py::arg("saw_phihats").noconvert(),
+        py::arg("saw_nharmonics"), py::arg("stz_init").noconvert(), py::arg("m"),
+        py::arg("q"), py::arg("vtotal"), py::arg("vtang").noconvert(),
+        py::arg("tmax"), py::arg("tol"), py::arg("dt_in").noconvert(),
+        py::arg("mu_in").noconvert(), py::arg("psi0"), py::arg("nparticles"),
+        py::arg("phases"), py::arg("n_zetas"), py::arg("m_thetas"),
+        py::arg("omegas"), py::arg("vpars"), py::arg("max_hits"),
+        py::arg("s_min"), py::arg("s_max"),
+        py::arg("phases_stop"), py::arg("vpars_stop"),
+        py::arg("dt_save"), py::arg("max_samples"),
+        py::arg("helicity_M"), py::arg("helicity_N"), py::arg("helicity_Mp"),
+        py::arg("helicity_Np"), py::arg("eval_mode"), py::arg("eval_indices"),
+        py::arg("hits_per_map"), py::arg("seg_tmax"), py::arg("record_energy"),
+        py::arg("saw_phases") = py::none());
+}
 
 template <typename T>
 using SawTestDerivFn = py::array_t<T> (*)(py::array_t<T>, py::array_t<double>, py::array_t<double>, py::array_t<double>,
@@ -640,6 +851,24 @@ void init_tracing(py::module_ &m){
         "A persistent device copy of a CATAPULT interpolant table, in single precision.");
     bind_table_tracing<double>(m);
     bind_table_tracing<float>(m);
+
+    m.def("cuda_mem_get_info", &cuda_mem_get_info,
+        "Return (free_bytes, total_bytes) for the active CUDA device.");
+
+    // WBA table entry points read DeviceInterpolantTable<double> directly;
+    // raw entry points accept a host quad_pts float64 array.
+    bind_wba_equilibrium(m, "boozer_wba_gpu_tracing_with_table",
+        &boozer_wba_gpu_tracing_with_table, "table", false);
+    bind_wba_equilibrium(m, "boozer_wba_gpu_tracing",
+        &boozer_wba_gpu_tracing, "quad_pts", true);
+    bind_wba_saw(m, "boozer_saw_wba_gpu_tracing_with_table",
+        &boozer_saw_wba_gpu_tracing_with_table, "table", false);
+    bind_wba_saw(m, "boozer_saw_wba_gpu_tracing",
+        &boozer_saw_wba_gpu_tracing, "quad_pts", true);
+    bind_wba_saw(m, "boozer_saw_nok_wba_gpu_tracing_with_table",
+        &boozer_saw_nok_wba_gpu_tracing_with_table, "table", false);
+    bind_wba_saw(m, "boozer_saw_nok_wba_gpu_tracing",
+        &boozer_saw_nok_wba_gpu_tracing, "quad_pts", true);
 
     m.def("test_gpu_interpolation", &test_gpu_interpolation<double>,
         py::arg("quad_pts").noconvert(),

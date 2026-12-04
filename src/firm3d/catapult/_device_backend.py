@@ -16,8 +16,10 @@ from firm3d._core.device import (
 from firm3d.catapult.field import (
     CatapultBoozerField,
     CatapultPerturbedBoozerField,
+    _check_consistent_equilibrium_generation,
     _check_stellarator_symmetry,
     _dtype_from_precision,
+    _is_immutable_equilibrium,
     _normalize_mode,
     _snapshot_perturbed_waves,
 )
@@ -28,30 +30,26 @@ from firm3d.catapult.tracing import (
     trace_particles_boozer_with_collisions_gpu,
     trace_poincare_boozer_gpu,
     trace_poincare_boozer_perturbed_gpu,
+    trace_wba_boozer_gpu,
+    trace_wba_boozer_perturbed_gpu,
 )
-from firm3d.catapult.utils import field_eval_lock
+from firm3d.catapult.utils import (
+    _SAW_INTERP_STATUS_ATTRS,
+    _boozer_orbit_status_attrs,
+    _has_mpi_comm,
+    field_eval_lock,
+)
 from firm3d.field.boozermagneticfield import (
     BoozerMagneticField,
     BoozerRadialInterpolant,
     InterpolatedBoozerField,
     ShearAlfvenHarmonic,
     ShearAlfvenWavesSuperposition,
+    _effective_quantity_token,
 )
 
 # Fields without parameter setters whose equilibrium data cannot mutate in place.
 _CACHEABLE_EQUILIBRIA = (InterpolatedBoozerField, BoozerRadialInterpolant)
-
-# Lazy InterpolatedBoozerField flags read by boozer_saw_interpolant().
-_SAW_INTERP_STATUS_ATTRS = (
-    "status_G",
-    "status_iota",
-    "status_modB",
-    "status_modB_derivs",
-    "status_dGds",
-    "status_I",
-    "status_dIds",
-    "status_diotads",
-)
 
 # Tables live in an inline ``_catapult_tables`` dict on the owning field, so they
 # die with it; the WeakSet only lets ``clear_cache`` find them without pinning
@@ -62,14 +60,56 @@ _CACHE_LOCK = threading.RLock()
 _CACHE_GENERATION = 0
 
 
-def _saw_interp_collective_flags(B0):
-    """Return per-quantity booleans for InterpolatedBoozerField MPI collectives."""
-    if not isinstance(B0, InterpolatedBoozerField):
-        return (False,) * len(_SAW_INTERP_STATUS_ATTRS)
-    has_comm = bool(B0.has_mpi_comm()) if hasattr(B0, "has_mpi_comm") else False
-    if not has_comm:
-        return (False,) * len(_SAW_INTERP_STATUS_ATTRS)
-    return tuple(not bool(getattr(B0, attr)) for attr in _SAW_INTERP_STATUS_ATTRS)
+def _boozer_interp_status_attrs(mode, field=None):
+    """Return status_* attributes required by CatapultBoozerField for ``mode``."""
+    attrs = _boozer_orbit_status_attrs(mode == "gc_vac", mode == "gc_nok")
+    if field is not None and not _is_immutable_equilibrium(field):
+        attrs += ("status_psip",)
+        if mode == "gc_vac" and field.field_type != "vac":
+            attrs += ("status_I",)
+    return attrs
+
+
+def _saw_interp_status_attrs(B0):
+    """Return status_* attributes required by CatapultPerturbedBoozerField."""
+    if B0 is not None and not _is_immutable_equilibrium(B0):
+        return (*_SAW_INTERP_STATUS_ATTRS, "status_psip")
+    return _SAW_INTERP_STATUS_ATTRS
+
+
+def _interpolation_sources(field):
+    """Yield the field followed by its nested interpolated sources."""
+    while field is not None:
+        yield field
+        field = getattr(field, "_interpolated_source", None)
+
+
+def _interp_collective_flags(field, attrs):
+    """Identify which wrapper depths will enter a collective for each quantity."""
+    sources = tuple(
+        (src, _has_mpi_comm(src)) for src in _interpolation_sources(field)
+    )
+    pending = []
+    for attr in attrs:
+        depths = []
+        for depth, (source, has_comm) in enumerate(sources):
+            if getattr(source, attr, True):
+                break
+            if has_comm:
+                depths.append(depth)
+        pending.append(tuple(depths))
+    return tuple(pending)
+
+
+def _equilibrium_signature(field, attrs):
+    _check_consistent_equilibrium_generation(field, attrs)
+    return (
+        id(field),
+        field.field_type,
+        float(field.psi0),
+        int(field.nfp),
+        tuple(_effective_quantity_token(field, attr) for attr in attrs),
+    )
 
 
 def _field_table_cache(owner):
@@ -111,6 +151,8 @@ class _CatapultBackend:
     trace_poincare_boozer_perturbed_gpu = staticmethod(
         trace_poincare_boozer_perturbed_gpu
     )
+    trace_wba_boozer_gpu = staticmethod(trace_wba_boozer_gpu)
+    trace_wba_boozer_perturbed_gpu = staticmethod(trace_wba_boozer_perturbed_gpu)
 
     @staticmethod
     def is_catapult_boozer_field(field):
@@ -164,56 +206,138 @@ class _CatapultBackend:
 
     @classmethod
     def get_catapult_boozer_field(
-        cls, field, *, mode=None, precision=None, resolution=None
+        cls, field, *, mode=None, precision=None, resolution=None, comm=None
     ):
-        if isinstance(field, CatapultBoozerField):
-            if mode is not None and field.mode != _normalize_mode(mode):
-                raise ValueError(
-                    f"mode={mode!r} is inconsistent with the tabulated field "
-                    f"(expected mode={field.mode!r})"
-                )
-            if precision is not None and field.dtype != _dtype_from_precision(
-                _normalize_precision(precision)
-            ):
-                raise ValueError(
-                    f"precision={precision!r} does not match the tabulated "
-                    f"field precision {field.precision!r}"
-                )
-            return field
+        local_err = None
+        local_exc = None
+        generation_exc = None
+        cached_field = None
+        resolved_mode = None
+        prec = None
+        res = None
+        slot = None
+        sig = None
+        cacheable = False
+        gen = None
+        will_collective = ()
 
-        if not isinstance(field, BoozerMagneticField):
-            raise TypeError(
-                "get_catapult_boozer_field needs a BoozerMagneticField equilibrium; "
-                "use get_catapult_perturbed_field for a ShearAlfvenWave"
+        try:
+            if isinstance(field, CatapultBoozerField):
+                if mode is not None and field.mode != _normalize_mode(mode):
+                    raise ValueError(
+                        f"mode={mode!r} is inconsistent with the tabulated field "
+                        f"(expected mode={field.mode!r})"
+                    )
+                if precision is not None and field.dtype != _dtype_from_precision(
+                    _normalize_precision(precision)
+                ):
+                    raise ValueError(
+                        f"precision={precision!r} does not match the tabulated "
+                        f"field precision {field.precision!r}"
+                    )
+                cached_field = field
+            elif not isinstance(field, BoozerMagneticField):
+                raise TypeError(
+                    "get_catapult_boozer_field needs a BoozerMagneticField "
+                    "equilibrium; use get_catapult_perturbed_field for a "
+                    "ShearAlfvenWave"
+                )
+            else:
+                _check_stellarator_symmetry(field)
+                resolved_mode = (
+                    ("gc_" + field.field_type if field.field_type else "gc")
+                    if mode is None
+                    else _normalize_mode(mode)
+                )
+                prec = _precision(precision)
+                res = cls.resolve_gpu_resolution(field, resolution=resolution)
+                slot = ("boozer", resolved_mode, prec, *res)
+                req_attrs = _boozer_interp_status_attrs(resolved_mode, field)
+                cacheable = isinstance(field, _CACHEABLE_EQUILIBRIA)
+                with field_eval_lock(field):
+                    will_collective = _interp_collective_flags(field, req_attrs)
+                    try:
+                        sig = _equilibrium_signature(field, req_attrs)
+                    except ValueError as exc:
+                        generation_exc = exc
+                        raise
+                    with _CACHE_LOCK:
+                        gen = _CACHE_GENERATION
+                        cache = _field_table_cache(field) if cacheable else None
+                        if cache is not None and slot in cache:
+                            cached_sig, hit = cache[slot]
+                            if cached_sig == sig:
+                                cached_field = hit
+                    if (
+                        cached_field is None
+                        and isinstance(field, InterpolatedBoozerField)
+                        and hasattr(field, "has_source_field")
+                        and not field.has_source_field()
+                        and any(not bool(getattr(field, attr)) for attr in req_attrs)
+                    ):
+                        raise RuntimeError(
+                            "Cannot compute new quantities on a loaded "
+                            "InterpolatedBoozerField: no BoozerRadialInterpolant "
+                            "is available."
+                        )
+        except Exception as exc:
+            local_err = f"{type(exc).__name__}: {exc}"
+            local_exc = exc
+
+        needs_build = cached_field is None
+        if comm is not None:
+            statuses = comm.allgather(
+                (local_err, generation_exc is not None, needs_build, will_collective)
             )
-        _check_stellarator_symmetry(field)
+            failed = [
+                (r, err) for r, (err, generation, _, _) in enumerate(statuses)
+                if err and not generation
+            ]
+            if failed:
+                rank, err = failed[0]
+                raise RuntimeError(
+                    "GPU Boozer field setup failed on "
+                    f"{len(failed)} of {comm.size} rank(s); first failure on "
+                    f"rank {rank} -- {err}"
+                )
+            collective_states = [
+                tuple(wc) if (nb and any(wc)) else () for _, _, nb, wc in statuses
+            ]
+            if len(set(collective_states)) > 1:
+                raise RuntimeError(
+                    "GPU Boozer field setup detected mismatched "
+                    "InterpolatedBoozerField lazy-cache states across MPI ranks; "
+                    "initialize the equilibrium identically on all ranks before "
+                    "tracing."
+                )
+            for rank, (err, generation, _, _) in enumerate(statuses):
+                if generation:
+                    raise RuntimeError(
+                        f"GPU Boozer field setup failed on rank {rank} -- {err}"
+                    )
 
-        if mode is None:
-            mode = "gc_" + field.field_type if field.field_type else "gc"
-        mode = _normalize_mode(mode)
-        prec = _precision(precision)
-        res = cls.resolve_gpu_resolution(field, resolution=resolution)
+        if local_exc is not None:
+            raise local_exc
+        if cached_field is not None:
+            return cached_field
 
-        slot = ("boozer", mode, prec, *res)
-        sig = (field.field_type, float(field.psi0), int(field.nfp))
-        cacheable = isinstance(field, _CACHEABLE_EQUILIBRIA)
-        with _CACHE_LOCK:
-            cache = _field_table_cache(field) if cacheable else None
-            if cache is not None and slot in cache:
-                cached_sig, cached_field = cache[slot]
-                if cached_sig == sig:
-                    return cached_field
-
-        build_lock = field_eval_lock(field)
+        use_collective = any(
+            _has_mpi_comm(src) for src in _interpolation_sources(field)
+        )
+        build_lock = nullcontext() if use_collective else field_eval_lock(field)
         with build_lock:
-            with _CACHE_LOCK:
-                gen = _CACHE_GENERATION
-                cache = _field_table_cache(field) if cacheable else None
-                if cache is not None and slot in cache:
-                    cached_sig, cached_field = cache[slot]
-                    if cached_sig == sig:
-                        return cached_field
-            cfield = CatapultBoozerField(field, *res, precision=prec, mode=mode)
+            if not use_collective and comm is None:
+                sig = _equilibrium_signature(field, req_attrs)
+                with _CACHE_LOCK:
+                    gen = _CACHE_GENERATION
+                    cache = _field_table_cache(field) if cacheable else None
+                    if cache is not None and slot in cache:
+                        cached_sig, hit = cache[slot]
+                        if cached_sig == sig:
+                            return hit
+            cfield = CatapultBoozerField(
+                field, *res, precision=prec, mode=resolved_mode
+            )
             if cacheable:
                 with _CACHE_LOCK:
                     if gen == _CACHE_GENERATION:
@@ -228,6 +352,7 @@ class _CatapultBackend:
     ):
         local_err = None
         local_exc = None
+        generation_exc = None
         is_pretabulated = False
         cached_field = None
         B0 = None
@@ -238,7 +363,7 @@ class _CatapultBackend:
         slot = None
         sig = None
         cacheable = False
-        will_collective = (False,) * len(_SAW_INTERP_STATUS_ATTRS)
+        will_collective = ()
 
         # Resolve B0 first without triggering evaluation, inspect lazy-cache
         # state under B0's lock, then RELEASE the lock before comm.allgather so
@@ -314,18 +439,19 @@ class _CatapultBackend:
                             waves, dtype=_dtype_from_precision(prec)
                         )
                         res = cls.resolve_gpu_resolution(B0, resolution=resolution)
+                        req_attrs = _saw_interp_status_attrs(B0)
+                        will_collective = _interp_collective_flags(B0, req_attrs)
+                        try:
+                            equilibrium_sig = _equilibrium_signature(B0, req_attrs)
+                        except ValueError as exc:
+                            generation_exc = exc
+                            raise
 
                         # Prune any cached entry bound to a superseded B0 across
                         # all slots so reassigning wave.B0 + changing resolution
                         # never retains it.
                         slot = ("perturbed", resolved_mode, prec, *res)
-                        sig = (
-                            id(B0),
-                            B0.field_type,
-                            float(B0.psi0),
-                            int(B0.nfp),
-                            snapshot["fingerprint"],
-                        )
+                        sig = (equilibrium_sig, snapshot["fingerprint"])
                         cacheable = isinstance(B0, _CACHEABLE_EQUILIBRIA)
                         with _CACHE_LOCK:
                             gen = _CACHE_GENERATION
@@ -371,7 +497,7 @@ class _CatapultBackend:
                             and not B0.has_source_field()
                             and any(
                                 not bool(getattr(B0, attr))
-                                for attr in _SAW_INTERP_STATUS_ATTRS
+                                for attr in req_attrs
                             )
                         ):
                             raise RuntimeError(
@@ -379,7 +505,6 @@ class _CatapultBackend:
                                 "InterpolatedBoozerField: no BoozerRadialInterpolant "
                                 "is available."
                             )
-                        will_collective = _saw_interp_collective_flags(B0)
                 except Exception as exc:
                     local_err = f"{type(exc).__name__}: {exc}"
                     local_exc = exc
@@ -391,6 +516,7 @@ class _CatapultBackend:
             statuses = comm.allgather(
                 (
                     local_err,
+                    generation_exc is not None,
                     cached_field is not None,
                     is_pretabulated,
                     will_collective,
@@ -398,8 +524,8 @@ class _CatapultBackend:
             )
             failed = [
                 (r, msg)
-                for r, (msg, _, _, _) in enumerate(statuses)
-                if msg is not None
+                for r, (msg, generation, _, _, _) in enumerate(statuses)
+                if msg is not None and not generation
             ]
             if failed:
                 rank, msg = failed[0]
@@ -407,30 +533,43 @@ class _CatapultBackend:
                     f"GPU perturbed field setup failed on {len(failed)} of "
                     f"{comm.size} rank(s); first failure on rank {rank} -- {msg}"
                 )
-            if len({pre for _, _, pre, _ in statuses}) > 1:
+            if len({pre for _, _, _, pre, _ in statuses}) > 1:
                 raise ValueError(
                     "All MPI ranks must pass the same perturbed_field "
                     "representation (all tabulated or all raw)."
                 )
-            if all(hit for _, hit, _, _ in statuses):
-                return cached_field
-            if len({wc for _, _, _, wc in statuses}) > 1:
+            collective_states = [
+                tuple(wc) if ((not hit) and any(wc)) else ()
+                for _, _, hit, _, wc in statuses
+            ]
+            if len(set(collective_states)) > 1:
                 raise RuntimeError(
                     "GPU perturbed field setup detected mismatched "
                     "InterpolatedBoozerField lazy-cache states across MPI ranks; "
                     "initialize the equilibrium quantities identically on all "
                     "ranks before tracing."
                 )
+            for rank, (err, generation, _, _, _) in enumerate(statuses):
+                if generation:
+                    raise RuntimeError(
+                        f"GPU perturbed field setup failed on rank {rank} -- {err}"
+                    )
+            if all(hit for _, _, hit, _, _ in statuses):
+                return cached_field
         else:
             if local_exc is not None:
                 raise local_exc
             if cached_field is not None:
                 return cached_field
 
-        with field_eval_lock(B0):
+        use_collective = any(_has_mpi_comm(src) for src in _interpolation_sources(B0))
+        build_lock = nullcontext() if use_collective else field_eval_lock(B0)
+        with build_lock:
+            if not use_collective and comm is None:
+                sig = (_equilibrium_signature(B0, req_attrs), snapshot["fingerprint"])
             with _CACHE_LOCK:
                 gen = _CACHE_GENERATION
-                if comm is None and cacheable:
+                if not use_collective and comm is None and cacheable:
                     cache = _field_table_cache(perturbed_field)
                     if cache is not None and slot in cache:
                         cached_sig, hit_field = cache[slot]

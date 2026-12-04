@@ -212,8 +212,56 @@ struct PoincareWarpState {
     int hit_count[PARTICLES_PER_BLOCK];
     int p_idx[PARTICLES_PER_BLOCK];
     bool stopped[PARTICLES_PER_BLOCK];
+    double stop_t[PARTICLES_PER_BLOCK];
+    double stop_state[4 * PARTICLES_PER_BLOCK];
 };
 struct EmptyPoincareWarpState {};
+
+// ---------------------------------------------------------------------------
+// Weighted Birkhoff averaging.  The scalar per-sample evaluator and the
+// reduction kernel only ever run in double precision, so the configuration
+// and the buffers use plain double / int types.
+// ---------------------------------------------------------------------------
+struct WbaConfig {
+    double dt_save;
+    int max_samples;
+    double helicity_M, helicity_N, inv_denom;
+    bool record_energy;
+};
+__constant__ WbaConfig wba_cfg_d;
+
+// Device pointers owned by one WBA launch.  Passed by value to the tracing
+// kernel only when track_wba is true; the large peta/energy buffers never
+// leave VRAM.
+struct WbaPointers {
+    const double* psip_cells_d;   // 4 * n_x1 radial Lagrange knots
+    const double* I_cells_d;      // 4 * n_x1, or nullptr (vacuum)
+    double* peta_buf_d;           // nparticles * max_samples
+    double* energy_buf_d;         // nparticles * max_samples, or nullptr
+    int* sample_counts_d;         // nparticles
+    int* sample_overflow_d;       // nparticles
+    int* hit_sample_counts_d;     // nparticles * max_hits, or nullptr
+    double* summary_d;            // nparticles * 12
+};
+
+// Per-warp WBA bookkeeping, only instantiated by the track_wba kernels.
+struct WbaWarpState {
+    int sample_count[PARTICLES_PER_BLOCK];
+    int overflow[PARTICLES_PER_BLOCK];
+    double sum_s[PARTICLES_PER_BLOCK];
+    double sum_peta[PARTICLES_PER_BLOCK];
+    double sum_E[PARTICLES_PER_BLOCK];
+    double peta_0[PARTICLES_PER_BLOCK];
+    double E_0[PARTICLES_PER_BLOCK];
+    double t_last[PARTICLES_PER_BLOCK];
+    double s_last[PARTICLES_PER_BLOCK];
+    double th_last[PARTICLES_PER_BLOCK];
+    double ze_last[PARTICLES_PER_BLOCK];
+    double vp_last[PARTICLES_PER_BLOCK];
+    double peta_last[PARTICLES_PER_BLOCK];
+    double E_last[PARTICLES_PER_BLOCK];
+};
+struct EmptyWbaWarpState {};
 
 // global counter for workstealing
 __device__ int next_particle_d;
@@ -611,6 +659,228 @@ __device__ void interpolate_rhs(T* __restrict__ out, const T* __restrict__ data,
         }
     }
     } // end if constexpr (use_1d_flux)
+}
+
+
+// ---------------------------------------------------------------------------
+// Scalar WBA evaluator.  It mirrors build_state + interpolate +
+// eval_saw_harmonics exactly, but for one point and in double precision.
+// The table layout is (cell, column, 64 knots) with knot index
+// 16*ii + 4*jj + kk for radial knot ii and angular knots (jj, kk).
+// ---------------------------------------------------------------------------
+struct WbaScalarAxis {
+    int cell;
+    double w[4];
+};
+
+__device__ __forceinline__ WbaScalarAxis wba_axis_weights(double value, int coord)
+{
+    WbaScalarAxis out;
+    const double inv_grid_size = grid_ranges_d[coord*4 + 3];
+    const double min_bound = grid_ranges_d[coord*4 + 0];
+    const double raw_offset = (value - min_bound) * inv_grid_size;
+    int index = 3*((int)raw_offset / 3);
+    index = min(index, (int)grid_ranges_d[coord*4 + 2] - 4);
+    index = max(index, 0);
+
+    const double r = raw_offset - (double)index;
+    const double x_minus_1 = r - 1.0;
+    const double x_minus_2 = r - 2.0;
+    const double x_minus_3 = r - 3.0;
+    const double prod23 = x_minus_2 * x_minus_3;
+    const double prodx1 = r * x_minus_1;
+
+    out.cell = index / 3;
+    out.w[0] = -(1.0/6.0) * x_minus_1 * prod23;
+    out.w[1] = 0.5 * r * prod23;
+    out.w[2] = -0.5 * prodx1 * x_minus_3;
+    out.w[3] = (1.0/6.0) * prodx1 * x_minus_2;
+    return out;
+}
+
+template <typename T>
+__device__ __forceinline__ double wba_sum_3d(const T* __restrict__ data, int ncols,
+    int cell_idx, int col, const double wx[4], const double wy[4], const double wz[4])
+{
+    const size_t base = ((size_t)64 * (size_t)ncols * (size_t)cell_idx)
+                      + (size_t)64 * (size_t)col;
+    double acc = 0.0;
+    #pragma unroll
+    for (int ii = 0; ii < 4; ++ii) {
+        double row = 0.0;
+        #pragma unroll
+        for (int jj = 0; jj < 4; ++jj) {
+            double ang = 0.0;
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                ang += wz[kk] * (double)__ldg(data + base
+                    + (size_t)(16*ii + 4*jj + kk));
+            }
+            row += wy[jj] * ang;
+        }
+        acc += wx[ii] * row;
+    }
+    return acc;
+}
+
+// Exact 1D flux-column evaluation from cell (i, 0, 0), matching eval_1d in
+// interpolate_rhs (nodes 0, 16, 32, 48 and the same summation order).
+template <typename T>
+__device__ __forceinline__ double wba_sum_1d(const T* __restrict__ data, int ncols,
+    int i, int col, const double wx[4])
+{
+    const size_t base = (size_t)64 * (size_t)ncols
+                      * ((size_t)i * (size_t)n_x2_d * (size_t)n_x3_d)
+                      + (size_t)64 * (size_t)col;
+    const T* __restrict__ cptr = data + base;
+    double acc = wx[0] * (double)__ldg(cptr + 0);
+    acc += wx[1] * (double)__ldg(cptr + 16);
+    acc += wx[2] * (double)__ldg(cptr + 32);
+    acc += wx[3] * (double)__ldg(cptr + 48);
+    return acc;
+}
+
+// 1D radial cell-major buffer (psip_cells / I_cells).
+__device__ __forceinline__ double wba_sum_cells(const double* __restrict__ cells,
+    int i, const double wx[4])
+{
+    const double* __restrict__ cptr = cells + 4 * (size_t)i;
+    double acc = wx[0] * __ldg(cptr + 0);
+    acc += wx[1] * __ldg(cptr + 1);
+    acc += wx[2] * __ldg(cptr + 2);
+    acc += wx[3] * __ldg(cptr + 3);
+    return acc;
+}
+
+// Mirror of the SAW harmonic sum in shearalfvenwave.h: Phi = sum phihat_h
+// sin(arg), alpha = sum -Phi_h * alpha_fac, always with the original
+// (unfolded) theta/zeta.
+template <RHS id>
+__device__ __forceinline__ void wba_saw_phi_alpha(double s, double theta, double zeta,
+    double t, double G, double I, double iota,
+    double& Phi, double& alpha,
+    const double* __restrict__ saw_params, const int* __restrict__ saw_m,
+    const int* __restrict__ saw_n, const double* __restrict__ saw_phihats,
+    int saw_nharmonics)
+{
+    if (saw_nharmonics <= 0) return;
+
+    const int saw_ns = (int)saw_srange_d[2];
+    const int saw_last_index = saw_ns > 0 ? saw_ns - 1 : 0;
+    const double saw_ds = (saw_ns >= 2) ? saw_srange_d[3] : 0.0;
+    int s_index = 0;
+    double s_diff = 0.0;
+    if (saw_ns >= 2) {
+        if (s >= saw_srange_d[1]) {
+            s_index = saw_last_index;
+            s_diff = 0.0;
+        } else if (s <= saw_srange_d[0]) {
+            s_index = 0;
+            s_diff = s - saw_srange_d[0];
+        } else if (saw_ds != 0.0) {
+            double raw_index = (s - saw_srange_d[0]) / saw_ds;
+            if (!(raw_index > 0.0)) raw_index = 0.0;
+            else if (raw_index > (double)saw_last_index) raw_index = (double)saw_last_index;
+            s_index = (int)raw_index;
+            s_diff = s - (saw_srange_d[0] + (double)s_index * saw_ds);
+        }
+    }
+
+    const int off = s_index * saw_nharmonics;
+    const int off_next = min(s_index + 1, saw_last_index) * saw_nharmonics;
+    const bool flat_slope = (off_next == off || saw_ds == 0.0);
+    const int nh = saw_nharmonics;
+
+    for (int h = 0; h < nh; ++h) {
+        const double left_phihat = __ldg(saw_phihats + off + h);
+        const double right_phihat = __ldg(saw_phihats + off_next + h);
+        const double s_slope = flat_slope ? 0.0
+            : (right_phihat - left_phihat) / saw_ds;
+        const double phihat_s = left_phihat + s_slope * s_diff;
+
+        const double omega_h = __ldg(saw_params + h);
+        const double inv_omega_h = __ldg(saw_params + nh + h);
+        const double phase_h = __ldg(saw_params + 2*nh + h);
+        const int m = __ldg(saw_m + h);
+        const int n = __ldg(saw_n + h);
+        const double arg = (double)m * theta - (double)n * zeta
+                         + omega_h * t + phase_h;
+        const double Phi_h = phihat_s * sin(arg);
+        const double I_saw = (id == RHS::GC_BoozerVacuumSAW) ? 0.0 : I;
+        const double alpha_fac = ((double)m * iota - (double)n) * inv_omega_h
+                               / (G + iota * I_saw);
+        Phi += Phi_h;
+        alpha += -Phi_h * alpha_fac;
+    }
+}
+
+// Evaluate (p_eta, E) exactly as the CPU WBA helpers do.
+template <RHS id, typename... Args>
+__device__ __forceinline__ void eval_wba_peta_energy(double x1, double x2,
+    double zeta, double t, double vpar, double mu_step,
+    const double* __restrict__ quadpts, WbaPointers const& wp,
+    double& peta_out, double& E_out, Args... args)
+{
+    constexpr int ncols = map_rhs_to_n_interpolants<id, false>();
+
+    const double s = hypot(x1, x2);
+    const bool sym = x2 < 0.0;
+    const double theta_sym = atan2(fabs(x2), x1);
+    const double period = grid_ranges_d[9];
+    double z = wrap_periodic_T(zeta, period, inv_grid_end_d[2]);
+    if (sym) z = period - z;
+
+    const WbaScalarAxis ax = wba_axis_weights(s, 0);
+    const WbaScalarAxis ay = wba_axis_weights(theta_sym, 1);
+    const WbaScalarAxis az = wba_axis_weights(z, 2);
+    const double* wx = ax.w;
+    const double* wy = ay.w;
+    const double* wz = az.w;
+
+    const int cell_idx = ax.cell * n_x2_d * n_x3_d
+                       + ay.cell * n_x3_d + az.cell;
+    const unsigned int mask_1d = flux_1d_mask_d;
+
+    const double modB = wba_sum_3d(quadpts, ncols, cell_idx, 0, wx, wy, wz);
+    const double G = (mask_1d & (1u << 4))
+        ? wba_sum_1d(quadpts, ncols, ax.cell, 4, wx)
+        : wba_sum_3d(quadpts, ncols, cell_idx, 4, wx, wy, wz);
+
+    double I = 0.0;
+    if constexpr (id == RHS::GC_BoozerVacuum) {
+        if (wp.I_cells_d != nullptr) {
+            I = wba_sum_cells(wp.I_cells_d, ax.cell, wx);
+        }
+    } else if constexpr (id == RHS::GC_BoozerVacuumSAW) {
+        // Vacuum SAW dynamics and alpha denominator both set I = 0.
+        I = 0.0;
+    } else {
+        I = (mask_1d & (1u << 6))
+            ? wba_sum_1d(quadpts, ncols, ax.cell, 6, wx)
+            : wba_sum_3d(quadpts, ncols, cell_idx, 6, wx, wy, wz);
+    }
+
+    const double psip = wba_sum_cells(wp.psip_cells_d, ax.cell, wx);
+
+    double Phi = 0.0;
+    double alpha = 0.0;
+    if constexpr (id == RHS::GC_BoozerVacuumSAW || id == RHS::GC_BoozerNoKSAW) {
+        const double iota = (mask_1d & (1u << 8))
+            ? wba_sum_1d(quadpts, ncols, ax.cell, 8, wx)
+            : wba_sum_3d(quadpts, ncols, cell_idx, 8, wx, wy, wz);
+        const double theta_orig = atan2(x2, x1);
+        wba_saw_phi_alpha<id>(s, theta_orig, zeta, t, G, I, iota,
+            Phi, alpha, args...);
+    }
+
+    const double psi = psi0_d * s;
+    peta_out = -((wba_cfg_d.helicity_M * G + wba_cfg_d.helicity_N * I)
+                 * (mass_d * vpar / modB + charge_d * alpha)
+                 + charge_d * (wba_cfg_d.helicity_N * psi
+                               - wba_cfg_d.helicity_M * psip))
+               * wba_cfg_d.inv_denom;
+    E_out = 0.5 * mass_d * vpar * vpar + mass_d * mu_step * modB
+          + charge_d * Phi;
 }
 
 
@@ -1559,12 +1829,298 @@ struct PoincareDense {
     }
 };
 
-template<typename T, RHS id, bool coll>
+struct PoincareRadialPolynomial {
+    double c0, c1, c2, c3, c4, c5;
+
+    __device__ __forceinline__ PoincareRadialPolynomial(const PoincareDense& dense, int c)
+        : c0(dense.y0[c]), c1(dense.dk0[c]),
+          c2(3.0 * dense.dy[c] - 2.0 * c1 - dense.dk6[c] + dense.pc[c]),
+          c3(-2.0 * dense.dy[c] + c1 + dense.dk6[c] - 2.0 * dense.pc[c] + dense.pl[c]),
+          c4(dense.pc[c] - 2.0 * dense.pl[c]), c5(dense.pl[c])
+    {}
+
+    __device__ __forceinline__ void linear_and_quad_bound(double m, double h,
+        double& value, double& slope, double& quad_rem) const
+    {
+        value = ((((c5 * m + c4) * m + c3) * m + c2) * m + c1) * m + c0;
+        // Taylor coefficients at m, including the factorial divisors.
+        slope = (((5.0 * c5 * m + 4.0 * c4) * m + 3.0 * c3) * m + 2.0 * c2) * m + c1;
+        const double p2 = ((10.0 * c5 * m + 6.0 * c4) * m + 3.0 * c3) * m + c2;
+        const double p3 = (10.0 * c5 * m + 4.0 * c4) * m + c3;
+        const double p4 = 5.0 * c5 * m + c4;
+        quad_rem = ((((fabs(c5) * h + fabs(p4)) * h + fabs(p3)) * h + fabs(p2)) * h * h);
+    }
+};
+
+__device__ __forceinline__ double poincare_wall_index(double s, double s_min, double s_max)
+{
+    if (!(s < s_max)) return -1.0;
+    if (s_min > 0.0 && s <= s_min) return -2.0;
+    return 0.0;
+}
+
+__device__ __forceinline__ double find_poincare_wall(const PoincareDense& dense,
+    double s_min, double s_max, double& u_wall)
+{
+    const double initial_wall = poincare_wall_index(hypot(dense.y0[0], dense.y0[1]), s_min, s_max);
+    if (initial_wall != 0.0) {
+        u_wall = 0.0;
+        return initial_wall;
+    }
+    auto wall_at = [&](double u) {
+        return poincare_wall_index(hypot(dense.eval(0, u), dense.eval(1, u)), s_min, s_max);
+    };
+    const PoincareRadialPolynomial x(dense, 0), y(dense, 1);
+    constexpr int max_depth = 34;
+    constexpr int max_iters = 512;
+    int depth = 0;
+    unsigned long long k = 0;
+    for (int iters = 0; iters < max_iters; ++iters) {
+        const double width = ldexp(1.0, -depth);
+        const double a = static_cast<double>(k) * width;
+        const double h = 0.5 * width;
+        const double m = a + h;
+        double xm, x1, qx, ym, y1, qy;
+        x.linear_and_quad_bound(m, h, xm, x1, qx);
+        y.linear_and_quad_bound(m, h, ym, y1, qy);
+        // Convexity of ||L(t)||_2 on [-h, h] puts the linear maximum at -h or +h;
+        // nonlinear curvature enters only at O(h^2), pruning shallow tangencies quickly.
+        const double s_left = hypot(xm - x1 * h, ym - y1 * h);
+        const double s_right = hypot(xm + x1 * h, ym + y1 * h);
+        const double s_lin_max = fmax(s_left, s_right);
+        const double q_rad = hypot(qx, qy) * (1.0 + 1e-12) + 4e-16 * (1.0 + s_lin_max);
+        const bool safe_max = (s_lin_max + q_rad) < s_max;
+        bool safe_min = true;
+        if (s_min > 0.0) {
+            const double v2 = x1 * x1 + y1 * y1;
+            const double t_star = (v2 == 0.0)
+                ? 0.0
+                : fmax(-h, fmin(h, -(xm * x1 + ym * y1) / v2));
+            const double s_lin_min = hypot(xm + x1 * t_star, ym + y1 * t_star);
+            safe_min = (s_lin_min - q_rad) > s_min;
+        }
+        if (!(safe_max && safe_min)) {
+            if (depth < max_depth) {
+                k <<= 1;
+                ++depth;
+                continue;
+            }
+            const double w_a = wall_at(a);
+            if (w_a != 0.0) {
+                u_wall = a;
+                return w_a;
+            }
+            double lo = a;
+            const double probes[2] = {m, a + width};
+            for (int j = 0; j < 2; ++j) {
+                const double hi_cand = probes[j];
+                double wall = wall_at(hi_cand);
+                if (wall != 0.0) {
+                    double hi = hi_cand;
+                    for (int it = 0; it < 20; ++it) {
+                        const double mid = 0.5 * (lo + hi);
+                        const double mid_wall = wall_at(mid);
+                        if (mid_wall != 0.0) {
+                            hi = mid;
+                            wall = mid_wall;
+                        } else {
+                            lo = mid;
+                        }
+                    }
+                    u_wall = hi;
+                    return wall;
+                }
+                lo = hi_cand;
+            }
+        }
+        // Climb past completed right children, then visit the next right sibling.
+        while (depth > 0 && (k & 1ULL)) {
+            k >>= 1;
+            --depth;
+        }
+        if (depth == 0) return 0.0;
+        ++k;
+    }
+
+    // Near tangencies can exhaust the tree budget. Try a bounded dense scan.
+    for (int j = 1; j <= 64; ++j) {
+        double hi = j / 64.0;
+        double wall = wall_at(hi);
+        if (wall == 0.0) continue;
+        double lo = (j - 1) / 64.0;
+        for (int it = 0; it < 44; ++it) {
+            const double mid = 0.5 * (lo + hi);
+            const double mid_wall = wall_at(mid);
+            if (mid_wall != 0.0) {
+                hi = mid;
+                wall = mid_wall;
+            } else {
+                lo = mid;
+            }
+        }
+        u_wall = hi;
+        return wall;
+    }
+    return 0.0;
+}
+
+// Reset one particle's WBA state and record the t = 0 sample when it is
+// inside the requested radial window.
+template<typename T, RHS id, typename... Args>
+__device__ void wba_begin_particle(int p, int idx, const T* state, const T* mu,
+        double t0, WbaWarpState& wba, WbaPointers const& wp,
+        const T* __restrict__ quadpts, Args... args)
+{
+    wba.sample_count[p] = 0;
+    wba.overflow[p] = 0;
+    wba.sum_s[p] = 0.0;
+    wba.sum_peta[p] = 0.0;
+    wba.sum_E[p] = 0.0;
+    wba.peta_0[p] = NAN;
+    wba.E_0[p] = NAN;
+    wba.t_last[p] = NAN;
+    wba.s_last[p] = NAN;
+    wba.th_last[p] = NAN;
+    wba.ze_last[p] = NAN;
+    wba.vp_last[p] = NAN;
+    wba.peta_last[p] = NAN;
+    wba.E_last[p] = NAN;
+
+    if (wp.peta_buf_d == nullptr) return;
+
+    const double x1 = (double)state[0*PARTICLES_PER_BLOCK + p];
+    const double x2 = (double)state[1*PARTICLES_PER_BLOCK + p];
+    const double zeta0 = (double)state[2*PARTICLES_PER_BLOCK + p];
+    const double vp0 = (double)state[3*PARTICLES_PER_BLOCK + p];
+    const double mu_step = (double)mu[p];
+    const double s0 = hypot(x1, x2);
+
+    double peta0, E0;
+    eval_wba_peta_energy<id>(x1, x2, zeta0, t0, vp0, mu_step,
+        (const double*)quadpts, wp, peta0, E0, args...);
+
+    const bool in_bounds = (s0 < poincare_cfg_d.s_max)
+        && !(poincare_cfg_d.s_min > 0.0 && s0 <= poincare_cfg_d.s_min);
+    if (in_bounds) {
+        const size_t off = (size_t)idx * (size_t)wba_cfg_d.max_samples;
+        wp.peta_buf_d[off] = peta0;
+        if (wba_cfg_d.record_energy) {
+            wp.energy_buf_d[off] = E0;
+        }
+        wba.sample_count[p] = 1;
+        wba.sum_s[p] = s0;
+        wba.sum_peta[p] = peta0;
+        wba.sum_E[p] = E0;
+        wba.peta_0[p] = peta0;
+        wba.E_0[p] = E0;
+        wba.t_last[p] = t0;
+        wba.s_last[p] = s0;
+        wba.th_last[p] = atan2(x2, x1);
+        wba.ze_last[p] = zeta0;
+        wba.vp_last[p] = vp0;
+        wba.peta_last[p] = peta0;
+        wba.E_last[p] = E0;
+    }
+}
+
+// Sample the uniform t = k*dt_save grid inside one accepted step, starting at
+// the particle's current sample count. Only drop out-of-bounds samples on a
+// terminal radial-wall step so grazing interior orbits never stall k.
+template<typename T, RHS id, typename... Args>
+__device__ void wba_sample_step(int p, int idx, const PoincareDense& dense,
+        double t0, double dt_step, double t_valid_end, bool stop_by_bound,
+        const T* mu, WbaWarpState& wba, WbaPointers const& wp,
+        const T* __restrict__ quadpts, Args... args)
+{
+    const double dt_save = wba_cfg_d.dt_save;
+    const int max_samples = wba_cfg_d.max_samples;
+    int k = wba.sample_count[p];
+
+    while ((double)k * dt_save <= t_valid_end + 1e-15 * dt_save) {
+        if (k >= max_samples) {
+            wba.overflow[p] = 1;
+            break;
+        }
+        const double t_k = (double)k * dt_save;
+        const double u = (dt_step > 0.0)
+            ? fmin(fmax((t_k - t0) / dt_step, 0.0), 1.0)
+            : 1.0;
+        const double x1_k = dense.eval(0, u);
+        const double x2_k = dense.eval(1, u);
+        const double s_k = hypot(x1_k, x2_k);
+        if (stop_by_bound) {
+            if (!(s_k < poincare_cfg_d.s_max)) break;
+            if (poincare_cfg_d.s_min > 0.0 && s_k <= poincare_cfg_d.s_min) break;
+        }
+
+        const double ze_k = dense.eval(2, u);
+        const double th_k = atan2(x2_k, x1_k);
+        const double vp_k = dense.eval(3, u);
+        double peta_k, E_k;
+        eval_wba_peta_energy<id>(x1_k, x2_k, ze_k, t_k, vp_k, (double)mu[p],
+            (const double*)quadpts, wp, peta_k, E_k, args...);
+
+        const size_t off = (size_t)idx * (size_t)max_samples + (size_t)k;
+        wp.peta_buf_d[off] = peta_k;
+        if (wba_cfg_d.record_energy) {
+            wp.energy_buf_d[off] = E_k;
+        }
+        wba.sum_s[p] += s_k;
+        wba.sum_peta[p] += peta_k;
+        wba.sum_E[p] += E_k;
+        wba.t_last[p] = t_k;
+        wba.s_last[p] = s_k;
+        wba.th_last[p] = th_k;
+        wba.ze_last[p] = ze_k;
+        wba.vp_last[p] = vp_k;
+        wba.peta_last[p] = peta_k;
+        wba.E_last[p] = E_k;
+        wba.sample_count[p] = k + 1;
+        ++k;
+    }
+}
+
+__device__ __forceinline__ void wba_flush_particle(int p, int idx,
+        const WbaWarpState& wba, const WbaPointers& wp)
+{
+    if (wp.sample_counts_d != nullptr) {
+        wp.sample_counts_d[idx] = wba.sample_count[p];
+    }
+    if (wp.sample_overflow_d != nullptr) {
+        wp.sample_overflow_d[idx] = wba.overflow[p];
+    }
+    if (wp.summary_d == nullptr) return;
+
+    const int n = wba.sample_count[p];
+    double* row = wp.summary_d + (size_t)idx * 12;
+    row[0] = wba.peta_0[p];
+    row[1] = wba_cfg_d.record_energy ? wba.E_0[p] : NAN;
+    row[2] = wba.t_last[p];
+    row[3] = wba.s_last[p];
+    row[4] = wba.th_last[p];
+    row[5] = wba.ze_last[p];
+    row[6] = wba.vp_last[p];
+    row[7] = wba.peta_last[p];
+    row[8] = wba_cfg_d.record_energy ? wba.E_last[p] : NAN;
+    if (n > 0) {
+        row[9] = wba.sum_s[p] / (double)n;
+        row[10] = wba.sum_peta[p] / (double)n;
+        row[11] = wba_cfg_d.record_energy ? wba.sum_E[p] / (double)n : NAN;
+    } else {
+        row[9] = NAN;
+        row[10] = NAN;
+        row[11] = NAN;
+    }
+}
+
+template<typename T, RHS id, bool coll, bool track_wba = false, typename... Args>
 __device__ void check_poincare_step(PoincareWarpState& hs, int p,
         const T* __restrict__ state, const T* __restrict__ derivs,
         const T* __restrict__ x_temp, const T* __restrict__ t,
         const T* __restrict__ dt, const T* __restrict__ mu,
-        double* __restrict__ hits_d){
+        double* __restrict__ hits_d,
+        WbaWarpState* wba, WbaPointers const& wba_ptrs,
+        const T* __restrict__ quadpts, Args... args){
     constexpr int nout = map_rhs_to_n_deriv_outputs<id, coll>();
 
     const double t0 = (double)t[p];
@@ -1607,6 +2163,11 @@ __device__ void check_poincare_step(PoincareWarpState& hs, int p,
         dense.pc[c] = dt_step * (-a1*k[0] + a3*k[1] - a4*k[2] + a5*k[3] - a6*k[4] + a7*k[5]);
         dense.pl[c] = dt_step * ( g1*k[0] - g3*k[1] + g4*k[2] - g5*k[3] + g6*k[4] - g7*k[5]);
     }
+
+    double u_wall = 1.0;
+    const double wall_bound_idx = find_poincare_wall(
+        dense, poincare_cfg_d.s_min, poincare_cfg_d.s_max, u_wall);
+    const bool has_wall = wall_bound_idx != 0.0;
 
     // Continuous unwrapped theta: split the step at u = 0.5 so no branch cut
     // jump can hide a phase-plane crossing.
@@ -1726,6 +2287,10 @@ __device__ void check_poincare_step(PoincareWarpState& hs, int p,
             if (p1 == p0) continue;
             const double q0 = (p0 - target) * inv_2pi;
             const double q1 = (p1 - target) * inv_2pi;
+            // Leave room for the neighboring integer indices and stream increment.
+            if (!isfinite(q0) || !isfinite(q1) || fabs(q0) >= 4.5e15 || fabs(q1) >= 4.5e15) {
+                continue;
+            }
             ph_p0[i] = p0;
             ph_p1[i] = p1;
             if (p1 > p0) {
@@ -1742,8 +2307,13 @@ __device__ void check_poincare_step(PoincareWarpState& hs, int p,
     }
 
     int cnt = hs.hit_count[p];
+    const int cnt_before = cnt;
     bool poincare_stop = false;
+    bool stop_by_bound = false;
+    double t_stop_hit = t1;
+    double u_stop = 1.0;
     const size_t base = (size_t)hs.p_idx[p] * (size_t)poincare_cfg_d.max_hits;
+
     while (true) {
         int best_kind = -1;
         int best_i = -1;
@@ -1767,6 +2337,30 @@ __device__ void check_poincare_step(PoincareWarpState& hs, int p,
                 best_u = vpar_u[j];
                 best_idx = idx_j;
             }
+        }
+
+        // Wall loss wins ties with a phase/vpar crossing at the same fraction,
+        // but a genuine stop hit strictly before u_wall still wins.
+        if (has_wall && (best_kind < 0 || u_wall <= best_u)) {
+            const double t_hit_wall = (u_wall == 0.0) ? t0 : t0 + u_wall * dt_step;
+            if (cnt < poincare_cfg_d.max_hits) {
+                const double x1_w = (u_wall == 0.0) ? y0[0] : dense.eval(0, u_wall);
+                const double x2_w = (u_wall == 0.0) ? y0[1] : dense.eval(1, u_wall);
+                double* row = hits_d + (base + (size_t)cnt) * POINCARE_HIT_COLS;
+                row[0] = t_hit_wall;
+                row[1] = wall_bound_idx;
+                row[2] = hypot(x1_w, x2_w);
+                row[3] = theta_at(u_wall, x1_w, x2_w);
+                row[4] = (u_wall == 0.0) ? zeta0 : zeta_at(u_wall);
+                row[5] = (u_wall == 0.0) ? y0[3] : dense.eval(3, u_wall);
+                row[6] = mu_step;
+                ++cnt;
+            }
+            poincare_stop = true;
+            stop_by_bound = true;
+            t_stop_hit = t_hit_wall;
+            u_stop = u_wall;
+            break;
         }
         if (best_kind < 0) break;
 
@@ -1795,6 +2389,8 @@ __device__ void check_poincare_step(PoincareWarpState& hs, int p,
             || (is_vpar && poincare_cfg_d.vpars_stop)
             || (poincare_cfg_d.max_hits > 0 && cnt >= poincare_cfg_d.max_hits)) {
             poincare_stop = true;
+            t_stop_hit = t_h;
+            u_stop = u;
             break;
         }
         if (is_vpar) {
@@ -1805,31 +2401,40 @@ __device__ void check_poincare_step(PoincareWarpState& hs, int p,
     }
 
     const double s1 = hypot(y1[0], y1[1]);
-    if (!poincare_stop) {
-        double bound_idx = 0.0;
-        if (!(s1 < poincare_cfg_d.s_max)) {
-            bound_idx = -1.0;
-        } else if (poincare_cfg_d.s_min > 0.0 && s1 <= poincare_cfg_d.s_min) {
-            bound_idx = -2.0;
-        }
-        if (bound_idx != 0.0) {
-            if (cnt < poincare_cfg_d.max_hits) {
-                double* row = hits_d + (base + (size_t)cnt) * POINCARE_HIT_COLS;
-                row[0] = t1;
-                row[1] = bound_idx;
-                row[2] = s1;
-                row[3] = theta1;
-                row[4] = zeta1;
-                row[5] = y1[3];
-                row[6] = mu_step;
-                ++cnt;
+
+    if constexpr (track_wba) {
+        const double t_valid_end = poincare_stop ? t_stop_hit : t1;
+        wba_sample_step<T, id>(p, hs.p_idx[p], dense, t0, dt_step, t_valid_end,
+            stop_by_bound, mu, *wba, wba_ptrs, quadpts, args...);
+
+        if (wba_ptrs.hit_sample_counts_d != nullptr && poincare_cfg_d.max_hits > 0) {
+            for (int h = cnt_before; h < cnt; ++h) {
+                const double t_h = hits_d[(base + (size_t)h) * POINCARE_HIT_COLS + 0];
+                const double raw_count =
+                    floor(t_h / wba_cfg_d.dt_save + 1e-12) + 1.0;
+                int sample_h = (raw_count >= (double)wba->sample_count[p])
+                    ? wba->sample_count[p] : (int)raw_count;
+                if (sample_h < 0) sample_h = 0;
+                wba_ptrs.hit_sample_counts_d[
+                    (size_t)hs.p_idx[p] * (size_t)poincare_cfg_d.max_hits
+                    + (size_t)h] = sample_h;
             }
-            poincare_stop = true;
         }
     }
 
     hs.hit_count[p] = cnt;
     hs.stopped[p] = poincare_stop;
+    if (poincare_stop) {
+        hs.stop_t[p] = t_stop_hit;
+        for (int c = 0; c < 4; ++c) {
+            double value = (u_stop == 0.0) ? y0[c] : dense.eval(c, u_stop);
+            if (c == 2 && u_stop != 0.0) {
+                value = wrap_periodic_T(value, two_pi, inv_2pi);
+            }
+            hs.stop_state[c * PARTICLES_PER_BLOCK + p] = value;
+        }
+        return;
+    }
     if (s1 > 0.0) {
         const double th1_p = atan2(y1[1], y1[0]);
         hs.theta_unwrapped[p] = th1_p
@@ -1914,11 +2519,14 @@ __device__ void collision_kick(T* state, T* mu, const T* __restrict__ derivs,
 
 // this function estimates error, accepts/rejects the proposed step
 // and adjust the step size
-template<typename T, RHS id, bool coll, bool track_hits = false>
+template<typename T, RHS id, bool coll, bool track_hits = false, bool track_wba = false, typename... Args>
 __device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, const double* __restrict__ tmax, T* __restrict__ state, T* __restrict__ derivs, const T* __restrict__ x_temp,
                             bool* __restrict__ has_left, const T* __restrict__ dtmax, const bool* __restrict__ is_valid,
+                            const T* __restrict__ quadpts_arr, WbaWarpState* wba,
+                            WbaPointers const& wba_ptrs,
                             T* mu = nullptr, curandStatePhilox4_32_10_t* rng = nullptr, T* v_out = nullptr,
-                            PoincareWarpState* hs = nullptr, double* hits_d = nullptr){
+                            PoincareWarpState* hs = nullptr, double* hits_d = nullptr,
+                            Args... args){
     // identify a particle and state index
     const int lane = warp_lane();
     const int p = lane & (PARTICLES_PER_BLOCK - 1);   // particle
@@ -1963,17 +2571,21 @@ __device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, const double*
     // seven stage derivatives.  warp_sync() publishes them to lanes 1..3.
     if constexpr (track_hits && map_rhs_to_coord<id>() == CoordSys::Boozer) {
         if (accept && state_id == 0) {
-            check_poincare_step<T, id, coll>(*hs, p, state, derivs, x_temp, t, dt, mu, hits_d);
+            check_poincare_step<T, id, coll, track_wba>(*hs, p, state, derivs,
+                x_temp, t, dt, mu, hits_d, wba, wba_ptrs, quadpts_arr, args...);
         }
         warp_sync();
     }
 
     if(accept){
-        state[state_id*PARTICLES_PER_BLOCK + p] = x_temp[(state_id+1)*PARTICLES_PER_BLOCK + p];
+        const bool stopped = track_hits && hs->stopped[p];
+        const int state_offset = state_id * PARTICLES_PER_BLOCK + p;
+        state[state_offset] = stopped ? static_cast<T>(hs->stop_state[state_offset])
+                                     : x_temp[state_offset + PARTICLES_PER_BLOCK];
 
         // if accepting a state in Boozer coordinates, wrap zeta to [0, 2pi] to avoid numerical issues with large values of zeta
         if constexpr (map_rhs_to_coord<id>() == CoordSys::Boozer){
-            if (state_id == 2) { // zeta
+            if (state_id == 2 && !stopped) { // zeta
                 constexpr T two_pi = static_cast<T>(2.0 * M_PI);
                 constexpr T inv_two_pi = static_cast<T>(1.0 / (2.0 * M_PI));
                 state[state_id*PARTICLES_PER_BLOCK + p] =
@@ -2009,7 +2621,9 @@ __device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, const double*
             if(T(0.5) < max_err){
                 dt_new = dt_p;
             }
-            t[p] += dt_p;
+            const T t_next = t[p] + dt_p;
+            if (t_next <= t[p]) has_left[p] = true;
+            t[p] = track_hits && hs->stopped[p] ? static_cast<T>(hs->stop_t[p]) : t_next;
         }
         dt_new = min(dt_new, dtmax[p]);
         // Collisional and Poincare kernels land exactly on tmax, as solve_sde
@@ -2021,10 +2635,12 @@ __device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, const double*
                 dt_new = min(dt_new, T(tmax[p] - t[p]));
             }
         }
+        if (!(dt_p > T(0)) || !isfinite(dt_new) || dt_new <= T(0)
+            || (!accept && dt_new >= dt_p)) has_left[p] = true;
         dt[p] = dt_new;
     }
     warp_sync();
-    if(accept && state_id == 0){
+    if(accept && state_id == 0 && !has_left[p]){
         if constexpr (coll){
             bool do_kick = true;
             if constexpr (track_hits) {
@@ -2044,12 +2660,33 @@ __device__ void adjust_time(T* __restrict__ t, T* __restrict__ dt, const double*
                 }
                 collision_kick<T, id>(state, mu, derivs, (double)dt_p, s_flux, rng, v_out);
             } else {
-                // A stopped particle takes no kick, but its reported speed must
-                // still be refreshed from (v_par, mu, |B|) at the stop point.
-                constexpr int nout = map_rhs_to_n_deriv_outputs<id, true>();
-                constexpr int modB_slot = map_rhs_to_n_deriv_outputs<id, false>();
+                // A stopped particle takes no kick. Evaluate |B| at the
+                // localized stop state so v_out matches (v_par, mu, |B|) there.
                 const double v_par = (double)state[3*PARTICLES_PER_BLOCK + p];
-                const double B = (double)derivs[(nout*6 + modB_slot)*PARTICLES_PER_BLOCK + p];
+                double B;
+                if constexpr (map_rhs_to_coord<id>() == CoordSys::Boozer) {
+                    constexpr int ncols = map_rhs_to_n_interpolants<id, coll>();
+                    const double x1 = (double)state[0*PARTICLES_PER_BLOCK + p];
+                    const double x2 = (double)state[1*PARTICLES_PER_BLOCK + p];
+                    const double zeta = (double)state[2*PARTICLES_PER_BLOCK + p];
+                    const double s = hypot(x1, x2);
+                    const bool sym = x2 < 0.0;
+                    const double theta_sym = atan2(fabs(x2), x1);
+                    const double period = grid_ranges_d[9];
+                    double z = wrap_periodic_T(zeta, period, inv_grid_end_d[2]);
+                    if (sym) z = period - z;
+                    const WbaScalarAxis ax = wba_axis_weights(s, 0);
+                    const WbaScalarAxis ay = wba_axis_weights(theta_sym, 1);
+                    const WbaScalarAxis az = wba_axis_weights(z, 2);
+                    const int cell_idx = ax.cell * n_x2_d * n_x3_d
+                                       + ay.cell * n_x3_d + az.cell;
+                    B = wba_sum_3d(quadpts_arr, ncols, cell_idx, 0,
+                        ax.w, ay.w, az.w);
+                } else {
+                    constexpr int nout = map_rhs_to_n_deriv_outputs<id, true>();
+                    constexpr int modB_slot = map_rhs_to_n_deriv_outputs<id, false>();
+                    B = (double)derivs[(nout*6 + modB_slot)*PARTICLES_PER_BLOCK + p];
+                }
                 const double v2 = v_par*v_par + 2.0*(double)mu[p]*B;
                 v_out[p] = (isfinite(B) && isfinite(v2) && v2 >= 0.0)
                     ? (T)sqrt(v2) : (T)NAN;
@@ -2120,10 +2757,10 @@ struct WarpShared {
  * WarpShared slice, synchronizing exclusively via __syncwarp() /
  * __ballot_sync() with zero cross-warp barriers.
  */
-template<typename T, RHS id, bool coll, bool use_1d_flux, bool track_hits = false, typename... Args>
+template<typename T, RHS id, bool coll, bool use_1d_flux, bool track_hits = false, bool track_wba = false, typename... Args>
 __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict__ quadpts_arr, T* derivs, T* mu,
                                             double* tmax,T* t, T* dt, T* dtmax, const T* __restrict__ v_init,
-                                            double* hits_d, int* hit_counts_d, Args... args){
+                                            double* hits_d, int* hit_counts_d, WbaPointers wba_ptrs, Args... args){
     constexpr int W = TRACE_WARPS_PER_BLOCK;
     constexpr int nout = map_rhs_to_n_deriv_outputs<id, coll>();
     constexpr int ncols = coll ? 8 : 7;
@@ -2141,6 +2778,12 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
     PoincareWarpState* hs_ptr = nullptr;
     if constexpr (track_hits) {
         hs_ptr = &hs;
+    }
+    using WbaWarpT = std::conditional_t<track_wba, WbaWarpState, EmptyWbaWarpState>;
+    __shared__ WbaWarpT s_wba[W];
+    WbaWarpState* wba_ptr = nullptr;
+    if constexpr (track_wba) {
+        wba_ptr = &s_wba[warp_id];
     }
     T* block_derivs = TRACE_SHARED_DERIVS
         ? ws.derivs
@@ -2182,6 +2825,10 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
                     T(ws.block_tmax[lane] - ws.block_t[lane]));
             }
         }
+        if constexpr (track_wba) {
+            wba_begin_particle<T, id>(lane, idx, ws.state, ws.block_mu,
+                0.0, *wba_ptr, wba_ptrs, quadpts_arr, args...);
+        }
 
         // Drain immediately-finished particles (e.g. tmax <= 0) and claim
         // remaining work so batches larger than the initial wave write every row.
@@ -2197,6 +2844,9 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
             }
             if constexpr (track_hits) {
                 hit_counts_d[idx] = hs.hit_count[lane];
+            }
+            if constexpr (track_wba) {
+                wba_flush_particle(lane, idx, *wba_ptr, wba_ptrs);
             }
             idx = atomicAdd(&next_particle_d, 1);
             if(idx < nparticles_d){
@@ -2228,6 +2878,10 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
                         ws.block_dt[lane] = min(ws.block_dt[lane],
                             T(ws.block_tmax[lane] - ws.block_t[lane]));
                     }
+                }
+                if constexpr (track_wba) {
+                    wba_begin_particle<T, id>(lane, idx, ws.state, ws.block_mu,
+                        0.0, *wba_ptr, wba_ptrs, quadpts_arr, args...);
                 }
             } else {
                 ws.is_valid[lane] = false;
@@ -2264,13 +2918,17 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
                                     ws.block_t, ws.block_dt, ws.symmetry_exploited, ws.state, ws.block_mu, ws.is_valid, args...);
         }
         if constexpr (coll){
-            adjust_time<T, id, coll, track_hits>(ws.block_t, ws.block_dt, ws.block_tmax, ws.state, block_derivs, ws.x_temp, ws.has_left, ws.block_dtmax, ws.is_valid,
-                               ws.block_mu, &ws.rng_state[p_lane], ws.v_tot, hs_ptr, hits_d);
+            adjust_time<T, id, coll, track_hits, track_wba>(ws.block_t, ws.block_dt, ws.block_tmax, ws.state, block_derivs, ws.x_temp, ws.has_left, ws.block_dtmax, ws.is_valid,
+                               quadpts_arr, wba_ptr, wba_ptrs,
+                               ws.block_mu, &ws.rng_state[p_lane], ws.v_tot, hs_ptr, hits_d, args...);
         } else if constexpr (track_hits){
-            adjust_time<T, id, coll, track_hits>(ws.block_t, ws.block_dt, ws.block_tmax, ws.state, block_derivs, ws.x_temp, ws.has_left, ws.block_dtmax, ws.is_valid,
-                               ws.block_mu, nullptr, nullptr, hs_ptr, hits_d);
+            adjust_time<T, id, coll, track_hits, track_wba>(ws.block_t, ws.block_dt, ws.block_tmax, ws.state, block_derivs, ws.x_temp, ws.has_left, ws.block_dtmax, ws.is_valid,
+                               quadpts_arr, wba_ptr, wba_ptrs,
+                               ws.block_mu, nullptr, nullptr, hs_ptr, hits_d, args...);
         } else {
-            adjust_time<T, id, coll, track_hits>(ws.block_t, ws.block_dt, ws.block_tmax, ws.state, block_derivs, ws.x_temp, ws.has_left, ws.block_dtmax, ws.is_valid);
+            adjust_time<T, id, coll, track_hits, track_wba>(ws.block_t, ws.block_dt, ws.block_tmax, ws.state, block_derivs, ws.x_temp, ws.has_left, ws.block_dtmax, ws.is_valid,
+                               quadpts_arr, wba_ptr, wba_ptrs,
+                               nullptr, nullptr, nullptr, nullptr, nullptr, args...);
         }
 
         if(lane < PARTICLES_PER_BLOCK){
@@ -2287,6 +2945,9 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
                 }
                 if constexpr (track_hits) {
                     hit_counts_d[idx] = hs.hit_count[lane];
+                }
+                if constexpr (track_wba) {
+                    wba_flush_particle(lane, idx, *wba_ptr, wba_ptrs);
                 }
 
                 idx = atomicAdd(&next_particle_d, 1);
@@ -2321,6 +2982,10 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
                                 T(ws.block_tmax[lane] - ws.block_t[lane]));
                         }
                     }
+                    if constexpr (track_wba) {
+                        wba_begin_particle<T, id>(lane, idx, ws.state, ws.block_mu,
+                            0.0, *wba_ptr, wba_ptrs, quadpts_arr, args...);
+                    }
                 } else {
                     ws.is_valid[lane] = false;
                 }
@@ -2331,6 +2996,205 @@ __global__ void  particle_trace_kernel(T* out, T* init_pos, const T* __restrict_
     return;
 }
 
+
+// ---------------------------------------------------------------------------
+// Reduce the device-resident peta prefix and compute the exact return_DA
+// metric.  One block per (eval point, particle); grid.y strides over particles
+// so arbitrarily large batches never exceed the CUDA grid-dimension limits.
+// ---------------------------------------------------------------------------
+__global__ void compute_wba_da_kernel(
+        const double* __restrict__ peta_buf_d,
+        const double* __restrict__ energy_buf_d,
+        const int* __restrict__ sample_counts_d,
+        const double* __restrict__ summary_d,
+        const double* __restrict__ hits_d,
+        const int* __restrict__ hit_counts_d,
+        const int* __restrict__ hit_sample_counts_d,
+        const int* __restrict__ eval_indices_d,
+        int nparticles, int n_evals, int max_samples, int max_hits,
+        int eval_mode, int hits_per_map, double seg_tmax,
+        double* __restrict__ da_values_d,
+        double* __restrict__ da_times_d,
+        double* __restrict__ eval_petas_d,
+        double* __restrict__ eval_energies_d)
+{
+    const int e = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nthreads = blockDim.x;
+    const double dt_save = wba_cfg_d.dt_save;
+    const bool record_energy = wba_cfg_d.record_energy;
+
+    __shared__ double sh_gT[256];
+    __shared__ double sh_gpT[256];
+    __shared__ double sh_gt[256];
+    __shared__ double sh_gpt[256];
+    __shared__ double sh_maxabs[256];
+
+    for (int p = blockIdx.y; p < nparticles; p += gridDim.y) {
+        int N = 0;
+        double eval_time = NAN;
+        double eval_peta = NAN;
+        double eval_energy = NAN;
+
+        if (eval_mode == 0) {
+            const int req = __ldg(eval_indices_d + e);
+            const int sc = sample_counts_d[p];
+            const double* srow = summary_d + (size_t)p * 12;
+            if (req == -1) {
+                N = (sc > 10) ? sc : 0;
+                eval_time = srow[2];
+                eval_peta = srow[7];
+                eval_energy = srow[8];
+            } else if (req >= 0 && req < sc) {
+                N = req;
+                eval_time = (double)req * dt_save;
+                eval_peta = peta_buf_d[(size_t)p * (size_t)max_samples + (size_t)req];
+                eval_energy = (record_energy && energy_buf_d != nullptr)
+                    ? energy_buf_d[(size_t)p * (size_t)max_samples + (size_t)req]
+                    : NAN;
+            }
+        } else {
+            const int step = __ldg(eval_indices_d + e);
+            if (step >= 0 && max_hits > 0 && hits_d != nullptr
+                && hit_sample_counts_d != nullptr) {
+                const long long target_hit_ll =
+                    (long long)hits_per_map * ((long long)step + 1LL) - 1LL;
+                if (target_hit_ll >= 0
+                    && target_hit_ll < (long long)hit_counts_d[p]
+                    && target_hit_ll < (long long)max_hits) {
+                    const int target_hit = (int)target_hit_ll;
+                    bool valid = true;
+                    for (int h = 0; h <= target_hit; ++h) {
+                        const double* row = hits_d
+                            + ((size_t)p * (size_t)max_hits + (size_t)h)
+                              * POINCARE_HIT_COLS;
+                        if (row[1] != 0.0) {
+                            valid = false;
+                            break;
+                        }
+                        const double prev_t = (h == 0) ? 0.0
+                            : hits_d[((size_t)p * (size_t)max_hits
+                                      + (size_t)(h - 1)) * POINCARE_HIT_COLS];
+                        if (!(row[0] - prev_t <= seg_tmax)) {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if (valid) {
+                        N = hit_sample_counts_d[
+                            (size_t)p * (size_t)max_hits + (size_t)target_hit];
+                        if (N < 0) N = 0;
+                        if (N > max_samples) N = max_samples;
+                        const double* row = hits_d
+                            + ((size_t)p * (size_t)max_hits + (size_t)target_hit)
+                              * POINCARE_HIT_COLS;
+                        eval_time = row[0];
+                        if (N > 0) {
+                            const size_t idx =
+                                (size_t)p * (size_t)max_samples + (size_t)(N - 1);
+                            eval_peta = peta_buf_d[idx];
+                            eval_energy = (record_energy && energy_buf_d != nullptr)
+                                ? energy_buf_d[idx] : NAN;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (N < 0) N = 0;
+        if (N > max_samples) N = max_samples;
+
+        double DA = NAN;
+        if (N >= 4) {
+            const size_t T_idx = static_cast<size_t>(N);
+            const size_t t_idx = T_idx / 2u;
+            const size_t nthreads_u = static_cast<size_t>(nthreads);
+            const size_t tid_u = static_cast<size_t>(tid);
+            const size_t pbase = (size_t)p * (size_t)max_samples;
+
+            double sum_gT = 0.0;
+            double sum_gpT = 0.0;
+            double sum_gt = 0.0;
+            double sum_gpt = 0.0;
+            double max_abs = 0.0;
+
+            for (size_t k = 1u + tid_u; k + 1u < T_idx; k += nthreads_u) {
+                const double s = (double)k / (double)(T_idx - 1u);
+                const double g = exp(-1.0 / (s * (1.0 - s)));
+                const double mom = peta_buf_d[pbase + k];
+                sum_gT += g;
+                sum_gpT += g * mom;
+            }
+            if (t_idx >= 3u) {
+                for (size_t k = 1u + tid_u; k + 1u < t_idx; k += nthreads_u) {
+                    const double s = (double)k / (double)(t_idx - 1u);
+                    const double g = exp(-1.0 / (s * (1.0 - s)));
+                    const double mom = peta_buf_d[pbase + k];
+                    sum_gt += g;
+                    sum_gpt += g * mom;
+                }
+            }
+            for (size_t k = tid_u; k < T_idx; k += nthreads_u) {
+                const double mom = peta_buf_d[pbase + k];
+                if (isfinite(mom)) {
+                    max_abs = fmax(max_abs, fabs(mom));
+                }
+            }
+
+            sh_gT[tid] = sum_gT;
+            sh_gpT[tid] = sum_gpT;
+            sh_gt[tid] = sum_gt;
+            sh_gpt[tid] = sum_gpt;
+            sh_maxabs[tid] = max_abs;
+            __syncthreads();
+            for (int stride = nthreads / 2; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    sh_gT[tid] += sh_gT[tid + stride];
+                    sh_gpT[tid] += sh_gpT[tid + stride];
+                    sh_gt[tid] += sh_gt[tid + stride];
+                    sh_gpt[tid] += sh_gpt[tid + stride];
+                    sh_maxabs[tid] = fmax(sh_maxabs[tid], sh_maxabs[tid + stride]);
+                }
+                __syncthreads();
+            }
+
+            if (tid == 0) {
+                const double g_t_int = dt_save * sh_gt[0];
+                const double g_T_int = dt_save * sh_gT[0];
+                if ((fabs(g_t_int) <= 1e-8 && fabs(g_T_int) <= 1e-8)
+                    || !(g_t_int > 0.0) || !(g_T_int > 0.0)) {
+                    DA = NAN;
+                } else {
+                    const double t_wavg = sh_gpt[0] / sh_gt[0];
+                    const double T_wavg = sh_gpT[0] / sh_gT[0];
+                    const double diff = fabs(t_wavg - T_wavg);
+                    const double denom = 0.5 * (fabs(t_wavg) + fabs(T_wavg));
+                    if (diff == 0.0) {
+                        DA = 16.0;
+                    } else {
+                        const double da_abs = (denom > 0.0)
+                            ? -log10(diff / denom) : -INFINITY;
+                        const double da_rel = (sh_maxabs[0] > 0.0)
+                            ? -log10(diff / sh_maxabs[0]) : -INFINITY;
+                        DA = fmax(da_rel, da_abs);
+                    }
+                }
+                const size_t out_idx = (size_t)p * (size_t)n_evals + (size_t)e;
+                da_values_d[out_idx] = DA;
+                da_times_d[out_idx] = eval_time;
+                eval_petas_d[out_idx] = eval_peta;
+                eval_energies_d[out_idx] = eval_energy;
+            }
+        } else if (tid == 0) {
+            const size_t out_idx = (size_t)p * (size_t)n_evals + (size_t)e;
+            da_values_d[out_idx] = NAN;
+            da_times_d[out_idx] = eval_time;
+            eval_petas_d[out_idx] = eval_peta;
+            eval_energies_d[out_idx] = eval_energy;
+        }
+        __syncthreads();
+    }
+}
 
 static void cuda_throw(cudaError_t code, const char* op)
 {
@@ -2569,9 +3433,13 @@ static void validate_and_upload_poincare_config(
     }
 
     PoincareConfig cfg{};
+    constexpr double two_pi = 2.0 * M_PI;
     cfg.n_phases = static_cast<int>(n_phases);
     for (size_t i = 0; i < n_phases; ++i) {
-        cfg.phases[i] = phases[i];
+        double ph = std::fmod(phases[i], two_pi);
+        if (ph < 0.0) ph += two_pi;
+        if (ph >= two_pi) ph = 0.0;
+        cfg.phases[i] = ph;
         cfg.n_zetas[i] = n_zetas[i];
         cfg.m_thetas[i] = m_thetas[i];
         cfg.omegas[i] = omegas[i];
@@ -3063,12 +3931,12 @@ void DeviceInterpolantTable<T>::release_checked()
 
 template <typename T>
 void DeviceInterpolantTable<T>::check_compatible(py::array_t<double> x1_range, py::array_t<double> x2_range,
-    py::array_t<double> x3_range, int ncols) const
+    py::array_t<double> x3_range, int ncols, bool check_device) const
 {
     if (s_.d_quad_pts == nullptr) {
         throw std::invalid_argument("the device interpolant table is empty or has been released");
     }
-    if (!is_valid()) {
+    if (check_device && !is_valid()) {
         throw std::runtime_error("the device interpolant table is no longer valid on this CUDA "
             "device (the context was reset or the active device changed); "
             "release it and upload the table again");
@@ -3151,10 +4019,11 @@ static void upload_grid_ranges(const double grid_ranges[12])
 // existing kernels keep their registers and shared memory. When track_hits
 // is true, device outputs are copied straight into the caller-provided NumPy
 // buffers to avoid double host allocation.
-template<typename T, RHS id, bool coll, bool track_hits = false, typename... Args>
+template<typename T, RHS id, bool coll, bool track_hits = false, bool track_wba = false, typename... Args>
 static vector<T> gpu_trace_impl(DeviceInterpolantTable<T> const& table,
     py::array_t<T> loc_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in,
-    int nparticles, int max_hits, T* rows_dst, double* hits_dst, int* hit_counts_dst, Args... args){
+    int nparticles, int max_hits, T* rows_dst, double* hits_dst, int* hit_counts_dst,
+    WbaPointers wba_ptrs, Args... args){
 
     //  read data in from python
     T* loc_init_arr = create_array(loc_init);
@@ -3264,9 +4133,9 @@ static vector<T> gpu_trace_impl(DeviceInterpolantTable<T> const& table,
 
     // the 1D flux shortcut runs when every flux column the RHS requires is 1D
     constexpr unsigned int req_1d_mask = rhs_required_1d_mask<id>();
-    auto trace_kernel = particle_trace_kernel<T, id, coll, req_1d_mask != 0u, track_hits, Args...>;
+    auto trace_kernel = particle_trace_kernel<T, id, coll, req_1d_mask != 0u, track_hits, track_wba, Args...>;
     if ((flux_1d_mask & req_1d_mask) != req_1d_mask) {
-        trace_kernel = particle_trace_kernel<T, id, coll, false, track_hits, Args...>;
+        trace_kernel = particle_trace_kernel<T, id, coll, false, track_hits, track_wba, Args...>;
     }
 
     // compute maximum number of blocks for a single wave for persistent
@@ -3306,7 +4175,7 @@ static vector<T> gpu_trace_impl(DeviceInterpolantTable<T> const& table,
     cuda_throw(cudaMemcpyToSymbol(next_particle_d, &n_total_threads, sizeof(int)), "cudaMemcpyToSymbol(next_particle_d)");
     trace_kernel<<<nblks, trace_threads>>>(out_d.get(), init_pos_d.get(), quadpts_d, derivs_d.get(),
         mu_d.get(), tmax_d.get(), t_d.get(), dt_d.get(), dtmax_d.get(), v_init_d.get(),
-        hits_d.get(), hit_counts_d.get(), args...);
+        hits_d.get(), hit_counts_d.get(), wba_ptrs, args...);
     cuda_throw(cudaPeekAtLastError(), "particle_trace_kernel launch");
 
     vector<T> rows_vec;
@@ -3339,7 +4208,8 @@ static vector<T> gpu_tracing(DeviceInterpolantTable<T> const& table,
     py::array_t<T> loc_init, double m, double q, double vtotal, py::array_t<T> vtang, py::array_t<double> tmax, double tol, py::array_t<T> dt_in, py::array_t<T> mu_in,
     int nparticles, Args... args){
     return gpu_trace_impl<T, id, coll, false>(table, loc_init, m, q, vtotal,
-        vtang, tmax, tol, dt_in, mu_in, nparticles, 0, nullptr, nullptr, nullptr, args...);
+        vtang, tmax, tol, dt_in, mu_in, nparticles, 0, nullptr, nullptr, nullptr,
+        WbaPointers{}, args...);
 }
 
 // Each legacy entry point below uploads its quad_pts into a DeviceInterpolantTable
@@ -3678,7 +4548,8 @@ static PoincareArrays poincare_gpu_tracing(DeviceInterpolantTable<double> const&
     py::array_t<int> hit_counts(nparticles);
     gpu_trace_impl<double, id, coll, true>(table, stz_init, m, q, vtotal, vtang,
         tmax, tol, dt_in, mu_in, nparticles, max_hits,
-        endpoints.mutable_data(), hits.mutable_data(), hit_counts.mutable_data(), args...);
+        endpoints.mutable_data(), hits.mutable_data(), hit_counts.mutable_data(),
+        WbaPointers{}, args...);
     return PoincareArrays(endpoints, hits, hit_counts);
 }
 
@@ -3907,6 +4778,735 @@ SAW_COLLISION_POINCARE_ENTRY_POINTS(boozer_saw_nok_collision_poincare_gpu_tracin
 #undef POINCARE_TAIL_ARGS
 #undef SAW_POINCARE_PREFIX_ARGS
 
+// ---------------------------------------------------------------------------
+// Device memory query and Weighted Birkhoff averaging entry points.
+// ---------------------------------------------------------------------------
+std::pair<size_t, size_t> cuda_mem_get_info()
+{
+    size_t free_bytes = 0;
+    size_t total_bytes = 0;
+    cuda_throw(cudaMemGetInfo(&free_bytes, &total_bytes), "cudaMemGetInfo");
+    return {free_bytes, total_bytes};
+}
+
+static WbaArrays empty_wba_arrays(int nparticles, int n_evals, int max_hits)
+{
+    py::array_t<double> endpoints({(py::ssize_t)nparticles, (py::ssize_t)7});
+    py::array_t<double> hits({(py::ssize_t)nparticles, (py::ssize_t)max_hits,
+                              (py::ssize_t)POINCARE_HIT_COLS});
+    py::array_t<int> hit_counts(nparticles);
+    py::array_t<int> sample_counts(nparticles);
+    py::array_t<int> sample_overflow(nparticles);
+    py::array_t<double> da_values({(py::ssize_t)nparticles, (py::ssize_t)n_evals});
+    py::array_t<double> da_times({(py::ssize_t)nparticles, (py::ssize_t)n_evals});
+    py::array_t<double> eval_petas({(py::ssize_t)nparticles, (py::ssize_t)n_evals});
+    py::array_t<double> eval_energies({(py::ssize_t)nparticles, (py::ssize_t)n_evals});
+    py::array_t<double> summary({(py::ssize_t)nparticles, (py::ssize_t)12});
+    return WbaArrays(endpoints, hits, hit_counts, sample_counts, sample_overflow,
+        da_values, da_times, eval_petas, eval_energies, summary);
+}
+
+struct WbaValidated {
+    int n_x1 = 0;
+    int n_evals = 0;
+    int max_hits = 0;
+    int max_samples = 0;
+    int hits_per_map = 0;
+    double inv_denom = 0.0;
+};
+
+static void validate_wba_cell_buffer(py::array_t<double> const& cells, int n_x1,
+    const char* name)
+{
+    const size_t count = 4u * static_cast<size_t>(n_x1);
+    require_buffer(cells, count, name, " must hold exactly 4*n_x1 finite values");
+    py::buffer_info info = cells.request();
+    if (info.itemsize != static_cast<ssize_t>(sizeof(double))) {
+        throw std::invalid_argument(std::string(name) + " must hold float64 values");
+    }
+    if (static_cast<size_t>(info.size) != count) {
+        throw std::invalid_argument(
+            std::string(name) + " must hold exactly 4*n_x1 finite values");
+    }
+    const unsigned char* bytes = static_cast<const unsigned char*>(info.ptr);
+    for (size_t i = 0; i < count; ++i) {
+        double val;
+        std::memcpy(&val, bytes + i * sizeof(double), sizeof(double));
+        if (!std::isfinite(val)) {
+            throw std::invalid_argument(std::string(name) + " must hold finite values");
+        }
+    }
+}
+
+static bool wba_launch_needed(DeviceInterpolantTable<double> const& table,
+    py::array_t<double> const& x1_range, py::array_t<double> const& x2_range,
+    py::array_t<double> const& x3_range, int ncols, int nparticles)
+{
+    if (nparticles < 0) {
+        throw std::invalid_argument("nparticles must be non-negative");
+    }
+    if (nparticles > std::numeric_limits<int>::max() / 8) {
+        throw std::invalid_argument("nparticles exceeds 32-bit kernel indexing");
+    }
+    // Skip CUDA driver pointer/context queries on empty batches so zero-particle
+    // cached-table calls remain strictly host-only (zero CUDA API calls).
+    table.check_compatible(x1_range, x2_range, x3_range, ncols, nparticles > 0);
+    return nparticles > 0;
+}
+
+static void validate_wba_finite_values(py::array_t<double> const& values,
+    size_t count, const char* name, bool require_nonnegative = false)
+{
+    py::buffer_info info = values.request();
+    if (info.itemsize != static_cast<ssize_t>(sizeof(double))) {
+        throw std::invalid_argument(std::string(name) + " must hold float64 values");
+    }
+    if (info.size < 0 || static_cast<size_t>(info.size) < count) {
+        throw std::invalid_argument(std::string(name) + " has too few entries");
+    }
+    const unsigned char* bytes = static_cast<const unsigned char*>(info.ptr);
+    for (size_t i = 0; i < count; ++i) {
+        double val;
+        std::memcpy(&val, bytes + i * sizeof(double), sizeof(double));
+        if (!std::isfinite(val)) {
+            throw std::invalid_argument(std::string(name) + " must hold finite values");
+        }
+        if (require_nonnegative && val < 0.0) {
+            throw std::invalid_argument(std::string(name)
+                + " must hold non-negative values");
+        }
+    }
+}
+
+static bool wba_raw_launch_needed(py::array_t<double> const& quad_pts,
+    py::array_t<double> const& srange, py::array_t<double> const& trange,
+    py::array_t<double> const& zrange, int ncols, int nparticles)
+{
+    const bool launch = raw_launch_needed(quad_pts, srange, trange, zrange, ncols, nparticles);
+    validate_wba_finite_values(quad_pts, static_cast<size_t>(quad_pts.size()), "quad_pts");
+    return launch;
+}
+
+static WbaValidated validate_wba_inputs(
+    py::array_t<double> const& srange, py::array_t<double> const& psip_cells,
+    std::optional<py::array_t<double>> const& I_cells,
+    double dt_save, int64_t max_samples,
+    int64_t helicity_M, int64_t helicity_N, int64_t helicity_Mp, int64_t helicity_Np,
+    int eval_mode, const vector<int>& eval_indices, int64_t hits_per_map,
+    int64_t max_hits, double seg_tmax, int nparticles,
+    double m, double q, double vtotal, double tol, double psi0,
+    py::array_t<double> const& stz_init, py::array_t<double> const& vtang,
+    py::array_t<double> const& tmax, py::array_t<double> const& dt_in,
+    py::array_t<double> const& mu_in)
+{
+    if (nparticles < 0) {
+        throw std::invalid_argument("nparticles must be non-negative");
+    }
+    if (nparticles > std::numeric_limits<int>::max() / 8) {
+        throw std::invalid_argument("nparticles exceeds 32-bit kernel indexing");
+    }
+    if (max_samples < 1 || max_samples > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("max_samples must be in [1, INT_MAX]");
+    }
+    if (!std::isfinite(dt_save) || !(dt_save > 0.0)) {
+        throw std::invalid_argument("dt_save must be finite and positive");
+    }
+    constexpr int64_t helicity_limit = int64_t{1} << 53;
+    // Signed comparisons also cover INT64_MIN, whose magnitude is unrepresentable.
+    for (int64_t h : {helicity_M, helicity_N, helicity_Mp, helicity_Np}) {
+        if (h < -helicity_limit || h > helicity_limit) {
+            throw std::invalid_argument("the helicities must be in [-2**53, 2**53]");
+        }
+    }
+    const __int128 det = static_cast<__int128>(helicity_Np) * helicity_M
+                       - static_cast<__int128>(helicity_N) * helicity_Mp;
+    if (det == 0) {
+        throw std::invalid_argument("the helicities must give a non-zero Jacobian determinant");
+    }
+    const double inv_denom = 1.0 / static_cast<double>(det);
+    if (!std::isfinite(inv_denom)) {
+        throw std::invalid_argument("the inverse helicity Jacobian determinant must be finite");
+    }
+    if (eval_mode != 0 && eval_mode != 1) {
+        throw std::invalid_argument("eval_mode must be 0 or 1");
+    }
+    if (max_hits < 0 || max_hits > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("max_hits must be in [0, INT_MAX]");
+    }
+    if (hits_per_map < 1 || hits_per_map > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("hits_per_map must be in [1, INT_MAX]");
+    }
+    if (!std::isfinite(seg_tmax) || seg_tmax < 0.0
+        || (eval_mode == 1 && seg_tmax == 0.0)) {
+        throw std::invalid_argument("seg_tmax must be finite and non-negative, and positive when eval_mode == 1");
+    }
+    if (eval_indices.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("eval_indices has too many entries");
+    }
+    for (int index : eval_indices) {
+        // -1 is the documented mode-0 final-sample sentinel; every other
+        // negative index (and any negative map step in mode 1) is invalid.
+        if (index < 0 && !(eval_mode == 0 && index == -1)) {
+            throw std::invalid_argument("eval_indices must be non-negative");
+        }
+    }
+    if (!std::isfinite(m) || !(m > 0.0)) {
+        throw std::invalid_argument("m must be finite and positive");
+    }
+    if (!std::isfinite(q) || q == 0.0) {
+        throw std::invalid_argument("q must be finite and non-zero");
+    }
+    if (!std::isfinite(vtotal) || !(vtotal > 0.0)) {
+        throw std::invalid_argument("vtotal must be finite and positive");
+    }
+    if (!std::isfinite(tol) || !(tol > 0.0)) {
+        throw std::invalid_argument("tol must be finite and positive");
+    }
+    if (!std::isfinite(psi0) || psi0 == 0.0) {
+        throw std::invalid_argument("psi0 must be finite and non-zero");
+    }
+    if (!std::isfinite(1.0 / (psi0 * q))) {
+        throw std::invalid_argument("1 / (psi0 * q) must be finite");
+    }
+
+    WbaValidated out;
+    double srange_ext[3];
+    out.n_x1 = read_grid_range(srange, srange_ext, "srange");
+    out.n_evals = static_cast<int>(eval_indices.size());
+    out.max_hits = static_cast<int>(max_hits);
+    out.max_samples = static_cast<int>(max_samples);
+    out.hits_per_map = (eval_mode == 1) ? static_cast<int>(hits_per_map) : 0;
+    out.inv_denom = inv_denom;
+
+    validate_wba_cell_buffer(psip_cells, out.n_x1, "psip_cells");
+    if (I_cells.has_value()) {
+        validate_wba_cell_buffer(*I_cells, out.n_x1, "I_cells");
+    }
+
+    validate_particle_buffers(stz_init, vtang, tmax, dt_in, mu_in, nparticles,
+        "stz_init");
+    const size_t n = static_cast<size_t>(nparticles);
+    validate_wba_finite_values(stz_init, 3u * n, "stz_init");
+    validate_wba_finite_values(vtang, n, "vtang");
+    validate_wba_finite_values(tmax, n, "tmax", true);
+    const auto* dt_bytes = reinterpret_cast<const unsigned char*>(dt_in.data());
+    const size_t dt_count = static_cast<size_t>(dt_in.size());
+    for (size_t i = 0; i < dt_count; ++i) {
+        double val;
+        std::memcpy(&val, dt_bytes + i * sizeof(double), sizeof(double));
+        if (!std::isfinite(val) || !(val == -1.0 || val > 0.0)) {
+            throw std::invalid_argument("dt_in entries must be positive or -1.0");
+        }
+    }
+    validate_wba_finite_values(mu_in, n, "mu_in");
+
+    const size_t n_samples = checked_mul_size(n, static_cast<size_t>(max_samples));
+    const size_t n_evals = static_cast<size_t>(out.n_evals);
+    const size_t n_eval_count = checked_mul_size(n, n_evals);
+    const size_t n_hits = (max_hits > 0)
+        ? checked_mul_size(n, static_cast<size_t>(max_hits)) : 0u;
+    const size_t n_summary = checked_mul_size(n, static_cast<size_t>(12));
+
+    checked_mul_size(n_samples, sizeof(double));
+    checked_mul_size(n_eval_count, sizeof(double));
+    checked_mul_size(n_hits, sizeof(int));
+    checked_mul_size(checked_mul_size(n_hits, static_cast<size_t>(POINCARE_HIT_COLS)),
+        sizeof(double));
+    checked_mul_size(n_summary, sizeof(double));
+    checked_mul_size(n_evals, sizeof(int));
+    return out;
+}
+
+static void upload_wba_config(double dt_save, int max_samples,
+    double helicity_M, double helicity_N, double inv_denom, bool record_energy)
+{
+    WbaConfig cfg{};
+    cfg.dt_save = dt_save;
+    cfg.max_samples = max_samples;
+    cfg.helicity_M = helicity_M;
+    cfg.helicity_N = helicity_N;
+    cfg.inv_denom = inv_denom;
+    cfg.record_energy = record_energy;
+    cuda_throw(cudaMemcpyToSymbol(wba_cfg_d, &cfg, sizeof(WbaConfig)),
+        "cudaMemcpyToSymbol(wba_cfg_d)");
+}
+
+// Assumes every argument has already been validated on the host.
+template<RHS id>
+static WbaArrays wba_gpu_tracing_launch(
+    DeviceInterpolantTable<double> const& table,
+    py::array_t<double> psip_cells,
+    std::optional<py::array_t<double>> const& I_cells,
+    py::array_t<double> stz_init, double m, double q, double vtotal,
+    py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+    py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles,
+    const vector<double>& phases, const vector<double>& n_zetas,
+    const vector<double>& m_thetas, const vector<double>& omegas,
+    const vector<double>& vpars, int max_hits, double s_min, double s_max,
+    bool phases_stop, bool vpars_stop,
+    double dt_save, int max_samples,
+    int64_t helicity_M, int64_t helicity_N,
+    int eval_mode, const vector<int>& eval_indices, int hits_per_map,
+    double seg_tmax, bool record_energy,
+    WbaValidated const& validated,
+    const double* saw_params_d, const int* saw_m_d, const int* saw_n_d,
+    const double* saw_phihats_d, int saw_nharmonics)
+{
+    const int n_evals = validated.n_evals;
+    const int n_x1 = validated.n_x1;
+    const size_t n = static_cast<size_t>(nparticles);
+    const size_t n_eval_count = checked_mul_size(n, static_cast<size_t>(n_evals));
+
+    // Validation already ran with upload_device == false; publish the exact
+    // crossing configuration the tracing kernel must see.
+    validate_and_upload_poincare_config(phases, n_zetas, m_thetas, omegas,
+        vpars, max_hits, s_min, s_max, phases_stop, vpars_stop, nparticles, true);
+
+    py::array_t<double> endpoints({(py::ssize_t)nparticles, (py::ssize_t)7});
+    py::array_t<double> hits({(py::ssize_t)nparticles, (py::ssize_t)max_hits,
+                              (py::ssize_t)POINCARE_HIT_COLS});
+    py::array_t<int> hit_counts(nparticles);
+    py::array_t<int> sample_counts(nparticles);
+    py::array_t<int> sample_overflow(nparticles);
+    py::array_t<double> da_values({(py::ssize_t)nparticles, (py::ssize_t)n_evals});
+    py::array_t<double> da_times({(py::ssize_t)nparticles, (py::ssize_t)n_evals});
+    py::array_t<double> eval_petas({(py::ssize_t)nparticles, (py::ssize_t)n_evals});
+    py::array_t<double> eval_energies({(py::ssize_t)nparticles, (py::ssize_t)n_evals});
+    py::array_t<double> summary({(py::ssize_t)nparticles, (py::ssize_t)12});
+
+    upload_wba_config(dt_save, max_samples, static_cast<double>(helicity_M),
+        static_cast<double>(helicity_N), validated.inv_denom, record_energy);
+    if constexpr (id == RHS::GC_BoozerVacuumSAW || id == RHS::GC_BoozerNoKSAW) {
+        upload_psi0(psi0, q, false);
+    } else {
+        upload_psi0(psi0, q, true);
+    }
+
+    LaunchDeviceBuffer<double> psip_d;
+    psip_d.upload(static_cast<const double*>(psip_cells.request().ptr),
+        4u * static_cast<size_t>(n_x1), "uploading psip_cells_d");
+    LaunchDeviceBuffer<double> I_d;
+    if constexpr (id == RHS::GC_BoozerVacuum) {
+        if (I_cells.has_value()) {
+            I_d.upload(static_cast<const double*>(I_cells->request().ptr),
+                4u * static_cast<size_t>(n_x1), "uploading I_cells_d");
+        }
+    }
+
+    const size_t n_samples = checked_mul_size(n, static_cast<size_t>(max_samples));
+    LaunchDeviceBuffer<double> peta_d;
+    peta_d.allocate(n_samples, "cudaMalloc(peta_buf_d)");
+    LaunchDeviceBuffer<double> energy_d;
+    if (record_energy) {
+        energy_d.allocate(n_samples, "cudaMalloc(energy_buf_d)");
+    }
+
+    LaunchDeviceBuffer<int> sample_counts_d;
+    sample_counts_d.allocate(n, "cudaMalloc(sample_counts_d)");
+    cuda_throw(cudaMemset(sample_counts_d.get(), 0, n * sizeof(int)),
+        "cudaMemset(sample_counts_d)");
+    LaunchDeviceBuffer<int> sample_overflow_d;
+    sample_overflow_d.allocate(n, "cudaMalloc(sample_overflow_d)");
+    cuda_throw(cudaMemset(sample_overflow_d.get(), 0, n * sizeof(int)),
+        "cudaMemset(sample_overflow_d)");
+
+    LaunchDeviceBuffer<int> hit_sample_counts_d;
+    if (max_hits > 0) {
+        const size_t n_hits = checked_mul_size(n, static_cast<size_t>(max_hits));
+        hit_sample_counts_d.allocate(n_hits, "cudaMalloc(hit_sample_counts_d)");
+        cuda_throw(cudaMemset(hit_sample_counts_d.get(), 0, n_hits * sizeof(int)),
+            "cudaMemset(hit_sample_counts_d)");
+    }
+
+    LaunchDeviceBuffer<double> summary_d;
+    summary_d.allocate(checked_mul_size(n, static_cast<size_t>(12)),
+        "cudaMalloc(summary_d)");
+
+    LaunchDeviceBuffer<int> eval_indices_d;
+    if (n_evals > 0) {
+        eval_indices_d.upload(eval_indices.data(), static_cast<size_t>(n_evals),
+            "uploading eval_indices_d");
+    }
+
+    WbaPointers wp{};
+    wp.psip_cells_d = psip_d.get();
+    wp.I_cells_d = (id == RHS::GC_BoozerVacuum && I_d.get() != nullptr)
+        ? I_d.get() : nullptr;
+    wp.peta_buf_d = peta_d.get();
+    wp.energy_buf_d = record_energy ? energy_d.get() : nullptr;
+    wp.sample_counts_d = sample_counts_d.get();
+    wp.sample_overflow_d = sample_overflow_d.get();
+    wp.hit_sample_counts_d = (max_hits > 0) ? hit_sample_counts_d.get() : nullptr;
+    wp.summary_d = summary_d.get();
+
+    if constexpr (id == RHS::GC_BoozerVacuumSAW || id == RHS::GC_BoozerNoKSAW) {
+        gpu_trace_impl<double, id, false, true, true>(table, stz_init, m, q,
+            vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles, max_hits,
+            endpoints.mutable_data(), hits.mutable_data(), hit_counts.mutable_data(),
+            wp, saw_params_d, saw_m_d, saw_n_d, saw_phihats_d, saw_nharmonics);
+    } else {
+        gpu_trace_impl<double, id, false, true, true>(table, stz_init, m, q,
+            vtotal, vtang, tmax, tol, dt_in, mu_in, nparticles, max_hits,
+            endpoints.mutable_data(), hits.mutable_data(), hit_counts.mutable_data(),
+            wp);
+    }
+
+    if (n_evals > 0) {
+        LaunchDeviceBuffer<double> hits_dev;
+        LaunchDeviceBuffer<int> hit_counts_dev;
+        const double* hits_device = nullptr;
+        const int* hit_counts_device = nullptr;
+        if (eval_mode == 1) {
+            hit_counts_dev.upload(
+                static_cast<const int*>(hit_counts.request().ptr), n,
+                "uploading hit_counts_d");
+            hit_counts_device = hit_counts_dev.get();
+            if (max_hits > 0) {
+                const size_t hits_count = checked_mul_size(
+                    checked_mul_size(n, static_cast<size_t>(max_hits)),
+                    static_cast<size_t>(POINCARE_HIT_COLS));
+                hits_dev.upload(
+                    static_cast<const double*>(hits.request().ptr), hits_count,
+                    "uploading hits_d");
+                hits_device = hits_dev.get();
+            }
+        }
+
+        LaunchDeviceBuffer<double> da_values_d, da_times_d;
+        LaunchDeviceBuffer<double> eval_petas_d, eval_energies_d;
+        da_values_d.allocate(n_eval_count, "cudaMalloc(da_values_d)");
+        da_times_d.allocate(n_eval_count, "cudaMalloc(da_times_d)");
+        eval_petas_d.allocate(n_eval_count, "cudaMalloc(eval_petas_d)");
+        eval_energies_d.allocate(n_eval_count, "cudaMalloc(eval_energies_d)");
+
+        const unsigned int grid_y = static_cast<unsigned int>(
+            std::min(nparticles, 65535));
+        dim3 grid(static_cast<unsigned int>(n_evals), grid_y);
+        compute_wba_da_kernel<<<grid, 256>>>(
+            peta_d.get(), record_energy ? energy_d.get() : nullptr,
+            sample_counts_d.get(), summary_d.get(), hits_device, hit_counts_device,
+            wp.hit_sample_counts_d, eval_indices_d.get(), nparticles, n_evals,
+            max_samples, max_hits, eval_mode, hits_per_map, seg_tmax,
+            da_values_d.get(), da_times_d.get(), eval_petas_d.get(),
+            eval_energies_d.get());
+        cuda_throw(cudaPeekAtLastError(), "compute_wba_da_kernel launch");
+
+        const size_t bytes = n_eval_count * sizeof(double);
+        cuda_throw(cudaMemcpy(da_values.mutable_data(), da_values_d.get(), bytes,
+            cudaMemcpyDeviceToHost), "cudaMemcpy(da_values)");
+        cuda_throw(cudaMemcpy(da_times.mutable_data(), da_times_d.get(), bytes,
+            cudaMemcpyDeviceToHost), "cudaMemcpy(da_times)");
+        cuda_throw(cudaMemcpy(eval_petas.mutable_data(), eval_petas_d.get(), bytes,
+            cudaMemcpyDeviceToHost), "cudaMemcpy(eval_petas)");
+        cuda_throw(cudaMemcpy(eval_energies.mutable_data(), eval_energies_d.get(),
+            bytes, cudaMemcpyDeviceToHost), "cudaMemcpy(eval_energies)");
+    }
+
+    if (n > 0) {
+        cuda_throw(cudaMemcpy(sample_counts.mutable_data(), sample_counts_d.get(),
+            n * sizeof(int), cudaMemcpyDeviceToHost), "cudaMemcpy(sample_counts)");
+        cuda_throw(cudaMemcpy(sample_overflow.mutable_data(),
+            sample_overflow_d.get(), n * sizeof(int), cudaMemcpyDeviceToHost),
+            "cudaMemcpy(sample_overflow)");
+        cuda_throw(cudaMemcpy(summary.mutable_data(), summary_d.get(),
+            n * 12u * sizeof(double), cudaMemcpyDeviceToHost),
+            "cudaMemcpy(summary)");
+    }
+
+    return WbaArrays(endpoints, hits, hit_counts, sample_counts, sample_overflow,
+        da_values, da_times, eval_petas, eval_energies, summary);
+}
+
+WbaArrays boozer_wba_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells, std::optional<py::array_t<double>> I_cells,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles,
+        const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop, bool vacuum,
+        double dt_save, int64_t max_samples,
+        int64_t helicity_M, int64_t helicity_N, int64_t helicity_Mp, int64_t helicity_Np,
+        int eval_mode, const vector<int>& eval_indices, int64_t hits_per_map,
+        double seg_tmax, bool record_energy)
+{
+    const WbaValidated validated = validate_wba_inputs(srange, psip_cells, I_cells,
+        dt_save, max_samples, helicity_M, helicity_N, helicity_Mp, helicity_Np,
+        eval_mode, eval_indices, hits_per_map, max_hits, seg_tmax, nparticles,
+        m, q, vtotal, tol, psi0, stz_init, vtang, tmax, dt_in, mu_in);
+    validate_and_upload_poincare_config(phases, n_zetas, m_thetas, omegas, vpars,
+        validated.max_hits, s_min, s_max, phases_stop, vpars_stop, nparticles, false);
+    const bool launch = wba_launch_needed(table, srange, trange, zrange,
+        vacuum ? map_rhs_to_n_interpolants<RHS::GC_BoozerVacuum, false>()
+               : map_rhs_to_n_interpolants<RHS::GC_Boozer, false>(), nparticles);
+    if (!launch) {
+        return empty_wba_arrays(nparticles, validated.n_evals, validated.max_hits);
+    }
+    if (vacuum) {
+        return wba_gpu_tracing_launch<RHS::GC_BoozerVacuum>(table,
+            psip_cells, I_cells, stz_init, m, q, vtotal, vtang, tmax, tol,
+            dt_in, mu_in, psi0, nparticles, phases, n_zetas, m_thetas, omegas,
+            vpars, validated.max_hits, s_min, s_max, phases_stop, vpars_stop,
+            dt_save, validated.max_samples, helicity_M, helicity_N,
+            eval_mode, eval_indices, validated.hits_per_map, seg_tmax,
+            record_energy, validated, nullptr, nullptr, nullptr, nullptr, 0);
+    }
+    return wba_gpu_tracing_launch<RHS::GC_Boozer>(table,
+        psip_cells, std::nullopt, stz_init, m, q, vtotal, vtang, tmax, tol,
+        dt_in, mu_in, psi0, nparticles, phases, n_zetas, m_thetas, omegas,
+        vpars, validated.max_hits, s_min, s_max, phases_stop, vpars_stop,
+        dt_save, validated.max_samples, helicity_M, helicity_N,
+        eval_mode, eval_indices, validated.hits_per_map, seg_tmax,
+        record_energy, validated, nullptr, nullptr, nullptr, nullptr, 0);
+}
+
+WbaArrays boozer_wba_gpu_tracing(
+        py::array_t<double> quad_pts,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells, std::optional<py::array_t<double>> I_cells,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles,
+        const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop, bool vacuum,
+        double dt_save, int64_t max_samples,
+        int64_t helicity_M, int64_t helicity_N, int64_t helicity_Mp, int64_t helicity_Np,
+        int eval_mode, const vector<int>& eval_indices, int64_t hits_per_map,
+        double seg_tmax, bool record_energy)
+{
+    const WbaValidated validated = validate_wba_inputs(srange, psip_cells, I_cells,
+        dt_save, max_samples, helicity_M, helicity_N, helicity_Mp, helicity_Np,
+        eval_mode, eval_indices, hits_per_map, max_hits, seg_tmax, nparticles,
+        m, q, vtotal, tol, psi0, stz_init, vtang, tmax, dt_in, mu_in);
+    validate_and_upload_poincare_config(phases, n_zetas, m_thetas, omegas, vpars,
+        validated.max_hits, s_min, s_max, phases_stop, vpars_stop, nparticles, false);
+    const bool launch = wba_raw_launch_needed(quad_pts, srange, trange, zrange,
+        vacuum ? map_rhs_to_n_interpolants<RHS::GC_BoozerVacuum, false>()
+               : map_rhs_to_n_interpolants<RHS::GC_Boozer, false>(), nparticles);
+    if (!launch) {
+        return empty_wba_arrays(nparticles, validated.n_evals, validated.max_hits);
+    }
+    return boozer_wba_gpu_tracing_with_table(
+        DeviceInterpolantTable<double>(quad_pts, srange, trange, zrange),
+        srange, trange, zrange, psip_cells, I_cells, stz_init, m, q, vtotal,
+        vtang, tmax, tol, dt_in, mu_in, psi0, nparticles, phases, n_zetas,
+        m_thetas, omegas, vpars, max_hits, s_min, s_max, phases_stop,
+        vpars_stop, vacuum, dt_save, max_samples, helicity_M, helicity_N,
+        helicity_Mp, helicity_Np, eval_mode, eval_indices, hits_per_map,
+        seg_tmax, record_energy);
+}
+
+// Shared implementation of the SAW table entry points (id selects vacuum or
+// NoK).  Validation runs before the saw buffers are uploaded.
+template<RHS id>
+static WbaArrays saw_wba_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange,
+        py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats,
+        int saw_nharmonics,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles,
+        const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop,
+        double dt_save, int64_t max_samples,
+        int64_t helicity_M, int64_t helicity_N, int64_t helicity_Mp, int64_t helicity_Np,
+        int eval_mode, const vector<int>& eval_indices, int64_t hits_per_map,
+        double seg_tmax, bool record_energy,
+        std::optional<py::array_t<double>> saw_phases)
+{
+    const WbaValidated validated = validate_wba_inputs(srange, psip_cells,
+        std::nullopt, dt_save, max_samples, helicity_M, helicity_N, helicity_Mp,
+        helicity_Np, eval_mode, eval_indices, hits_per_map, max_hits, seg_tmax,
+        nparticles, m, q, vtotal, tol, psi0, stz_init, vtang, tmax, dt_in, mu_in);
+    validate_and_upload_poincare_config(phases, n_zetas, m_thetas, omegas, vpars,
+        validated.max_hits, s_min, s_max, phases_stop, vpars_stop, nparticles, false);
+    const bool launch = wba_launch_needed(table, srange, trange, zrange,
+        map_rhs_to_n_interpolants<id, false>(), nparticles);
+    SawDeviceTables<double> saw = prepare_saw_tables<double>(saw_omega, saw_phases,
+        saw_srange, saw_m, saw_n, saw_phihats, saw_nharmonics, launch);
+    if (!launch) {
+        return empty_wba_arrays(nparticles, validated.n_evals, validated.max_hits);
+    }
+    return wba_gpu_tracing_launch<id>(table, psip_cells,
+        std::nullopt, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in,
+        psi0, nparticles, phases, n_zetas, m_thetas, omegas, vpars,
+        validated.max_hits, s_min, s_max, phases_stop, vpars_stop, dt_save,
+        validated.max_samples, helicity_M, helicity_N,
+        eval_mode, eval_indices, validated.hits_per_map, seg_tmax, record_energy,
+        validated, saw.params.get(), saw.m.get(), saw.n.get(), saw.phihats.get(),
+        saw_nharmonics);
+}
+
+template<RHS id>
+static WbaArrays saw_wba_gpu_tracing(
+        py::array_t<double> quad_pts,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange,
+        py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats,
+        int saw_nharmonics,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles,
+        const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop,
+        double dt_save, int64_t max_samples,
+        int64_t helicity_M, int64_t helicity_N, int64_t helicity_Mp, int64_t helicity_Np,
+        int eval_mode, const vector<int>& eval_indices, int64_t hits_per_map,
+        double seg_tmax, bool record_energy,
+        std::optional<py::array_t<double>> saw_phases)
+{
+    const WbaValidated validated = validate_wba_inputs(srange, psip_cells,
+        std::nullopt, dt_save, max_samples, helicity_M, helicity_N, helicity_Mp,
+        helicity_Np, eval_mode, eval_indices, hits_per_map, max_hits, seg_tmax,
+        nparticles, m, q, vtotal, tol, psi0, stz_init, vtang, tmax, dt_in, mu_in);
+    validate_and_upload_poincare_config(phases, n_zetas, m_thetas, omegas, vpars,
+        validated.max_hits, s_min, s_max, phases_stop, vpars_stop, nparticles, false);
+    prepare_saw_tables<double>(saw_omega, saw_phases, saw_srange, saw_m, saw_n,
+        saw_phihats, saw_nharmonics, false);
+    const bool launch = wba_raw_launch_needed(quad_pts, srange, trange, zrange,
+        map_rhs_to_n_interpolants<id, false>(), nparticles);
+    if (!launch) {
+        return empty_wba_arrays(nparticles, validated.n_evals, validated.max_hits);
+    }
+    return saw_wba_gpu_tracing_with_table<id>(
+        DeviceInterpolantTable<double>(quad_pts, srange, trange, zrange),
+        srange, trange, zrange, psip_cells, saw_omega, saw_srange, saw_m, saw_n,
+        saw_phihats, saw_nharmonics, stz_init, m, q, vtotal, vtang, tmax, tol,
+        dt_in, mu_in, psi0, nparticles, phases, n_zetas, m_thetas, omegas,
+        vpars, max_hits, s_min, s_max, phases_stop, vpars_stop, dt_save,
+        max_samples, helicity_M, helicity_N, helicity_Mp, helicity_Np, eval_mode,
+        eval_indices, hits_per_map, seg_tmax, record_energy, saw_phases);
+}
+
+WbaArrays boozer_saw_wba_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange,
+        py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats,
+        int saw_nharmonics,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles,
+        const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop,
+        double dt_save, int64_t max_samples,
+        int64_t helicity_M, int64_t helicity_N, int64_t helicity_Mp, int64_t helicity_Np,
+        int eval_mode, const vector<int>& eval_indices, int64_t hits_per_map,
+        double seg_tmax, bool record_energy,
+        std::optional<py::array_t<double>> saw_phases)
+{
+    return saw_wba_gpu_tracing_with_table<RHS::GC_BoozerVacuumSAW>(table,
+        srange, trange, zrange, psip_cells, saw_omega, saw_srange, saw_m, saw_n,
+        saw_phihats, saw_nharmonics, stz_init, m, q, vtotal, vtang, tmax, tol,
+        dt_in, mu_in, psi0, nparticles, phases, n_zetas, m_thetas, omegas,
+        vpars, max_hits, s_min, s_max, phases_stop, vpars_stop, dt_save,
+        max_samples, helicity_M, helicity_N, helicity_Mp, helicity_Np, eval_mode,
+        eval_indices, hits_per_map, seg_tmax, record_energy, saw_phases);
+}
+
+WbaArrays boozer_saw_wba_gpu_tracing(
+        py::array_t<double> quad_pts,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange,
+        py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats,
+        int saw_nharmonics,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles,
+        const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop,
+        double dt_save, int64_t max_samples,
+        int64_t helicity_M, int64_t helicity_N, int64_t helicity_Mp, int64_t helicity_Np,
+        int eval_mode, const vector<int>& eval_indices, int64_t hits_per_map,
+        double seg_tmax, bool record_energy,
+        std::optional<py::array_t<double>> saw_phases)
+{
+    return saw_wba_gpu_tracing<RHS::GC_BoozerVacuumSAW>(quad_pts, srange, trange,
+        zrange, psip_cells, saw_omega, saw_srange, saw_m, saw_n, saw_phihats,
+        saw_nharmonics, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in,
+        psi0, nparticles, phases, n_zetas, m_thetas, omegas, vpars, max_hits,
+        s_min, s_max, phases_stop, vpars_stop, dt_save, max_samples, helicity_M,
+        helicity_N, helicity_Mp, helicity_Np, eval_mode, eval_indices, hits_per_map,
+        seg_tmax, record_energy, saw_phases);
+}
+
+WbaArrays boozer_saw_nok_wba_gpu_tracing_with_table(
+        DeviceInterpolantTable<double> const& table,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange,
+        py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats,
+        int saw_nharmonics,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles,
+        const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop,
+        double dt_save, int64_t max_samples,
+        int64_t helicity_M, int64_t helicity_N, int64_t helicity_Mp, int64_t helicity_Np,
+        int eval_mode, const vector<int>& eval_indices, int64_t hits_per_map,
+        double seg_tmax, bool record_energy,
+        std::optional<py::array_t<double>> saw_phases)
+{
+    return saw_wba_gpu_tracing_with_table<RHS::GC_BoozerNoKSAW>(table,
+        srange, trange, zrange, psip_cells, saw_omega, saw_srange, saw_m, saw_n,
+        saw_phihats, saw_nharmonics, stz_init, m, q, vtotal, vtang, tmax, tol,
+        dt_in, mu_in, psi0, nparticles, phases, n_zetas, m_thetas, omegas,
+        vpars, max_hits, s_min, s_max, phases_stop, vpars_stop, dt_save,
+        max_samples, helicity_M, helicity_N, helicity_Mp, helicity_Np, eval_mode,
+        eval_indices, hits_per_map, seg_tmax, record_energy, saw_phases);
+}
+
+WbaArrays boozer_saw_nok_wba_gpu_tracing(
+        py::array_t<double> quad_pts,
+        py::array_t<double> srange, py::array_t<double> trange, py::array_t<double> zrange,
+        py::array_t<double> psip_cells,
+        py::array_t<double> saw_omega, py::array_t<double> saw_srange,
+        py::array_t<int> saw_m, py::array_t<int> saw_n, py::array_t<double> saw_phihats,
+        int saw_nharmonics,
+        py::array_t<double> stz_init, double m, double q, double vtotal,
+        py::array_t<double> vtang, py::array_t<double> tmax, double tol,
+        py::array_t<double> dt_in, py::array_t<double> mu_in, double psi0, int nparticles,
+        const vector<double>& phases, const vector<double>& n_zetas,
+        const vector<double>& m_thetas, const vector<double>& omegas,
+        const vector<double>& vpars, int64_t max_hits, double s_min, double s_max,
+        bool phases_stop, bool vpars_stop,
+        double dt_save, int64_t max_samples,
+        int64_t helicity_M, int64_t helicity_N, int64_t helicity_Mp, int64_t helicity_Np,
+        int eval_mode, const vector<int>& eval_indices, int64_t hits_per_map,
+        double seg_tmax, bool record_energy,
+        std::optional<py::array_t<double>> saw_phases)
+{
+    return saw_wba_gpu_tracing<RHS::GC_BoozerNoKSAW>(quad_pts, srange, trange,
+        zrange, psip_cells, saw_omega, saw_srange, saw_m, saw_n, saw_phihats,
+        saw_nharmonics, stz_init, m, q, vtotal, vtang, tmax, tol, dt_in, mu_in,
+        psi0, nparticles, phases, n_zetas, m_thetas, omegas, vpars, max_hits,
+        s_min, s_max, phases_stop, vpars_stop, dt_save, max_samples, helicity_M,
+        helicity_N, helicity_Mp, helicity_Np, eval_mode, eval_indices, hits_per_map,
+        seg_tmax, record_energy, saw_phases);
+}
+
 /*
  * This function accounts for exploiting stellarator symmetry
  * It is only used in the interpolant test.
@@ -3966,30 +5566,29 @@ __device__ void account_for_symmetry_rhs(T* interpolants, bool* symmetry_exploit
 
 template <typename T, RHS id, int n>
 __global__ void test_gpu_interpolation_kernel(T* quad_pts, T* loc, T* out, T* derivs, T* dt, T* t, int n_points){
-    int idx = threadIdx.x + blockIdx.x*PARTICLES_PER_BLOCK;
+    const size_t block_offset = static_cast<size_t>(blockIdx.x) * PARTICLES_PER_BLOCK;
+    const size_t idx = block_offset + threadIdx.x;
 
     __shared__ T x_temp[5 * PARTICLES_PER_BLOCK];
     __shared__ bool symmetry_exploited[PARTICLES_PER_BLOCK];
     __shared__ int cell_index_start[3*PARTICLES_PER_BLOCK];
     __shared__ T shape_fun_vals[12*PARTICLES_PER_BLOCK];
     __shared__ T state[4 * PARTICLES_PER_BLOCK];
-    T* block_derivs = derivs + 7*map_rhs_to_n_deriv_outputs<id, false>()*blockIdx.x*PARTICLES_PER_BLOCK;
-    T* block_dt = dt + blockIdx.x*PARTICLES_PER_BLOCK;
-    T* block_t = t + blockIdx.x*PARTICLES_PER_BLOCK;
+    T* block_derivs = derivs + 7u * map_rhs_to_n_deriv_outputs<id, false>() * block_offset;
+    T* block_dt = dt + block_offset;
+    T* block_t = t + block_offset;
 
     __shared__ T block_interpolants[n*PARTICLES_PER_BLOCK];
     __shared__ T interp_pt[3*PARTICLES_PER_BLOCK];
 
-    T* loc_arr = loc + 3*idx;
-    T* out_arr  =  out + idx*n;
-
-    bool is_valid = idx < n_points && threadIdx.x < PARTICLES_PER_BLOCK;
+    bool is_valid = idx < static_cast<size_t>(n_points) && threadIdx.x < PARTICLES_PER_BLOCK;
 
     __shared__ bool is_valid_arr[PARTICLES_PER_BLOCK];
     if(threadIdx.x < PARTICLES_PER_BLOCK){
         is_valid_arr[threadIdx.x] = is_valid;
     }
     if(is_valid){
+        const T* loc_arr = loc + 3u * idx;
         block_dt[threadIdx.x] = T(1e-3); // needed for build_state
         symmetry_exploited[threadIdx.x] = false;
         for(int i=0; i<3; ++i){
@@ -4012,6 +5611,7 @@ __global__ void test_gpu_interpolation_kernel(T* quad_pts, T* loc, T* out, T* de
     warp_sync();
 
     if(is_valid){
+        T* out_arr = out + idx * n;
         for(int i=0; i<n; ++i){
             out_arr[i] = block_interpolants[i*PARTICLES_PER_BLOCK + threadIdx.x];
 
@@ -4024,122 +5624,138 @@ __global__ void test_gpu_interpolation_kernel(T* quad_pts, T* loc, T* out, T* de
 
 template<typename T>
 py::array_t<T> test_gpu_interpolation(py::array_t<T> quad_pts, py::array_t<double> x1_range, py::array_t<double> x2_range, py::array_t<double> x3_range, py::array_t<T> loc, std::string rhs, int n_points){
-    // read data in from python
-    T* quadpts_arr = create_array<T>(quad_pts);
-    double* x1_range_arr = create_array(x1_range);
-    double* x2_range_arr = create_array(x2_range);
-    double* x3_range_arr = create_array(x3_range);
-    T* loc_arr = create_array<T>(loc);
-
-    // map input data
-    // Cartesian Coordinates
-    if(rhs == "cartesian_vacuum"){
-        for(int i=0; i<n_points; ++i){
-            T x = loc_arr[3*i] * cos(loc_arr[3*i + 1]);
-            T y = loc_arr[3*i] * sin(loc_arr[3*i + 1]);
-
-            loc_arr[3*i] = x;
-            loc_arr[3*i+1] = y;
-        }
-    }
-
-    // Boozer Coordinates
-    if((rhs == "boozer_vacuum") || (rhs == "boozer_saw_vacuum") || (rhs == "boozer") || (rhs == "boozer_saw_nok")){
-        for(int i=0; i<n_points; ++i){
-            T x1 = loc_arr[3*i] * cos(loc_arr[3*i + 1]);
-            T x2 = loc_arr[3*i] * sin(loc_arr[3*i + 1]);
-
-            loc_arr[3*i] = x1;
-            loc_arr[3*i+1] = x2;
-        }
-    }
-
-    int n;
-    if(rhs == "cartesian_vacuum"){
+    // Select the RHS/layout before touching any buffer or CUDA state.
+    int n = 0;
+    if (rhs == "cartesian_vacuum") {
         n = 7;
-    } else if(rhs == "boozer_vacuum"){
+    } else if (rhs == "boozer_vacuum") {
         n = 6;
-    } else if(rhs == "boozer_saw_vacuum" || rhs == "boozer_saw_nok"){
+    } else if (rhs == "boozer_saw_vacuum" || rhs == "boozer_saw_nok") {
         n = 10;
-    } else if(rhs == "boozer"){
+    } else if (rhs == "boozer") {
         n = 12;
+    } else {
+        throw std::invalid_argument(
+            "unknown rhs selector for test_gpu_interpolation: " + rhs);
+    }
+    if (n_points < 0) {
+        throw std::invalid_argument("n_points must be non-negative");
+    }
+    if (n_points > std::numeric_limits<int>::max() / 8) {
+        throw std::invalid_argument("n_points exceeds 32-bit kernel indexing");
     }
 
-    // allocate and copy to device memory
-    double x1_range_ext[4];
-    double x2_range_ext[4];
-    double x3_range_ext[4];
-
-    for(int i=0; i<3; ++i){
-        x1_range_ext[i] = x1_range_arr[i];
-        x2_range_ext[i] = x2_range_arr[i];
-        x3_range_ext[i] = x3_range_arr[i];
+    double x1_range_ext[4] = {0.0, 0.0, 0.0, 0.0};
+    double x2_range_ext[4] = {0.0, 0.0, 0.0, 0.0};
+    double x3_range_ext[4] = {0.0, 0.0, 0.0, 0.0};
+    const int n_x1 = read_grid_range(x1_range, x1_range_ext, "x1_range");
+    const int n_x2 = read_grid_range(x2_range, x2_range_ext, "x2_range");
+    const int n_x3 = read_grid_range(x3_range, x3_range_ext, "x3_range");
+    x1_range_ext[3] = (x1_range_ext[2] - 1) / (x1_range_ext[1] - x1_range_ext[0]);
+    x2_range_ext[3] = (x2_range_ext[2] - 1) / (x2_range_ext[1] - x2_range_ext[0]);
+    x3_range_ext[3] = (x3_range_ext[2] - 1) / (x3_range_ext[1] - x3_range_ext[0]);
+    const size_t n_x23_size = checked_mul_size(checked_mul_size(checked_mul_size(64u,
+        static_cast<size_t>(n_x1)), static_cast<size_t>(n_x2)),
+        static_cast<size_t>(n_x3));
+    const size_t expected = checked_mul_size(n_x23_size, static_cast<size_t>(n));
+    // interpolate() forms 64*n*cell offsets in a signed 32-bit int.
+    if (expected > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument(
+            "the interpolant grid is too large for 32-bit indexing");
     }
-    // precompute inverse grid sizes
-    x1_range_ext[3] = (x1_range_ext[2] - 1) / (x1_range_ext[1] - x1_range_ext[0]) ;
-    x2_range_ext[3] = (x2_range_ext[2] - 1) /(x2_range_ext[1] - x2_range_ext[0]) ;
-    x3_range_ext[3] = (x3_range_ext[2] - 1)/ (x3_range_ext[1] - x3_range_ext[0]) ;
+    const int n_x23 = static_cast<int>(n_x23_size);
+    const size_t npoints = static_cast<size_t>(n_points);
+    const size_t loc_count = checked_mul_size(3u, npoints);
+    const size_t out_count = checked_mul_size(static_cast<size_t>(n), npoints);
+    const int nblks = (n_points + PARTICLES_PER_BLOCK - 1) / PARTICLES_PER_BLOCK;
+    const size_t padded_points = checked_mul_size(static_cast<size_t>(nblks), PARTICLES_PER_BLOCK);
+    const size_t nout = (rhs == "cartesian_vacuum")
+        ? map_rhs_to_n_deriv_outputs<RHS::GC_CartesianVacuum, false>()
+        : map_rhs_to_n_deriv_outputs<RHS::GC_Boozer, false>();
+    const size_t derivs_count = checked_mul_size(checked_mul_size(7u, nout), padded_points);
+    const size_t loc_bytes = checked_mul_size(loc_count, sizeof(T));
+    const size_t out_bytes = checked_mul_size(out_count, sizeof(T));
 
-    int n_x1 = (x1_range_ext[2]-1)/3;
-    int n_x2 = (x2_range_ext[2]-1)/3;
-    int n_x3 = (x3_range_ext[2]-1)/3;
-    int n_x23 = 64*n_x1*n_x2*n_x3;
+    auto quad_buf =
+        py::array_t<T, py::array::c_style | py::array::forcecast>(quad_pts);
+    if (static_cast<size_t>(quad_buf.size()) < expected) {
+        throw std::invalid_argument(
+            "quad_pts must hold at least 64*n_x1*n_x2*n_x3*n interpolant values");
+    }
+    auto loc_src =
+        py::array_t<T, py::array::c_style | py::array::forcecast>(loc);
+    if (static_cast<size_t>(loc_src.size()) < loc_count) {
+        throw std::invalid_argument("loc must hold at least 3*n_points coordinates");
+    }
+
+    // Never mutate the caller's NumPy buffer: transform an owned copy.
+    std::vector<T> loc_buf(loc_count);
+    if (!loc_buf.empty()) {
+        std::memcpy(loc_buf.data(), loc_src.data(), loc_bytes);
+    }
+    for (size_t i = 0; i < npoints; ++i) {
+        const T x1 = loc_buf[3*i] * cos(loc_buf[3*i + 1]);
+        const T x2 = loc_buf[3*i] * sin(loc_buf[3*i + 1]);
+        loc_buf[3*i] = x1;
+        loc_buf[3*i + 1] = x2;
+    }
+
+    if (n_points == 0) {
+        return py::array_t<T>(py::array::ShapeContainer({(py::ssize_t)0, (py::ssize_t)n}));
+    }
 
     double grid_ranges[12];
-    for(int i=0; i<4; ++i){
+    for (int i = 0; i < 4; ++i) {
         grid_ranges[i] = x1_range_ext[i];
         grid_ranges[4 + i] = x2_range_ext[i];
         grid_ranges[8 + i] = x3_range_ext[i];
     }
-
     upload_grid_ranges(grid_ranges);
+    cuda_throw(cudaMemcpyToSymbol(n_x2_d, &n_x2, sizeof(int)),
+        "cudaMemcpyToSymbol(n_x2_d)");
+    cuda_throw(cudaMemcpyToSymbol(n_x3_d, &n_x3, sizeof(int)),
+        "cudaMemcpyToSymbol(n_x3_d)");
+    cuda_throw(cudaMemcpyToSymbol(n_x23_d, &n_x23, sizeof(int)),
+        "cudaMemcpyToSymbol(n_x23_d)");
 
-    gpuErrchk(cudaMemcpyToSymbol(n_x2_d, &n_x2, sizeof(int)) );
-    gpuErrchk(cudaMemcpyToSymbol(n_x3_d, &n_x3, sizeof(int)) );
-    gpuErrchk(cudaMemcpyToSymbol(n_x23_d, &n_x23, sizeof(int)) );
+    LaunchDeviceBuffer<T> quadpts_d;
+    quadpts_d.upload(quad_buf.data(), expected,
+        "uploading test quad_pts");
+    LaunchDeviceBuffer<T> loc_d;
+    loc_d.upload(loc_buf.data(), loc_buf.size(), "uploading test loc");
+    LaunchDeviceBuffer<T> derivs_d;
+    derivs_d.allocate(derivs_count, "cudaMalloc(test derivs)");
+    LaunchDeviceBuffer<T> dt_d;
+    dt_d.allocate(padded_points, "cudaMalloc(test dt)");
+    LaunchDeviceBuffer<T> t_d;
+    t_d.allocate(padded_points, "cudaMalloc(test t)");
+    LaunchDeviceBuffer<T> out_d;
+    out_d.allocate(out_count, "cudaMalloc(test out)");
 
-    T* quadpts_d;
-    cudaMalloc((void**)&quadpts_d, quad_pts.size() * sizeof(T));
-    cudaMemcpy(quadpts_d, quadpts_arr, quad_pts.size() * sizeof(T), cudaMemcpyHostToDevice);
-
-    T* loc_d;
-    cudaMalloc((void**)&loc_d, loc.size() * sizeof(T));
-    cudaMemcpy(loc_d, loc_arr, loc.size() * sizeof(T), cudaMemcpyHostToDevice);
-
-    T* derivs_d;
-    cudaMalloc((void**)&derivs_d, 7*5*n_points * sizeof(T));
-    T* dt_d;
-    cudaMalloc((void**)&dt_d, n_points * sizeof(T));
-
-    T* t_d;
-    cudaMalloc((void**)&t_d, n_points * sizeof(T));
-
-    T* out_d;
-    cudaMalloc((void**)&out_d, n*n_points * sizeof(T));
-
-    int nthreads = THREADS_PER_BLOCK;
-    int nblks = n_points / PARTICLES_PER_BLOCK + 1;
-
-    if(rhs == "cartesian_vacuum"){
-        test_gpu_interpolation_kernel<T, RHS::GC_CartesianVacuum, 7><<<nblks, nthreads>>>(quadpts_d, loc_d, out_d, derivs_d, dt_d, t_d, n_points);
-    } else if(rhs == "boozer_vacuum") {
-        test_gpu_interpolation_kernel<T, RHS::GC_BoozerVacuum, 6><<<nblks, nthreads>>>(quadpts_d, loc_d, out_d, derivs_d, dt_d, t_d, n_points);
-    } else if(rhs == "boozer_saw_vacuum" || rhs == "boozer_saw_nok") {
-        test_gpu_interpolation_kernel<T, RHS::GC_BoozerVacuumSAW, 10><<<nblks, nthreads>>>(quadpts_d, loc_d, out_d, derivs_d, dt_d, t_d, n_points);
-    } else if(rhs == "boozer") {
-        test_gpu_interpolation_kernel<T, RHS::GC_Boozer, 12><<<nblks, nthreads>>>(quadpts_d, loc_d, out_d, derivs_d, dt_d, t_d, n_points);
+    const int nthreads = THREADS_PER_BLOCK;
+    if (rhs == "cartesian_vacuum") {
+        test_gpu_interpolation_kernel<T, RHS::GC_CartesianVacuum, 7><<<nblks, nthreads>>>(
+            quadpts_d.get(), loc_d.get(), out_d.get(), derivs_d.get(),
+            dt_d.get(), t_d.get(), n_points);
+    } else if (rhs == "boozer_vacuum") {
+        test_gpu_interpolation_kernel<T, RHS::GC_BoozerVacuum, 6><<<nblks, nthreads>>>(
+            quadpts_d.get(), loc_d.get(), out_d.get(), derivs_d.get(),
+            dt_d.get(), t_d.get(), n_points);
+    } else if (rhs == "boozer_saw_vacuum" || rhs == "boozer_saw_nok") {
+        test_gpu_interpolation_kernel<T, RHS::GC_BoozerVacuumSAW, 10><<<nblks, nthreads>>>(
+            quadpts_d.get(), loc_d.get(), out_d.get(), derivs_d.get(),
+            dt_d.get(), t_d.get(), n_points);
+    } else {
+        test_gpu_interpolation_kernel<T, RHS::GC_Boozer, 12><<<nblks, nthreads>>>(
+            quadpts_d.get(), loc_d.get(), out_d.get(), derivs_d.get(),
+            dt_d.get(), t_d.get(), n_points);
     }
-    T out[n*n_points];
-    gpuErrchk( cudaMemcpy(&out, out_d, n*n_points * sizeof(T), cudaMemcpyDeviceToHost) );
+    cuda_throw(cudaPeekAtLastError(), "test_gpu_interpolation_kernel launch");
 
-    auto result = py::array_t<T>(n*n_points, out);
-
-    gpuErrchk( cudaFree(quadpts_d) );
-    gpuErrchk( cudaFree(loc_d) );
-    gpuErrchk( cudaFree(out_d) );
-
-    return result;
-
+    std::vector<T> out(out_count);
+    cuda_throw(cudaMemcpy(out.data(), out_d.get(), out_bytes,
+        cudaMemcpyDeviceToHost), "cudaMemcpy(test out)");
+    return py::array_t<T>(out.size(), out.data());
 }
 
 // compile for desired types
@@ -4504,7 +6120,9 @@ __global__ void test_gpu_timestep_kernel(double* out, double* init_pos, double* 
             dp5_one_step<double, id, false, false>(stage, x_temp, block_derivs, scratch, quadpts_arr, cell_index_start, shape_fun_vals,
                                 block_t, block_dt, symmetry_exploited, state, block_mu, is_valid_arr, args...);
         }
-        adjust_time<double, id, false>(block_t, block_dt, block_tmax, state, block_derivs, x_temp, has_left, block_dtmax, is_valid_arr);
+        adjust_time<double, id, false>(block_t, block_dt, block_tmax, state,
+            block_derivs, x_temp, has_left, block_dtmax, is_valid_arr,
+            quadpts_arr, nullptr, WbaPointers{});
         // if the particle moved, write output and load the next particle that is needed
         if(threadIdx.x < PARTICLES_PER_BLOCK && is_valid_arr[threadIdx.x] && block_t[threadIdx.x] != 0.0){
             // write output for current particle

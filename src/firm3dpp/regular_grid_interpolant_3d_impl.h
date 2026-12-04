@@ -7,6 +7,8 @@
 #include <iostream>
 #include <iomanip>
 #ifdef USE_MPI
+#include <exception>
+#include <limits>
 #include <mpi.h>
 #endif
 
@@ -106,40 +108,74 @@ void RegularGridInterpolant3D<Array>::interpolate_batch(std::function<Vec(Vec, V
     int rank, size;
     MPI_Comm_rank(comm, &rank);
     MPI_Comm_size(comm, &size);
-    int total_dofs = dofs_to_keep;
-    int base = total_dofs / size;
-    int rem = total_dofs % size;
-    int local_dofs = base + (rank < rem ? 1 : 0);
-    int local_first = rank * base + (rank < rem ? rank : rem);
-    int local_last = local_first + local_dofs;
+    constexpr int batch_size = 16384;
+    int total_dofs = 0, base = 0, rem = 0, local_dofs = 0;
+    Vec local_vals;
+    int local_ok = 1;
+    std::exception_ptr local_eptr;
+    auto check_all_ok = [&](const char* peer_error) {
+        int all_ok = 1;
+        MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_LAND, comm);
+        if (!all_ok) {
+            if (local_eptr) {
+                std::rethrow_exception(local_eptr);
+            }
+            throw std::runtime_error(peer_error);
+        }
+    };
+    try {
+        if (value_size <= 0
+            || dofs_to_keep > static_cast<uint32_t>(std::numeric_limits<int>::max() / value_size)) {
+            throw std::invalid_argument("RegularGridInterpolant3D::interpolate_batch exceeds MPI count range");
+        }
+        total_dofs = static_cast<int>(dofs_to_keep);
+        base = total_dofs / size;
+        rem = total_dofs % size;
+        local_dofs = base + (rank < rem ? 1 : 0);
+        const int local_first = rank * base + (rank < rem ? rank : rem);
+        const int local_last = local_first + local_dofs;
+        local_vals.assign(local_dofs * value_size, 0.);
+        for (int first = local_first; first < local_last;) {
+            int last = first + std::min(batch_size, local_last - first);
+            Vec xsub(last-first, 0.), ysub(last-first, 0.), zsub(last-first, 0.);
+            dof_coords(first, last, xsub, ysub, zsub);
+            Vec fxyzsub = f(xsub, ysub, zsub);
+            if (fxyzsub.size() < static_cast<size_t>((last - first) * value_size)) {
+                throw std::runtime_error("RegularGridInterpolant3D::interpolate_batch callback returned too few values");
+            }
 
-    int BATCH_SIZE = 16384;
-    Vec local_vals(local_dofs * value_size, 0.);
+            int local_offset = (first - local_first) * value_size;
+            for (int j = 0; j < last-first; ++j) {
+                for (int l = 0; l < value_size; ++l) {
+                    local_vals[local_offset + j * value_size + l] = fxyzsub[j * value_size + l];
+                }
+            }
+            first = last;
+        }
+    } catch (...) {
+        local_ok = 0;
+        local_eptr = std::current_exception();
+    }
+    check_all_ok("RegularGridInterpolant3D::interpolate_batch failed in callback on another MPI rank");
 
-    for (int first = local_first; first < local_last; first += BATCH_SIZE) {
-        int last = std::min(first + BATCH_SIZE, local_last);
-        Vec xsub(last-first, 0.), ysub(last-first, 0.), zsub(last-first, 0.);
-        dof_coords(first, last, xsub, ysub, zsub);
-        Vec fxyzsub = f(xsub, ysub, zsub);
-
-        int local_offset = (first - local_first) * value_size;
-        for (int j = 0; j < last-first; ++j) {
-            for (int l = 0; l < value_size; ++l) {
-                local_vals[local_offset + j * value_size + l] = fxyzsub[j * value_size + l];
+    std::vector<int> recv_counts, recv_displs;
+    try {
+        recv_counts.resize(size);
+        recv_displs.resize(size);
+        for (int r = 0; r < size; ++r) {
+            int r_dofs = base + (r < rem ? 1 : 0);
+            recv_counts[r] = r_dofs * value_size;
+            if (r > 0) {
+                recv_displs[r] = recv_displs[r - 1] + recv_counts[r - 1];
             }
         }
+        vals.assign(total_dofs * value_size, 0.);
+    } catch (...) {
+        local_ok = 0;
+        local_eptr = std::current_exception();
     }
-    std::vector<int> recv_counts(size, 0);
-    std::vector<int> recv_displs(size, 0);
-    for (int r = 0; r < size; ++r) {
-        int r_dofs = base + (r < rem ? 1 : 0);
-        recv_counts[r] = r_dofs * value_size;
-        if (r > 0) {
-            recv_displs[r] = recv_displs[r - 1] + recv_counts[r - 1];
-        }
-    }
+    check_all_ok("RegularGridInterpolant3D::interpolate_batch failed to allocate receive buffers on another MPI rank");
 
-    vals = Vec(total_dofs * value_size, 0.);
     MPI_Allgatherv(
         local_vals.data(),
         local_dofs * value_size,
@@ -150,8 +186,14 @@ void RegularGridInterpolant3D<Array>::interpolate_batch(std::function<Vec(Vec, V
         MPI_DOUBLE,
         comm
     );
-    // Build the per-cell evaluation storage (same on all ranks)
-    build_local_vals();
+    // Publish a usable grid on every rank before proceeding to the next quantity.
+    try {
+        build_local_vals();
+    } catch (...) {
+        local_ok = 0;
+        local_eptr = std::current_exception();
+    }
+    check_all_ok("RegularGridInterpolant3D::interpolate_batch failed to build cell storage on another MPI rank");
 }
 #endif
 

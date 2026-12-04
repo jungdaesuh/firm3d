@@ -3,8 +3,10 @@ import os
 import os.path
 import pickle
 import warnings
+from contextlib import contextmanager
 from typing import Union
 
+import ndsplines as nds
 import numpy as np
 from booz_xform import Booz_xform
 from scipy import fft
@@ -62,6 +64,146 @@ def _decode_mpi_error(err_info):
     if exc_cls is RuntimeError and exc_name != "RuntimeError":
         return RuntimeError(f"{exc_name}: {msg}")
     return exc_cls(msg)
+
+
+_INTERP_STATUS_ATTRS = (
+    "status_modB",
+    "status_modB_derivs",
+    "status_dmodBdtheta",
+    "status_dmodBdzeta",
+    "status_dmodBds",
+    "status_G",
+    "status_dGds",
+    "status_I",
+    "status_dIds",
+    "status_iota",
+    "status_diotads",
+    "status_K",
+    "status_K_derivs",
+    "status_dKdtheta",
+    "status_dKdzeta",
+    "status_psip",
+)
+
+
+def _mutable_source_fingerprint(field):
+    """
+    Hashable snapshot of a mutable equilibrium's parameters, or ``None``.
+
+    ``BoozerAnalytic`` exposes setters that mutate its equilibrium in place;
+    an :class:`InterpolatedBoozerField` nesting such a source recurses to it.
+    Immutable sources (``BoozerRadialInterpolant``, fields loaded from JSON)
+    return ``None``.
+    """
+    if isinstance(field, BoozerAnalytic):
+        return (
+            float(field.etabar),
+            float(field.B0),
+            float(field.Bbar),
+            int(field.N),
+            float(field.G0),
+            float(field.G1),
+            float(field.I0),
+            float(field.I1),
+            float(field.K1),
+            float(field.iota0),
+            float(field.iota1),
+            float(field.psi0),
+            str(field.field_type),
+            tuple(np.asarray(field.B0z).tolist()),
+            tuple(np.asarray(field.m).tolist()),
+            tuple(np.asarray(field.n).tolist()),
+        )
+    if isinstance(field, InterpolatedBoozerField):
+        source = getattr(field, "_mutable_source_ref", None)
+        if source is not None:
+            return _mutable_source_fingerprint(source)
+    return None
+
+
+def _effective_quantity_token(field, status_attr):
+    """Identify the source generation a read of this quantity would use."""
+    if isinstance(field, BoozerAnalytic):
+        return (
+            "analytic",
+            id(field),
+            int(getattr(field, "_mutation_seq", 0)),
+            _mutable_source_fingerprint(field),
+        )
+    if isinstance(field, InterpolatedBoozerField):
+        if getattr(field, "_immutable_source", False) or (
+            hasattr(field, "has_source_field") and not field.has_source_field()
+        ):
+            return ("immutable", id(field))
+        if getattr(field, status_attr, False):
+            generations = getattr(field, "_quantity_generations", None)
+            if generations is not None and status_attr in generations:
+                return generations[status_attr]
+            source = getattr(field, "_mutable_source_ref", None)
+            ctor_tokens = getattr(field, "_construction_source_tokens", None)
+            if (
+                source is not None
+                and ctor_tokens is not None
+                and status_attr in ctor_tokens
+            ):
+                cur_token = _effective_quantity_token(source, status_attr)
+                if cur_token == ctor_tokens[status_attr]:
+                    return cur_token
+            return ("warm-untracked", id(field), status_attr)
+        source = getattr(field, "_mutable_source_ref", None)
+        if source is not None:
+            return _effective_quantity_token(source, status_attr)
+        return ("unknown", id(field))
+    return ("other", id(field))
+
+
+def _capture_source_quantity_token(field, status_attr):
+    """Capture the generation sampled by a cold interpolant before building it."""
+    if isinstance(field, InterpolatedBoozerField) and not getattr(
+        field, "_immutable_source", False
+    ):
+        source = getattr(field, "_mutable_source_ref", None)
+        if source is not None:
+            return _effective_quantity_token(source, status_attr)
+    return None
+
+
+def _record_interpolated_quantity_generation(field, status_attr, token):
+    """Record a successful build, including source wrappers warmed in C++."""
+    if token is None or not getattr(field, status_attr, False):
+        return
+    field._quantity_generations[status_attr] = token
+    source = field._mutable_source_ref
+    while isinstance(source, InterpolatedBoozerField) and not source._immutable_source:
+        generations = source._quantity_generations
+        if (
+            status_attr in generations
+            or not getattr(source, status_attr, False)
+            or token == ("warm-untracked", id(source), status_attr)
+        ):
+            break
+        generations[status_attr] = token
+        source = source._mutable_source_ref
+
+
+@contextmanager
+def _track_wave_equilibrium_generations(field):
+    """Track flux functions evaluated through the native wave interface."""
+    tokens = {}
+    if isinstance(field, InterpolatedBoozerField) and not field._immutable_source:
+        attrs = ("status_iota", "status_G", "status_diotads")
+        if field.get_field_type() != "vac":
+            attrs += ("status_I", "status_dGds", "status_dIds")
+        tokens = {
+            attr: _capture_source_quantity_token(field, attr)
+            for attr in attrs
+            if not getattr(field, attr)
+        }
+    try:
+        yield
+    finally:
+        for attr, token in tokens.items():
+            _record_interpolated_quantity_generation(field, attr, token)
 
 
 def _get_fft_workers(comm=None):
@@ -734,6 +876,18 @@ class BoozerAnalytic(BoozerMagneticField):
         m: poloidal mode numbers of the perturbation
     """
 
+    _MUTABLE_PARAMETERS = frozenset(
+        (
+            "etabar", "B0", "B0z", "Bbar", "N", "G0", "G1", "I0", "I1", "K1",
+            "iota0", "iota1", "psi0", "field_type", "m", "n",
+        )
+    )
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in self._MUTABLE_PARAMETERS and hasattr(self, "_mutation_seq"):
+            self._mutation_seq += 1
+
     def __init__(
         self,
         etabar,
@@ -777,6 +931,7 @@ class BoozerAnalytic(BoozerMagneticField):
         self.iota1 = iota1
         self.set_field_type()
         BoozerMagneticField.__init__(self, psi0, self.field_type)
+        self._mutation_seq = 0
 
     def set_field_type(self):
         if self.I0 == 0 and self.I1 == 0 and self.G1 == 0 and self.K1 == 0:
@@ -1604,8 +1759,6 @@ class BoozerSplineField(BoozerMagneticField):
         return spline
 
     def _build_3d_interpolator(self, s_grid, field_grid):
-        import ndsplines as nds
-
         return nds.make_interp_spline(
             [s_grid, self.theta_grid, self.zeta_grid], field_grid, degrees=3
         )
@@ -3762,6 +3915,24 @@ class InterpolatedBoozerField(sopp.InterpolatedBoozerField, BoozerMagneticField)
             field_type,
         )
 
+        self._immutable_source = isinstance(field, BoozerRadialInterpolant) or (
+            isinstance(field, InterpolatedBoozerField)
+            and bool(getattr(field, "_immutable_source", not field.has_source_field()))
+        )
+        self._mutable_source_ref = None if self._immutable_source else field
+        self._quantity_generations = {}
+        self._construction_source_tokens = (
+            {}
+            if self._immutable_source
+            else {
+                attr: _effective_quantity_token(field, attr)
+                for attr in _INTERP_STATUS_ATTRS
+            }
+        )
+        self._interpolated_source = (
+            field if isinstance(field, InterpolatedBoozerField) else None
+        )
+
         if comm is not None:
             # Convert mpi4py communicator to Fortran handle using py2f()
             comm_fortran = comm.py2f()
@@ -3770,6 +3941,63 @@ class InterpolatedBoozerField(sopp.InterpolatedBoozerField, BoozerMagneticField)
         if initialize:
             for item in initialize:
                 getattr(self, item)()
+
+    def _evaluate_quantity(self, name, evaluate):
+        status_attr = f"status_{name}"
+        if self._immutable_source or getattr(self, status_attr, True):
+            return evaluate()
+        token = _capture_source_quantity_token(self, status_attr)
+        result = evaluate()
+        _record_interpolated_quantity_generation(self, status_attr, token)
+        return result
+
+    def modB(self):
+        return self._evaluate_quantity("modB", super().modB)
+
+    def modB_derivs(self):
+        return self._evaluate_quantity("modB_derivs", super().modB_derivs)
+
+    def dmodBdtheta(self):
+        return self._evaluate_quantity("dmodBdtheta", super().dmodBdtheta)
+
+    def dmodBdzeta(self):
+        return self._evaluate_quantity("dmodBdzeta", super().dmodBdzeta)
+
+    def dmodBds(self):
+        return self._evaluate_quantity("dmodBds", super().dmodBds)
+
+    def G(self):
+        return self._evaluate_quantity("G", super().G)
+
+    def dGds(self):
+        return self._evaluate_quantity("dGds", super().dGds)
+
+    def I(self):  # noqa: E743 - matches the native Boozer current evaluator
+        return self._evaluate_quantity("I", super().I)
+
+    def dIds(self):
+        return self._evaluate_quantity("dIds", super().dIds)
+
+    def iota(self):
+        return self._evaluate_quantity("iota", super().iota)
+
+    def diotads(self):
+        return self._evaluate_quantity("diotads", super().diotads)
+
+    def K(self):
+        return self._evaluate_quantity("K", super().K)
+
+    def K_derivs(self):
+        return self._evaluate_quantity("K_derivs", super().K_derivs)
+
+    def dKdtheta(self):
+        return self._evaluate_quantity("dKdtheta", super().dKdtheta)
+
+    def dKdzeta(self):
+        return self._evaluate_quantity("dKdzeta", super().dKdzeta)
+
+    def psip(self):
+        return self._evaluate_quantity("psip", super().psip)
 
     @classmethod
     def from_json(cls, json_file_path):
@@ -3800,6 +4028,11 @@ class InterpolatedBoozerField(sopp.InterpolatedBoozerField, BoozerMagneticField)
 
         # C++ side: reads JSON and restores all interpolants + status flags
         sopp.InterpolatedBoozerField.__init__(instance, json_file_path)
+        instance._immutable_source = True
+        instance._mutable_source_ref = None
+        instance._quantity_generations = {}
+        instance._construction_source_tokens = {}
+        instance._interpolated_source = None
 
         # Python side needs psi0, field_type, nfp, stellsym. C++ keeps them private,
         # so we use getters instead of attributes.
@@ -4046,6 +4279,10 @@ class ShearAlfvenWave(sopp.ShearAlfvenWave):
             initialize = ["diotads"]
             for item in initialize:
                 getattr(self.B0, item)()
+
+    def set_points(self, points):
+        with _track_wave_equilibrium_generations(self.B0):
+            return super().set_points(points)
 
 
 class ShearAlfvenHarmonic(sopp.ShearAlfvenHarmonic, ShearAlfvenWave):
@@ -4315,12 +4552,25 @@ class ShearAlfvenWavesSuperposition(
             raise ValueError("At least one ShearAlfvenWave object must be provided.")
 
         # Initialize the base C++ class with the first wave as the base wave
-        sopp.ShearAlfvenWavesSuperposition.__init__(self, SAWs[0])
+        with _track_wave_equilibrium_generations(SAWs[0].B0):
+            sopp.ShearAlfvenWavesSuperposition.__init__(self, SAWs[0])
         ShearAlfvenWave.__init__(self, SAWs[0].B0, SAWs[0].omega)
 
         # Add subsequent waves to the superposition
         for SAW in SAWs[1:]:
             self.add_wave(SAW)
+
+    def add_wave(self, wave):
+        with _track_wave_equilibrium_generations(self.B0):
+            return super().add_wave(wave)
+
+    def set_points(self, points):
+        with _track_wave_equilibrium_generations(self.B0):
+            return super().set_points(points)
+
+    def get_wave(self, index):
+        with _track_wave_equilibrium_generations(self.B0):
+            return super().get_wave(index)
 
     @classmethod
     def from_ae3d(

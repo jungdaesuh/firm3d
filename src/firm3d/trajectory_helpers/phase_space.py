@@ -1,14 +1,45 @@
+import math
+import pickle
 from os.path import exists
 
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+import matplotlib.ticker as mticker
 import numpy as np
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import Normalize
 from scipy.stats import binned_statistic_2d
 
+from .._core.device import (
+    device_config,
+    get_catapult_boozer_field,
+    get_catapult_perturbed_field,
+    get_gpu_backend,
+    is_gpu,
+    require_cuda_available,
+)
 from .._core.util import parallel_loop_bounds
+from ..catapult.utils import field_eval_lock, warm_mpi_collective_quantities
 from ..util.functions import proc0_print
 from ..field.tracing import (
     MaxToroidalFluxStoppingCriterion,
+    _mpi_checked,
+    _validate_gpu_axis,
+    _validate_gpu_ode_solver,
+    _validate_gpu_tol,
     trace_particles_boozer,
     trace_particles_boozer_perturbed,
+)
+from .poincare import (
+    _MAP_COLORMAP,
+    _PETA_STATUS,
+    _allgather_array_chunked as _allgather_array_chunked,
+    _allgather_ragged_float64 as _allgather_ragged_float64,
+    _perturbed_seed_status,
+    _resolve_solver_name,
+    _sync_and_warm_mpi_interp,
+    _validate_wba_helicity,
+    _warm_wba_radial_cells,
 )
 from ..field.tracing_helpers import initialize_position_uniform_surf
 
@@ -62,6 +93,116 @@ def _resolve_heatmap_bins(nx, ny, nlambda_points, ns_points, npoints, randomize)
         else:
             ny = max(int(ns_points), 1)
     return nx, ny
+
+
+_GPU_MAP_SOLVER_KEYS = frozenset(
+    (
+        "tol",
+        "abstol",
+        "reltol",
+        "mode",
+        "ODE_solver",
+        "ode_solver",
+        "DP_hmin",
+        "axis",
+        "vram_budget_bytes",
+    )
+)
+
+
+def _prepare_gpu_map_options(solver_options, comm, *, default_tol, label):
+    """Validate the solver options a batched GPU WBA phase-space run honors."""
+
+    def _check():
+        unsupported = set(solver_options) - _GPU_MAP_SOLVER_KEYS
+        if unsupported:
+            raise NotImplementedError(
+                "GPU WBA phase-space tracing does not support solver_options "
+                f"{sorted(unsupported)}; supported options are "
+                f"{sorted(_GPU_MAP_SOLVER_KEYS)}."
+            )
+        require_cuda_available()
+        if device_config()["precision"] != "double":
+            raise NotImplementedError(
+                "GPU WBA chaos detection requires precision='double'."
+            )
+        if "vram_budget_bytes" in solver_options:
+            budget = solver_options["vram_budget_bytes"]
+            if budget is not None and (
+                isinstance(budget, bool)
+                or not isinstance(budget, (int, np.integer))
+                or int(budget) <= 0
+            ):
+                raise ValueError(
+                    "vram_budget_bytes must be a positive integer or None, "
+                    f"got {budget!r}"
+                )
+        gpu_tol = _validate_gpu_tol(
+            solver_options.get("tol", default_tol),
+            solver_options.get("abstol"),
+            solver_options.get("reltol"),
+        )
+        solver = _resolve_solver_name(solver_options, default=None)
+        if solver is not None:
+            _validate_gpu_ode_solver(solver, allowed=("boost", "dormand_prince"))
+        axis = solver_options.get("axis")
+        if axis is not None:
+            _validate_gpu_axis(axis)
+        if solver_options.get("DP_hmin", 0.0) != 0.0:
+            raise NotImplementedError(
+                "GPU WBA phase-space tracing does not support non-zero DP_hmin."
+            )
+        mode = solver_options.get("mode")
+        if mode is not None:
+            if not isinstance(mode, str) or mode.lower() not in (
+                "gc",
+                "gc_vac",
+                "gc_nok",
+            ):
+                raise ValueError(
+                    f"mode must be 'gc', 'gc_vac' or 'gc_nok', got {mode!r}"
+                )
+            mode = mode.lower()
+        return gpu_tol, mode
+
+    return _mpi_checked(comm, _check, label=label)
+
+
+_SURFACE_STATUS = ("status_modB", "status_G", "status_iota", "status_I")
+
+
+def _sample_map_surface(field, count, radius, comm=None):
+    """Sample on the root with a stable field and broadcast outside the lock."""
+    def _sample():
+        if comm is None or comm.rank == 0:
+            with field_eval_lock(field):
+                return initialize_position_uniform_surf(field, count, radius)
+        return None
+
+    points = _mpi_checked(comm, _sample, label="Phase-space surface sampling")
+    return comm.bcast(points, root=0) if comm is not None else points
+
+
+def _map_min_volmodB(comm, field):
+    _sync_and_warm_mpi_interp(
+        comm, field, ("status_modB",), "Phase-space field minimum"
+    )
+
+    def _minimum():
+        with field_eval_lock(field):
+            return min_volumemodB(field)
+
+    return _mpi_checked(comm, _minimum, label="Phase-space field minimum")
+
+
+def _load_map_initial_conditions(path, moment_label):
+    values = np.loadtxt(path, ndmin=2)
+    if values.ndim != 2 or values.shape[1] < 5:
+        raise ValueError(
+            f"{path} must contain at least five "
+            f"columns (s, theta, zeta, vpar, {moment_label})"
+        )
+    return values
 
 
 class MapEquilibrium:
@@ -163,101 +304,98 @@ class MapEquilibrium:
             solver_options : Dictionary of additional options passed to the ODE
                 solver (default: {}).
         """
-        if solver_options is None:
-            solver_options = {}
-        self.solver_options = solver_options
-        if s_lims is None:
-            s_lims = [0.05, 0.95]
-
-        self.B0 = B0
-        self.mass = mass
-        self.charge = charge
-        self.Ekin = Ekin
-        self.helicity_N = helicity_N
-        self.helicity_M = helicity_M
-        self.min_volmodB = min_volumemodB(self.B0)
-
-        if mu_lims is None:
-            mu_max = (Ekin) / self.min_volmodB
-            mu_min = 0
-        else:
-            mu_max = mu_lims[1]
-            mu_min = mu_lims[0]
-        self.mu_min = mu_min
-        self.mu_max = mu_max
-
-        if helicity_Mp is None and helicity_Np is None:
-            # If modB contours close poloidally, then use theta as mapping coordinate
-            if helicity_M == 0:
-                helicity_Mp = 1
-                helicity_Np = 0
-            # Otherwise, use zeta as mapping coordinate
-            else:
-                helicity_Mp = 0
-                helicity_Np = -1
-        else:
-            if (helicity_Mp * helicity_N) == (helicity_Np * helicity_M):
-                raise ValueError(
-                    "Chosen helicities (N, M, N', M') do not create a well "
-                    "defined Jacobian."
-                )
-
-        self.helicity_Mp = helicity_Mp
-        self.helicity_Np = helicity_Np
-        self.tol = tol
-        self.plot_s = plot_s
-
-        # set timing parameters
-        self.tmax = tmax
-        self.min_timestep = min_timestep
-
-        # set communicator parameters
         self.comm = comm
-        self.verbose = False
-        if self.comm is None or self.comm.rank == 0:
-            self.verbose = True
 
-        self.sign = sign
+        def _prepare():
+            self.solver_options = {} if solver_options is None else solver_options
+            bounds = (0.05, 0.95) if s_lims is None else s_lims
+            self.s_min, self.s_max = bounds[0], bounds[1]
 
-        self.s_min = s_lims[0]
-        self.s_max = s_lims[1]
+            self.B0 = B0
+            self.mass = mass
+            self.charge = charge
+            self.Ekin = Ekin
+            (
+                self.helicity_M, self.helicity_N, self.helicity_Mp, self.helicity_Np
+            ) = _validate_wba_helicity(helicity_M, helicity_N, helicity_Mp, helicity_Np)
+            self.tol = tol
+            self.plot_s = plot_s
 
-        if min_DA_time is None:
-            min_DA_time = 0
-        if min_DA_time > self.tmax:
-            raise ValueError("min_DA_time must be less than or equal to tmax.")
-        self.min_DA_time = min_DA_time
+            # set timing parameters
+            self.tmax = tmax
+            self.min_timestep = min_timestep
 
-        # plotting settings
-        self.savedata = savedata
-        if savepath != "":
-            savepath += "_"
+            # set communicator parameters
+            self.verbose = False
+            if self.comm is None or self.comm.rank == 0:
+                self.verbose = True
 
-        self.savepath = savepath
-        load_ics = False
-        load_files = False
-        if savedata:
-            self.res_filepaths = {
-                "tys": savepath + "DA_data.txt",
-                "ICs": savepath + "initial_conditions.txt",
-            }
-            if exists(self.res_filepaths["ICs"]):
-                load_ics = True
-            if exists(self.res_filepaths["tys"]):
-                load_files = True
-        self.convergence_points = nconvergence_points
+            self.sign = sign
 
-        self.randomize = randomize_particles
-        if not randomize_particles:
-            self.ns_points = ns_points
-            self.nlambda_points = nlambda_points
-        else:
-            xy_pts = int(np.sqrt(number_of_particles / particles_per_surface))
-            self.ns_points = xy_pts
-            self.nlambda_points = xy_pts
+            self.min_DA_time = 0 if min_DA_time is None else min_DA_time
+            if self.min_DA_time > self.tmax:
+                raise ValueError("min_DA_time must be less than or equal to tmax.")
+            if mu_lims is not None:
+                self.mu_min, self.mu_max = mu_lims[0], mu_lims[1]
 
-        if load_ics:
-            initial_conditions = np.loadtxt(self.res_filepaths["ICs"])
+            # plotting settings
+            self.savedata = savedata
+            self.savepath = savepath + "_" if savepath != "" else savepath
+            initial_conditions = None
+            load_files = False
+            if savedata:
+                self.res_filepaths = {
+                    "tys": self.savepath + "DA_data.txt",
+                    "ICs": self.savepath + "initial_conditions.txt",
+                }
+                if exists(self.res_filepaths["ICs"]):
+                    initial_conditions = _load_map_initial_conditions(
+                        self.res_filepaths["ICs"], "mu"
+                    )
+                if exists(self.res_filepaths["tys"]):
+                    load_files = True
+            self.convergence_points = nconvergence_points
+
+            self.randomize = randomize_particles
+            if not randomize_particles:
+                self.ns_points = ns_points
+                self.nlambda_points = nlambda_points
+            else:
+                xy_pts = int(np.sqrt(number_of_particles / particles_per_surface))
+                self.ns_points = xy_pts
+                self.nlambda_points = xy_pts
+
+            self.expected_length = int(self.tmax / self.min_timestep)
+            if self.convergence_points is None or self.convergence_points == 1:
+                self.convergence_points = 1
+                self.expected_step = self.expected_length - 1
+                self.WBA_transit_indicies = [self.expected_length - 1]
+            else:
+                self.expected_step = int(self.expected_length / self.convergence_points)
+                self.WBA_transit_indicies = np.linspace(
+                    self.expected_step,
+                    self.expected_length - 1,
+                    num=self.convergence_points,
+                    dtype=int,
+                ).tolist()
+            self.convergence_plot = self.convergence_points > 1
+
+            return initial_conditions, load_files
+
+        initial_conditions, load_files = _mpi_checked(
+            self.comm,
+            _prepare,
+            label="MapEquilibrium constructor",
+            check_equal=lambda result: (
+                -1 if result[0] is None else len(result[0]), result[1]
+            ),
+        )
+        self.min_volmodB = _map_min_volmodB(self.comm, self.B0)
+        if mu_lims is None:
+            self.mu_min = 0
+            self.mu_max = Ekin / self.min_volmodB
+
+        if initial_conditions is not None:
             s, thetas, zetas, vpar, mu = (
                 initial_conditions[:, 0],
                 initial_conditions[:, 1],
@@ -270,16 +408,6 @@ class MapEquilibrium:
             s, thetas, zetas, vpar, mu = self.initialize_particles()
 
         self.s, self.thetas, self.zetas, self.vpar, self.mu = s, thetas, zetas, vpar, mu
-
-        self.expected_length = int(self.tmax / self.min_timestep)
-        self.expected_step = int(self.expected_length / self.convergence_points)
-        self.WBA_transit_indicies = np.linspace(
-            self.expected_step,
-            self.expected_length - 1,
-            num=self.convergence_points,
-            dtype=int,
-        ).tolist()
-        self.convergence_plot = self.convergence_points > 1
 
         self.trace_particles(load_files)
         return
@@ -302,6 +430,9 @@ class MapEquilibrium:
             vpar : List of initial parallel velocities (signed by self.sign).
             mu : List of initial magnetic moments.
         """
+        _sync_and_warm_mpi_interp(
+            self.comm, self.B0, _SURFACE_STATUS, "MapEquilibrium initial conditions"
+        )
         if self.randomize:
             mus = np.random.uniform(self.mu_min, self.mu_max, self.nlambda_points)
 
@@ -322,7 +453,7 @@ class MapEquilibrium:
         vpars = []
         mus_tot = []
         for particle_index in range(len(surfaces_flat)):
-            points_temp = initialize_position_uniform_surf(
+            points_temp = _sample_map_surface(
                 self.B0,
                 self.particles_per_surface,
                 surfaces_flat[particle_index],
@@ -331,14 +462,15 @@ class MapEquilibrium:
 
             mu = np.full(points_temp.shape[0], mus_flat[particle_index])
 
-            vpar = _solve_vpar_energy(
-                self.B0,
-                points_temp,
-                self.mass,
-                self.Ekin,
-                mu,
-                self.sign,
-            )
+            with field_eval_lock(self.B0):
+                vpar = _solve_vpar_energy(
+                    self.B0,
+                    points_temp,
+                    self.mass,
+                    self.Ekin,
+                    mu,
+                    self.sign,
+                )
 
             # remove unphysical points
             neg_idx = np.where(np.isnan(vpar))[0]
@@ -364,8 +496,6 @@ class MapEquilibrium:
                 self.res_filepaths["tys"], load previously traced results from
                 disk instead of re-tracing (default: False).
         """
-        import pickle
-
         if load_files:  # noqa: SIM102
             if self.verbose:
                 proc0_print("Reading File")
@@ -374,6 +504,172 @@ class MapEquilibrium:
             self.build_lists(res_tys)
             return
 
+        if is_gpu():
+            # GPU WBA evaluates the uniform k * dt_save grid on device and uses
+            # the last in-bounds sample as end_state (without an extra off-grid
+            # terminal row or CPU's idx_wall-1 drop).
+            gpu_tol, mode = _prepare_gpu_map_options(
+                self.solver_options,
+                self.comm,
+                default_tol=self.tol,
+                label="GPU equilibrium phase-space option validation",
+            )
+            hM, hN, hMp, hNp = _mpi_checked(
+                self.comm,
+                lambda: _validate_wba_helicity(
+                    self.helicity_M,
+                    self.helicity_N,
+                    self.helicity_Mp,
+                    self.helicity_Np,
+                ),
+                label="GPU equilibrium phase-space helicity validation",
+            )
+            cfield = _mpi_checked(
+                self.comm,
+                lambda: get_catapult_boozer_field(
+                    self.B0, mode=mode, precision="double", comm=self.comm
+                ),
+                label="GPU equilibrium phase-space field setup",
+            )
+            _warm_wba_radial_cells(
+                cfield,
+                self.comm,
+                perturbed=False,
+                need_I=(hN != 0),
+                label="GPU equilibrium phase-space WBA radial setup",
+            )
+            first, last = parallel_loop_bounds(self.comm, len(self.s))
+            s_local = np.asarray(self.s[first:last], dtype=np.float64)
+            thetas_local = np.asarray(self.thetas[first:last], dtype=np.float64)
+            zetas_local = np.asarray(self.zetas[first:last], dtype=np.float64)
+            vpar_local = np.asarray(self.vpar[first:last], dtype=np.float64)
+            mu_local = (
+                np.asarray(self.mu[first:last], dtype=np.float64) / float(self.mass)
+            )
+            stz_inits = np.column_stack((s_local, thetas_local, zetas_local))
+            eval_indices = list(self.WBA_transit_indicies) + [-1]
+
+            wba = _mpi_checked(
+                self.comm,
+                lambda: get_gpu_backend().trace_wba_boozer_gpu(
+                    cfield,
+                    stz_inits,
+                    vpar_local,
+                    tmax=self.tmax,
+                    dt_save=self.min_timestep,
+                    helicity_M=hM,
+                    helicity_N=hN,
+                    helicity_Mp=hMp,
+                    helicity_Np=hNp,
+                    eval_mode=0,
+                    eval_indices=eval_indices,
+                    record_energy=False,
+                    mass=self.mass,
+                    charge=self.charge,
+                    Ekin=self.Ekin,
+                    mus=mu_local,
+                    tol=gpu_tol,
+                    max_hits=1,
+                    s_min=0.0,
+                    s_max=1.0,
+                    vram_budget_bytes=self.solver_options.get("vram_budget_bytes"),
+                ),
+                label="GPU equilibrium phase-space launch",
+            )
+
+            endpoints = wba[0]
+            hit_counts = wba[2]
+            sample_counts = wba[3]
+            da_values = wba[5]
+            eval_times = wba[6]
+            eval_petas = wba[7]
+            summary = wba[9]
+            final_col = len(self.WBA_transit_indicies)
+            wall_hits = np.asarray(
+                [
+                    int(hit_counts[i]) > 0
+                    or int(sample_counts[i]) == 0
+                    or not (float(s_local[i]) < 1.0)
+                    or not (
+                        float(math.hypot(endpoints[i, 1], endpoints[i, 2])) < 1.0
+                    )
+                    for i in range(last - first)
+                ],
+                dtype=np.uint8,
+            )
+            if self.comm is not None:
+                proc0_print(f"{self.comm.rank=} done tracing particles")
+            endpoints = _allgather_array_chunked(self.comm, endpoints)
+            hit_counts = _allgather_array_chunked(self.comm, hit_counts)
+            sample_counts = _allgather_array_chunked(self.comm, sample_counts)
+            da_values = _allgather_array_chunked(self.comm, da_values)
+            eval_times = _allgather_array_chunked(self.comm, eval_times)
+            eval_petas = _allgather_array_chunked(self.comm, eval_petas)
+            summary = _allgather_array_chunked(self.comm, summary)
+            wall_hits = _allgather_array_chunked(self.comm, wall_hits)
+
+            gc_tys = []
+            for i in range(endpoints.shape[0]):
+                start_state = [
+                    float(self.s[i]),
+                    float(self.thetas[i]),
+                    float(self.zetas[i]),
+                    float(self.vpar[i]),
+                    float(summary[i, 0]),
+                    float(self.mu[i]),
+                ]
+                s_end = float(math.hypot(endpoints[i, 1], endpoints[i, 2]))
+                sc = int(sample_counts[i])
+                wall_hit = bool(wall_hits[i])
+                if sc == 0:
+                    t_end = (
+                        float(endpoints[i, 0])
+                        if np.isfinite(endpoints[i, 0])
+                        else 0.0
+                    )
+                    end_state = [
+                        t_end,
+                        s_end,
+                        float(math.atan2(endpoints[i, 2], endpoints[i, 1])),
+                        float(endpoints[i, 3]),
+                        float(endpoints[i, 4]),
+                        float("nan"),
+                        float("nan"),
+                    ]
+                else:
+                    end_state = [
+                        float(summary[i, 2]),
+                        float(summary[i, 3]),
+                        float(summary[i, 4]),
+                        float(summary[i, 5]),
+                        float(summary[i, 6]),
+                        float(summary[i, 7]),
+                        float(da_values[i, final_col]),
+                    ]
+                convergence_times = []
+                convergence_petas = []
+                convergence_DAs = []
+                for eval_col, timing_index in enumerate(self.WBA_transit_indicies):
+                    if timing_index >= sc:
+                        break
+                    convergence_times.append(float(eval_times[i, eval_col]))
+                    convergence_petas.append(float(eval_petas[i, eval_col]))
+                    convergence_DAs.append(float(da_values[i, eval_col]))
+                convergence_data = [
+                    convergence_times,
+                    convergence_petas,
+                    convergence_DAs,
+                ]
+                gc_tys.append([start_state, end_state, convergence_data, wall_hit])
+            if self.verbose and self.savedata:
+                with open(self.res_filepaths["tys"], "wb") as f:
+                    pickle.dump(gc_tys, f)
+            self.build_lists(gc_tys)
+            return
+
+        _sync_and_warm_mpi_interp(
+            self.comm, self.B0, _PETA_STATUS, "MapEquilibrium CPU diagnostics"
+        )
         first, last = parallel_loop_bounds(self.comm, len(self.s))
         gc_tys = []
 
@@ -422,17 +718,18 @@ class MapEquilibrium:
                 vpar_path = vpar_path[:idx_wall]
                 time_momentum = time_momentum[:idx_wall]
 
-            Peta_values = compute_peta(
-                self.B0,
-                points_trajectory,
-                vpar_path,
-                self.mass,
-                self.charge,
-                self.helicity_M,
-                self.helicity_N,
-                self.helicity_Mp,
-                self.helicity_Np,
-            )
+            with field_eval_lock(self.B0):
+                Peta_values = compute_peta(
+                    self.B0,
+                    points_trajectory,
+                    vpar_path,
+                    self.mass,
+                    self.charge,
+                    self.helicity_M,
+                    self.helicity_N,
+                    self.helicity_Mp,
+                    self.helicity_Np,
+                )
 
             # start_state = [s, theta, zeta, vpar, p_eta_0, mu]
             start_state = [
@@ -548,7 +845,7 @@ class MapEquilibrium:
             final_time = end_state[0]
             final_times.append(final_time)
 
-            if final_time < self.min_DA_time:
+            if not np.isfinite(final_time) or final_time < self.min_DA_time:
                 DAs_at_loss.append(np.nan)
             else:
                 DAs_at_loss.append(end_state[6])
@@ -560,7 +857,13 @@ class MapEquilibrium:
             mu0.append(start_state[5])
 
             # params that depend on loss
-            if final_time < (self.tmax - tolerance):
+            explicit_lost = bool(res_tys[i][3]) if len(res_tys[i]) > 3 else False
+            if (
+                explicit_lost
+                or not np.isfinite(final_time)
+                or final_time < (self.tmax - tolerance)
+                or not (end_state[1] < 1.0)
+            ):
                 lost_total.append(1)
                 DA_tfinal.append(np.nan)
             else:
@@ -639,9 +942,6 @@ class MapEquilibrium:
         Returns:
             None
         """
-        import matplotlib as mpl
-        import matplotlib.pyplot as plt
-
         fDA = np.array(self.DAs_at_loss) if DA_at_loss else np.array(self.DA_at_tfinal)
 
         if DA_max is None:
@@ -649,12 +949,7 @@ class MapEquilibrium:
 
         mpl.use("Agg")  # Don't use interactive backend
 
-        try:
-            import cmcrameri.cm as cmc  # noqa: F401
-
-            cmap = "cmc.managua"
-        except ImportError:
-            cmap = "viridis"
+        cmap = _MAP_COLORMAP
 
         if ax is None:
             fig, ax = plt.subplots()
@@ -673,25 +968,27 @@ class MapEquilibrium:
         def trapped_passing_function(s, pitch):
             # pitch not weighted by modB
             resolution = 500
-            points_temp = initialize_position_uniform_surf(
+            warm_mpi_collective_quantities(self.B0, (*_PETA_STATUS, "status_iota"))
+            points_temp = _sample_map_surface(
                 self.B0,
                 resolution,
                 s,
                 comm=None,
             )
-            self.B0.set_points(points_temp)
-            modB = self.B0.modB()[:, 0]
-            max_modB = np.max(modB)
-            mu = pitch * self.Ekin
+            with field_eval_lock(self.B0):
+                self.B0.set_points(points_temp)
+                modB = self.B0.modB()[:, 0]
+                max_modB = np.max(modB)
+                mu = pitch * self.Ekin
 
-            vp_temp = _solve_vpar_energy(
-                self.B0,
-                points_temp,
-                self.mass,
-                self.Ekin,
-                mu,
-                self.sign,
-            )
+                vp_temp = _solve_vpar_energy(
+                    self.B0,
+                    points_temp,
+                    self.mass,
+                    self.Ekin,
+                    mu,
+                    self.sign,
+                )
 
             mask = ~np.isnan(vp_temp)
             points_temp = points_temp[mask]
@@ -701,19 +998,20 @@ class MapEquilibrium:
             if points_temp.shape[0] == 0:
                 return 0, [None]
 
-            peta = compute_peta(
-                self.B0,
-                points_temp,
-                vp_temp,
-                self.mass,
-                self.charge,
-                self.helicity_M,
-                self.helicity_N,
-                self.helicity_Mp,
-                self.helicity_Np,
-            )
-            # mask = ~np.isnan(peta)
-            # peta = peta[mask]
+            with field_eval_lock(self.B0):
+                peta = compute_peta(
+                    self.B0,
+                    points_temp,
+                    vp_temp,
+                    self.mass,
+                    self.charge,
+                    self.helicity_M,
+                    self.helicity_N,
+                    self.helicity_Mp,
+                    self.helicity_Np,
+                )
+                # mask = ~np.isnan(peta)
+                # peta = peta[mask]
 
             if np.any(1 - (pitch * max_modB) < 0):
                 return 1, peta
@@ -831,7 +1129,6 @@ class MapEquilibrium:
             )
 
         if peta_exp is not None:
-            import matplotlib.ticker as mticker
 
             class FixedOrderFormatter(mticker.ScalarFormatter):
                 def __init__(self, order, fformat="%1.1f", mathText=True):
@@ -1001,117 +1298,119 @@ class MapPhaseSpace:
                                 (default: 1).
         """
 
-        # set field parameters
-        self.saw = saw
-        self.B0 = saw.B0
-        self.helicity_M = helicity_M
-        self.helicity_N = helicity_N
-
-        if helicity_Mp is None and helicity_Np is None:
-            # If modB contours close poloidally, then use theta as mapping coordinate
-            if helicity_M == 0:
-                helicity_Mp = 1
-                helicity_Np = 0
-            # Otherwise, use zeta as mapping coordinate
-            else:
-                helicity_Mp = 0
-                helicity_Np = -1
-        else:
-            if (helicity_Mp * helicity_N) == (helicity_Np * helicity_M):
-                raise ValueError(
-                    "Chosen helicities (N, M, N', M') do not create a well "
-                    "defined Jacobian."
-                )
-
-        self.helicity_Mp = helicity_Mp
-        self.helicity_Np = helicity_Np
-
-        self.Phim = Phim_max
-        self.Phin = Phin_max
-        self.nprime = (self.Phim * helicity_N - self.Phin * helicity_M) / (
-            helicity_Np * helicity_M - helicity_N * helicity_Mp
-        )
-        self.omega = omega
-
-        self.tol = tol
-
-        # set timing parameters
-        self.tmax = tmax
-        self.min_timestep = min_timestep
-
-        self.Ekin = Ekin
-        self.sign = sign_vpar
-        self.mass = mass
-        self.charge = charge
-
-        if Eprime is None:
-            self.Eprime_slice = False
-        else:
-            self.Eprime_slice = True
-        self.Eprime = Eprime
-
-        if s_lims is None:
-            self.s_min = 0.01
-            self.s_max = 0.975
-        else:
-            self.s_min = s_lims[0]
-            self.s_max = s_lims[1]
-
-        # set communicator parameters
         self.comm = comm
-        self.verbose = False
-        if self.comm is None or self.comm.rank == 0:
-            self.verbose = True
 
-        self.solver_options = solver_options if solver_options is not None else {}
+        def _prepare():
+            # set field parameters
+            self.saw = saw
+            self.B0 = saw.B0
+            hM, hN, hMp, hNp = _validate_wba_helicity(
+                helicity_M, helicity_N, helicity_Mp, helicity_Np
+            )
+            self.helicity_M, self.helicity_N, self.helicity_Mp, self.helicity_Np = (
+                hM, hN, hMp, hNp
+            )
+            self.Phim = Phim_max
+            self.Phin = Phin_max
+            self.nprime = (self.Phim * hN - self.Phin * hM) / (hNp * hM - hN * hMp)
+            self.omega = omega
 
-        self.min_volmodB = min_volumemodB(self.B0)
-        self.plot_s = plot_s
+            self.tol = tol
 
-        if min_DA_time is None:
-            min_DA_time = 0
-        if min_DA_time > self.tmax:
-            raise ValueError("min_DA_time must be less than or equal to tmax.")
-        self.min_DA_time = min_DA_time
+            # set timing parameters
+            self.tmax = tmax
+            self.min_timestep = min_timestep
 
-        # plotting settings
-        self.savedata = savedata
-        if file_name != "":
-            file_name += "_"
-        self.savepath = file_name
-        self.convergence_points = convergence_points
+            self.Ekin = Ekin
+            self.sign = sign_vpar
+            self.mass = mass
+            self.charge = charge
 
+            if Eprime is None:
+                self.Eprime_slice = False
+            else:
+                self.Eprime_slice = True
+            self.Eprime = Eprime
+
+            if s_lims is None:
+                self.s_min = 0.01
+                self.s_max = 0.975
+            else:
+                self.s_min = s_lims[0]
+                self.s_max = s_lims[1]
+
+            # set communicator parameters
+            self.verbose = False
+            if self.comm is None or self.comm.rank == 0:
+                self.verbose = True
+
+            self.solver_options = solver_options if solver_options is not None else {}
+
+            self.plot_s = plot_s
+
+            self.min_DA_time = 0 if min_DA_time is None else min_DA_time
+            if self.min_DA_time > self.tmax:
+                raise ValueError("min_DA_time must be less than or equal to tmax.")
+
+            # plotting settings
+            self.savedata = savedata
+            self.savepath = file_name + "_" if file_name != "" else file_name
+            self.convergence_points = convergence_points
+
+            if mu_lims is not None:
+                self.mu_min, self.mu_max = mu_lims[0], mu_lims[1]
+
+            if self.savedata:
+                self.final_filepaths = {
+                    "DA": self.savepath + "DA_losttimes.txt",
+                    "ICs": self.savepath + "initial_conditions.txt",
+                }
+                self.res_filepaths = {
+                    "tys": self.savepath + "DA_data.txt",
+                }
+
+            self.randomize = randomize_particles
+            if randomize_particles:
+                xy_pts = int(np.sqrt(number_of_particles / particles_per_surface))
+                self.ns_points = xy_pts
+                self.nlambda_points = xy_pts
+            else:
+                self.ns_points = ns_points
+                self.nlambda_points = nlambda_points
+
+            # set parameters for convergence plot
+            expected_length = int(self.tmax / self.min_timestep)
+            if self.convergence_points is None or self.convergence_points == 1:
+                self.convergence_points = 1
+                self.WBA_transit_indicies = [expected_length - 1]
+            else:
+                expected_step = int(expected_length / self.convergence_points)
+                self.WBA_transit_indicies = np.linspace(
+                    expected_step,
+                    expected_length - 1,
+                    num=self.convergence_points,
+                    dtype=int,
+                ).tolist()
+            self.convergence_plot = self.convergence_points > 1
+
+            if savedata and exists(self.final_filepaths["ICs"]):
+                return _load_map_initial_conditions(
+                    self.final_filepaths["ICs"], "mu/mass"
+                )
+            return None
+
+        initial_conditions = _mpi_checked(
+            self.comm,
+            _prepare,
+            label="MapPhaseSpace constructor",
+            check_equal=lambda values: -1 if values is None else len(values),
+        )
+        self.min_volmodB = _map_min_volmodB(self.comm, self.B0)
         if mu_lims is None:
             self.mu_min = 0
             self.mu_max = Ekin / self.min_volmodB
-        else:
-            self.mu_min = mu_lims[0]
-            self.mu_max = mu_lims[1]
 
-        if self.savedata:
-            self.final_filepaths = {
-                "DA": self.savepath + "DA_losttimes.txt",
-                "ICs": self.savepath + "initial_conditions.txt",
-            }
-            self.res_filepaths = {
-                "tys": self.savepath + "DA_data.txt",
-            }
-
-        self.randomize = randomize_particles
-        if randomize_particles:
-            xy_pts = int(np.sqrt(number_of_particles / particles_per_surface))
-            self.ns_points = xy_pts
-            self.nlambda_points = xy_pts
-        else:
-            self.ns_points = ns_points
-            self.nlambda_points = nlambda_points
-
-        load_files = False
-        if savedata and exists(self.final_filepaths["ICs"]):
-            load_files = True
-
-        if load_files:
-            initial_conditions = np.loadtxt(self.final_filepaths["ICs"])
+        if initial_conditions is not None:
             self.s, self.thetas, self.zetas, self.vpar, self.mus_per_mass = (
                 initial_conditions[:, 0],
                 initial_conditions[:, 1],
@@ -1134,14 +1433,6 @@ class MapPhaseSpace:
                 )
             )
 
-        # set parameters for convergence plot
-        expected_length = int(self.tmax / self.min_timestep)
-        expected_step = int(expected_length / self.convergence_points)
-        self.WBA_transit_indicies = np.linspace(
-            expected_step, expected_length - 1, num=self.convergence_points, dtype=int
-        ).tolist()
-        self.convergence_plot = self.convergence_points > 1
-
         self.trace_particles()
         return
 
@@ -1163,6 +1454,12 @@ class MapPhaseSpace:
             vpars : List of initial parallel velocities (signed by self.sign).
             mus_per_mass : List of initial magnetic moments divided by mass.
         """
+        status_attrs = (
+            _perturbed_seed_status(self.B0) if self.Eprime_slice else _SURFACE_STATUS
+        )
+        _sync_and_warm_mpi_interp(
+            self.comm, self.B0, status_attrs, "MapPhaseSpace initial conditions"
+        )
         if self.randomize:
             mus = np.random.uniform(self.mu_min, self.mu_max, self.nlambda_points)
 
@@ -1183,7 +1480,7 @@ class MapPhaseSpace:
         vpars = []
         mus_per_mass = []
         for particle_index in range(len(surfaces_flat)):
-            points_temp = initialize_position_uniform_surf(
+            points_temp = _sample_map_surface(
                 self.B0,
                 self.particles_per_surface,
                 surfaces_flat[particle_index],
@@ -1193,32 +1490,33 @@ class MapPhaseSpace:
             mu = np.full(points_temp.shape[0], mus_flat[particle_index])
             mu_per_mass = mu / self.mass
 
-            if self.Eprime_slice:
-                vpar_temp = _solve_vpar_perturbed(
-                    self.B0,
-                    self.saw,
-                    points_temp,
-                    self.helicity_M,
-                    self.helicity_N,
-                    self.helicity_Np,
-                    self.helicity_Mp,
-                    self.mass,
-                    self.nprime,
-                    self.omega,
-                    self.charge,
-                    self.Eprime,
-                    mu_per_mass,
-                    self.sign,
-                )
-            else:
-                vpar_temp = _solve_vpar_energy(
-                    self.B0,
-                    points_temp,
-                    self.mass,
-                    self.Ekin,
-                    mu,
-                    self.sign,
-                )
+            with field_eval_lock(self.B0):
+                if self.Eprime_slice:
+                    vpar_temp = _solve_vpar_perturbed(
+                        self.B0,
+                        self.saw,
+                        points_temp,
+                        self.helicity_M,
+                        self.helicity_N,
+                        self.helicity_Np,
+                        self.helicity_Mp,
+                        self.mass,
+                        self.nprime,
+                        self.omega,
+                        self.charge,
+                        self.Eprime,
+                        mu_per_mass,
+                        self.sign,
+                    )
+                else:
+                    vpar_temp = _solve_vpar_energy(
+                        self.B0,
+                        points_temp,
+                        self.mass,
+                        self.Ekin,
+                        mu,
+                        self.sign,
+                    )
             # remove unphysical points
             neg_idx = np.where(np.isnan(vpar_temp))[0]
             vpar_temp = np.delete(vpar_temp, neg_idx)
@@ -1257,28 +1555,104 @@ class MapPhaseSpace:
         vpars_init = np.asarray(vpars_init, dtype=float)
         mus_per_mass = np.asarray(mus_per_mass, dtype=float)
 
-        # On the E' slice vpar solves the wave-frame invariant, so a particle's
-        # lab-frame energy is not self.Ekin; the equilibrium trace needs its own.
-        self.B0.set_points(points)
-        modB = self.B0.modB()[:, 0]
-        Ekin_lab = self.mass * (0.5 * vpars_init**2 + mus_per_mass * modB)
-
         # trace particles in equilibrium field to see if any are lost
-        gc_tys, gc_zeta_hits = trace_particles_boozer(
-            field=self.B0,
-            stz_inits=points,
-            parallel_speeds=vpars_init,
-            tmax=2e-3,
-            mass=self.mass,
-            charge=self.charge,
-            Ekin=Ekin_lab,
-            comm=self.comm,
-            forget_exact_path=True,
-            dt_save=self.min_timestep,
-            tol=self.tol,
-            stopping_criteria=[MaxToroidalFluxStoppingCriterion(1.0)],
-            **self.solver_options,
-        )
+        if is_gpu():
+            gpu_tol, mode = _prepare_gpu_map_options(
+                self.solver_options,
+                self.comm,
+                default_tol=self.tol,
+                label="GPU equilibrium loss-check option validation",
+            )
+            cfield = _mpi_checked(
+                self.comm,
+                lambda: get_catapult_boozer_field(
+                    self.B0, mode=mode, precision="double", comm=self.comm
+                ),
+                label="GPU equilibrium loss-check field setup",
+            )
+            first, last = parallel_loop_bounds(self.comm, len(points))
+            points_local = np.ascontiguousarray(points[first:last], dtype=np.float64)
+            vpars_local = np.ascontiguousarray(
+                vpars_init[first:last], dtype=np.float64
+            )
+            mus_local = np.ascontiguousarray(
+                mus_per_mass[first:last], dtype=np.float64
+            )
+
+            def _run_loss_check():
+                if points_local.shape[0] == 0:
+                    return np.empty(0, dtype=np.uint8)
+                endpoints, _, hit_counts = get_gpu_backend().trace_poincare_boozer_gpu(
+                    cfield,
+                    points_local,
+                    vpars_local,
+                    tmax=2e-3,
+                    mass=self.mass,
+                    charge=self.charge,
+                    Ekin=self.Ekin,
+                    mus=mus_local,
+                    tol=gpu_tol,
+                    max_hits=1,
+                    s_min=0.0,
+                    s_max=1.0,
+                )
+                lost_tolerance = 5 * self.min_timestep
+                local_lost = []
+                for idx in range(points_local.shape[0]):
+                    t_end = float(endpoints[idx, 0])
+                    s_end = float(endpoints[idx, 1])
+                    is_lost = (
+                        int(hit_counts[idx]) > 0
+                        or not (float(points_local[idx, 0]) < 1.0)
+                        or not (s_end < 1.0)
+                        or not np.isfinite(t_end)
+                        or t_end < (2e-3 - lost_tolerance)
+                    )
+                    local_lost.append(is_lost)
+                return np.asarray(local_lost, dtype=np.uint8)
+
+            local_lost = _mpi_checked(
+                self.comm,
+                _run_loss_check,
+                label="GPU equilibrium loss-check launch",
+            )
+            all_lost = _allgather_array_chunked(self.comm, local_lost)
+            lost_total = [i for i, flag in enumerate(all_lost) if flag]
+            points = np.delete(points, lost_total, axis=0)
+            vpars_init = np.delete(vpars_init, lost_total, axis=0)
+            mus_per_mass = np.delete(mus_per_mass, lost_total, axis=0)
+            return points[:, 0], points[:, 1], points[:, 2], vpars_init, mus_per_mass
+        else:
+            # On the E' slice vpar solves the wave-frame invariant, so a
+            # particle's lab-frame energy is not self.Ekin.
+            _sync_and_warm_mpi_interp(
+                self.comm, self.B0, ("status_modB",), "CPU equilibrium loss check"
+            )
+
+            def _read_modB():
+                with field_eval_lock(self.B0):
+                    self.B0.set_points(points)
+                    return self.B0.modB()[:, 0]
+
+            modB = _mpi_checked(
+                self.comm, _read_modB, label="CPU equilibrium loss check"
+            )
+            Ekin_lab = self.mass * (0.5 * vpars_init**2 + mus_per_mass * modB)
+            gc_tys, gc_zeta_hits = trace_particles_boozer(
+                field=self.B0,
+                stz_inits=points,
+                parallel_speeds=vpars_init,
+                tmax=2e-3,
+                mass=self.mass,
+                charge=self.charge,
+                Ekin=Ekin_lab,
+                comm=self.comm,
+                forget_exact_path=True,
+                dt_save=self.min_timestep,
+                tol=self.tol,
+                stopping_criteria=[MaxToroidalFluxStoppingCriterion(1.0)],
+                **self.solver_options,
+            )
 
         lost_tolerance = 5 * self.min_timestep
         # assert len(gc_tys) == len(points)
@@ -1308,8 +1682,6 @@ class MapPhaseSpace:
         Results are collected across MPI ranks, saved to
         disk if self.savedata is True, and passed to build_lists.
         """
-        import pickle
-
         if self.savedata:  # noqa: SIM102
             if _check_filepaths(self.res_filepaths):  # noqa: SIM102
                 if self.verbose:
@@ -1322,6 +1694,205 @@ class MapPhaseSpace:
         if self.verbose:
             proc0_print("Tracing particles in perturbed field...")
 
+        if is_gpu():
+            # GPU WBA evaluates the uniform k * dt_save grid on device and uses
+            # the last in-bounds sample as end_state (without an extra off-grid
+            # terminal row or CPU's idx_wall-1 drop).
+            gpu_tol, mode = _prepare_gpu_map_options(
+                self.solver_options,
+                self.comm,
+                default_tol=1e-9,
+                label="GPU perturbed phase-space option validation",
+            )
+            hM, hN, hMp, hNp = _mpi_checked(
+                self.comm,
+                lambda: _validate_wba_helicity(
+                    self.helicity_M,
+                    self.helicity_N,
+                    self.helicity_Mp,
+                    self.helicity_Np,
+                ),
+                label="GPU perturbed phase-space helicity validation",
+            )
+            cfield = _mpi_checked(
+                self.comm,
+                lambda: get_catapult_perturbed_field(
+                    self.saw, mode=mode, precision="double", comm=self.comm
+                ),
+                label="GPU perturbed phase-space field setup",
+            )
+            _warm_wba_radial_cells(
+                cfield,
+                self.comm,
+                perturbed=True,
+                need_I=(hN != 0),
+                label="GPU perturbed phase-space WBA radial setup",
+            )
+            first, last = parallel_loop_bounds(self.comm, len(self.s))
+            s_local = np.asarray(self.s[first:last], dtype=np.float64)
+            thetas_local = np.asarray(self.thetas[first:last], dtype=np.float64)
+            zetas_local = np.asarray(self.zetas[first:last], dtype=np.float64)
+            vpar_local = np.asarray(self.vpar[first:last], dtype=np.float64)
+            mus_local = np.asarray(
+                self.mus_per_mass[first:last], dtype=np.float64
+            )
+            stz_inits = np.column_stack((s_local, thetas_local, zetas_local))
+            eval_indices = list(self.WBA_transit_indicies) + [-1]
+
+            wba = _mpi_checked(
+                self.comm,
+                lambda: get_gpu_backend().trace_wba_boozer_perturbed_gpu(
+                    cfield,
+                    stz_inits,
+                    vpar_local,
+                    mus_local,
+                    tmax=self.tmax,
+                    dt_save=self.min_timestep,
+                    helicity_M=hM,
+                    helicity_N=hN,
+                    helicity_Mp=hMp,
+                    helicity_Np=hNp,
+                    eval_mode=0,
+                    eval_indices=eval_indices,
+                    record_energy=True,
+                    mass=self.mass,
+                    charge=self.charge,
+                    Ekin=self.Ekin,
+                    tol=gpu_tol,
+                    max_hits=1,
+                    s_min=0.0,
+                    s_max=1.0,
+                    vram_budget_bytes=self.solver_options.get("vram_budget_bytes"),
+                ),
+                label="GPU perturbed phase-space launch",
+            )
+
+            endpoints = wba[0]
+            hit_counts = wba[2]
+            sample_counts = wba[3]
+            da_values = wba[5]
+            eval_times = wba[6]
+            eval_petas = wba[7]
+            eval_energies = wba[8]
+            summary = wba[9]
+            final_col = len(self.WBA_transit_indicies)
+            wall_hits = np.asarray(
+                [
+                    int(hit_counts[i]) > 0
+                    or int(sample_counts[i]) == 0
+                    or not (float(s_local[i]) < 1.0)
+                    or not (
+                        float(math.hypot(endpoints[i, 1], endpoints[i, 2])) < 1.0
+                    )
+                    for i in range(last - first)
+                ],
+                dtype=np.uint8,
+            )
+            if self.comm is not None:
+                proc0_print(f"{self.comm.rank=} done tracing particles")
+            endpoints = _allgather_array_chunked(self.comm, endpoints)
+            hit_counts = _allgather_array_chunked(self.comm, hit_counts)
+            sample_counts = _allgather_array_chunked(self.comm, sample_counts)
+            da_values = _allgather_array_chunked(self.comm, da_values)
+            eval_times = _allgather_array_chunked(self.comm, eval_times)
+            eval_petas = _allgather_array_chunked(self.comm, eval_petas)
+            eval_energies = _allgather_array_chunked(self.comm, eval_energies)
+            summary = _allgather_array_chunked(self.comm, summary)
+            wall_hits = _allgather_array_chunked(self.comm, wall_hits)
+
+            res_tys = []
+            for i in range(endpoints.shape[0]):
+                weighted_mu = float(self.mus_per_mass[i]) * float(self.mass)
+                peta0 = float(summary[i, 0])
+                E0 = float(summary[i, 1])
+                Eprime0 = self.nprime * E0 - self.omega * peta0
+                start_state = [
+                    float(self.s[i]),
+                    float(self.thetas[i]),
+                    float(self.zetas[i]),
+                    float(self.vpar[i]),
+                    peta0,
+                    E0,
+                    weighted_mu,
+                    Eprime0,
+                ]
+                s_end = float(math.hypot(endpoints[i, 1], endpoints[i, 2]))
+                sc = int(sample_counts[i])
+                wall_hit = bool(wall_hits[i])
+                if sc == 0:
+                    t_end = (
+                        float(endpoints[i, 0])
+                        if np.isfinite(endpoints[i, 0])
+                        else 0.0
+                    )
+                    end_state = [
+                        t_end,
+                        s_end,
+                        float(math.atan2(endpoints[i, 2], endpoints[i, 1])),
+                        float(endpoints[i, 3]),
+                        float(endpoints[i, 4]),
+                        float("nan"),
+                        float("nan"),
+                        weighted_mu,
+                        float("nan"),
+                        float("nan"),
+                    ]
+                else:
+                    peta_last = float(summary[i, 7])
+                    E_last = float(summary[i, 8])
+                    end_state = [
+                        float(summary[i, 2]),
+                        float(summary[i, 3]),
+                        float(summary[i, 4]),
+                        float(summary[i, 5]),
+                        float(summary[i, 6]),
+                        peta_last,
+                        E_last,
+                        weighted_mu,
+                        self.nprime * E_last - self.omega * peta_last,
+                        float(da_values[i, final_col]),
+                    ]
+                s_mean = float(summary[i, 9])
+                peta_mean = float(summary[i, 10])
+                E_mean = float(summary[i, 11])
+                mean_state = [
+                    s_mean,
+                    peta_mean,
+                    E_mean,
+                    self.nprime * E_mean - self.omega * peta_mean,
+                ]
+                convergence_times = []
+                convergence_petas = []
+                convergence_energies = []
+                convergence_DAs = []
+                for eval_col, timing_index in enumerate(self.WBA_transit_indicies):
+                    if timing_index >= sc:
+                        break
+                    convergence_times.append(float(eval_times[i, eval_col]))
+                    convergence_petas.append(float(eval_petas[i, eval_col]))
+                    convergence_energies.append(float(eval_energies[i, eval_col]))
+                    convergence_DAs.append(float(da_values[i, eval_col]))
+                convergence_data = [
+                    convergence_times,
+                    convergence_petas,
+                    convergence_DAs,
+                    convergence_energies,
+                ]
+                res_tys.append(
+                    [start_state, end_state, mean_state, convergence_data, wall_hit]
+                )
+            if self.verbose and self.savedata:
+                with open(self.res_filepaths["tys"], "wb") as f:
+                    pickle.dump(res_tys, f)
+            self.build_lists(res_tys)
+            return
+
+        _sync_and_warm_mpi_interp(
+            self.comm,
+            self.B0,
+            _perturbed_seed_status(self.B0),
+            "MapPhaseSpace CPU diagnostics",
+        )
         first, last = parallel_loop_bounds(self.comm, len(self.s))
 
         res_tys = []
@@ -1377,26 +1948,24 @@ class MapPhaseSpace:
                 vpar_path = vpar_path[:idx_wall]
                 time_momentum = time_momentum[:idx_wall]
 
-            self.saw.set_points(points_trajectory)
+            with field_eval_lock(self.B0):
+                self.saw.set_points(points_trajectory)
+                modB = self.saw.B0.modB()[:, 0]
+                Phi = self.saw.Phi()[:, 0]
 
-            modB = self.saw.B0.modB()[:, 0]
-            Phi = self.saw.Phi()[:, 0]
-
+                Peta_values = compute_peta(
+                    self.saw,
+                    points_trajectory,
+                    vpar_path,
+                    self.mass,
+                    self.charge,
+                    self.helicity_M,
+                    self.helicity_N,
+                    self.helicity_Mp,
+                    self.helicity_Np,
+                )
             weighted_mu = mu_pm[0] * self.mass
-
             E = 0.5 * self.mass * vpar_path**2 + weighted_mu * modB + self.charge * Phi
-
-            Peta_values = compute_peta(
-                self.saw,
-                points_trajectory,
-                vpar_path,
-                self.mass,
-                self.charge,
-                self.helicity_M,
-                self.helicity_N,
-                self.helicity_Mp,
-                self.helicity_Np,
-            )
             Eprime = self.nprime * E - self.omega * Peta_values
 
             if points_trajectory.shape[0] > 10:
@@ -1558,14 +2127,20 @@ class MapPhaseSpace:
             E_final.append(end_state[6])
             E_init.append(start_state[5])
 
-            if final_time < (self.tmax - tolerance):
+            explicit_lost = bool(elem[4]) if len(elem) > 4 else False
+            if (
+                explicit_lost
+                or not np.isfinite(final_time)
+                or final_time < (self.tmax - tolerance)
+                or not (end_state[1] < 1.0)
+            ):
                 lost_total.append(1)
                 DA_tfinal.append(np.nan)
             else:
                 lost_total.append(0)
                 DA_tfinal.append(end_state[9])
 
-            if final_time < self.min_DA_time:
+            if not np.isfinite(final_time) or final_time < self.min_DA_time:
                 DAs_at_loss.append(np.nan)
             else:
                 DAs_at_loss.append(end_state[9])
@@ -1636,46 +2211,48 @@ class MapPhaseSpace:
                 peta   : List of radial like coordinates corresponding to each sampled
                         point.
         """
+        warm_mpi_collective_quantities(self.B0, _perturbed_seed_status(self.B0))
         resolution = 500
-        points = initialize_position_uniform_surf(self.B0, resolution, surface)
+        points = _sample_map_surface(self.B0, resolution, surface)
         points_phase = np.column_stack(
             (points, np.zeros(points.shape[0]))
         )  # add time column
-        self.saw.set_points(points_phase)
-        modB = self.saw.B0.modB()[:, 0]
-        Phi = self.saw.Phi()[:, 0]
-        max_modB = np.max(modB)
+        with field_eval_lock(self.B0):
+            self.saw.set_points(points_phase)
+            modB = self.saw.B0.modB()[:, 0]
+            Phi = self.saw.Phi()[:, 0]
+            max_modB = np.max(modB)
 
-        sign_arrs = np.ones_like(modB) * self.sign
+            sign_arrs = np.ones_like(modB) * self.sign
 
-        mu_pm = mu / self.mass
+            mu_pm = mu / self.mass
 
-        if self.Eprime_slice:
-            vp_temp = _solve_vpar_perturbed(
-                self.B0,
-                self.saw,
-                points,
-                self.helicity_M,
-                self.helicity_N,
-                self.helicity_Np,
-                self.helicity_Mp,
-                self.mass,
-                self.nprime,
-                self.omega,
-                self.charge,
-                self.Eprime,
-                mu_pm,
-                sign_arrs,
-            )
-        else:
-            vp_temp = _solve_vpar_energy(
-                self.B0,
-                points,
-                self.mass,
-                self.Ekin,
-                mu,
-                self.sign,
-            )
+            if self.Eprime_slice:
+                vp_temp = _solve_vpar_perturbed(
+                    self.B0,
+                    self.saw,
+                    points,
+                    self.helicity_M,
+                    self.helicity_N,
+                    self.helicity_Np,
+                    self.helicity_Mp,
+                    self.mass,
+                    self.nprime,
+                    self.omega,
+                    self.charge,
+                    self.Eprime,
+                    mu_pm,
+                    sign_arrs,
+                )
+            else:
+                vp_temp = _solve_vpar_energy(
+                    self.B0,
+                    points,
+                    self.mass,
+                    self.Ekin,
+                    mu,
+                    self.sign,
+                )
 
         mask = ~np.isnan(vp_temp)
         points = points[mask]
@@ -1696,17 +2273,18 @@ class MapPhaseSpace:
             if points.shape[0] == 0:
                 return [], []
 
-            peta = compute_peta(
-                self.B0,
-                points,
-                vp_temp,
-                self.mass,
-                self.charge,
-                self.helicity_M,
-                self.helicity_N,
-                self.helicity_Mp,
-                self.helicity_Np,
-            )
+            with field_eval_lock(self.B0):
+                peta = compute_peta(
+                    self.B0,
+                    points,
+                    vp_temp,
+                    self.mass,
+                    self.charge,
+                    self.helicity_M,
+                    self.helicity_N,
+                    self.helicity_Mp,
+                    self.helicity_Np,
+                )
 
             return output, peta.tolist()
 
@@ -1855,9 +2433,6 @@ class MapPhaseSpace:
         Returns:
             ax : The Matplotlib axis containing the plot.
         """
-        import matplotlib as mpl
-        import matplotlib.pyplot as plt
-
         if self.verbose:
             proc0_print("Plotting...")
 
@@ -1866,13 +2441,7 @@ class MapPhaseSpace:
         else:
             fig = ax.get_figure()
 
-        try:
-            import cmcrameri.cm as cmc  # noqa: F401
-
-            cmap = "cmc.managua"
-
-        except ImportError:
-            cmap = "viridis"
+        cmap = _MAP_COLORMAP
 
         nx, ny = _resolve_heatmap_bins(
             nx,
@@ -1921,8 +2490,6 @@ class MapPhaseSpace:
         colorlabel = "Digit Accuracy"
 
         if plot_losses:
-            from matplotlib.cm import ScalarMappable
-            from matplotlib.colors import Normalize
 
             lost_stat = "mean" if lost_fraction else "max"
             lost_frac, x_edges, y_edges, _ = binned_statistic_2d(
